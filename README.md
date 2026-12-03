@@ -2,7 +2,7 @@
 
 <h1 align="center"><img src="https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/datashoal.png" width="520" alt="DataShoal"></h1>
 
-DataShoal is a small Python library for loading datasets and model files. Use it to read a local shard, sample calibration data for GPT-QModel, or open a checkpoint from your Hugging Face or ModelScope cache. **A default `load()` call makes zero network requests.**
+DataShoal is a small Python library for loading datasets and reading, writing and streaming SafeTensors checkpoints. Use it to sample calibration rows for GPT-QModel or read individual weights from a local file or your Hugging Face or ModelScope cache. PyTorch is optional. **By default, `load()` makes zero network requests.**
 
 [Documentation wiki](https://github.com/ModelCloud/DataShoal/wiki) · [Quickstart](https://github.com/ModelCloud/DataShoal/wiki/Installation-and-Quickstart)
 
@@ -93,7 +93,7 @@ For checkpoints, `load("org/model", type="model")` returns a cached snapshot dir
 
 ## Parquet benchmarks
 
-Each cell shows **elapsed time / peak process memory** for the same Python chat records. Streaming consumed 1,024 rows at a time.
+Each cell shows **elapsed time / peak process memory** for the same Python chat records. Lower is better for both. Streaming consumed 1,024 rows at a time.
 
 | Rows | Mode | DataShoal | PyArrow | HF Datasets |
 | ---: | --- | ---: | ---: | ---: |
@@ -104,9 +104,31 @@ Each cell shows **elapsed time / peak process memory** for the same Python chat 
 
 DataShoal used the least memory in all four cases. HF Datasets reopened a prepared local cache for collection. The 100,000-row fixture repeats the smaller chat corpus ten times. Each library ran in separate processes on an Apple M5 Ultra. [Benchmark methods and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#reproduce-the-comparison)
 
+### Parquet projection, numeric reads and writes
+
+Median elapsed time across 51 warm runs on an Apple M5 Ultra. Lower is faster. Each reader returns the full output named in the row, including HF Datasets when reading from a stream.
+
+| Operation | DataShoal | PyArrow | HF Datasets (streaming) | HF Datasets (cached) |
+| --- | ---: | ---: | ---: | ---: |
+| Read 10,000 chat records as Python rows | **6.88 ms** | 7.92 ms | 13.59 ms | 7.21 ms |
+| Read only the text column of 10,000 chat records | **2.94 ms** | 3.26 ms | 9.15 ms | 3.45 ms |
+| Read 250,000 integer IDs as Python rows | **9.00 ms** | 10.68 ms | 12.44 ms | 12.07 ms |
+| Read 250,000 integer IDs into a NumPy array | 3.89 ms | **0.86 ms** | 1.99 ms | 2.03 ms |
+| Write 10,000 chat records to uncompressed Parquet | **6.99 ms** | 7.50 ms | Not measured | Not measured |
+
+[Benchmark details and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#parquet-projection-numeric-reads-and-writes)
+
 ## SafeTensors benchmarks
 
-For a 64 MiB integer tensor, DataShoal read the payload into owned bytes in **2.89 ms** and streamed owned 1 MiB chunks in **2.34 ms**. The Rust-backed SafeTensors 0.8.0 NumPy interface took **5.16 ms** and **7.67 ms** for the same outputs. Writing the file took **5.29 ms** with DataShoal and **4.83 ms** with SafeTensors. DataShoal publishes writes atomically. [Benchmark details](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#safetensors-file-io)
+Median elapsed time for one 64 MiB integer tensor on an Apple M5 Ultra. Lower is faster.
+
+| Operation | DataShoal | SafeTensors 0.8.0 (Rust, NumPy interface) |
+| --- | ---: | ---: |
+| Read the full tensor into owned bytes | **2.89 ms** | 5.16 ms |
+| Stream the tensor in owned 1 MiB chunks | **2.34 ms** | 7.67 ms |
+| Write the tensor to a local file | 5.29 ms | **4.83 ms** |
+
+DataShoal publishes writes atomically. [Benchmark details and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#safetensors-file-io)
 
 ## Attributions and citations 📚
 

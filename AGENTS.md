@@ -35,6 +35,8 @@ Every supported operation must work with the GIL disabled. A change that require
 
 Every code change that alters what the docs describe must update the [GitHub wiki](https://github.com/ModelCloud/DataShoal/wiki) as part of the same change. This includes new features, changed defaults or behavior, renames, removals and changes to documented limits or workflows. Follow the [wiki maintenance skill](.agents/skills/datashoal-wiki/SKILL.md) to update and verify the affected pages, navigation, examples and README.
 
+Publish every benchmark workload in a readable README comparison table with labeled operations, implementations and units. Follow the benchmark presentation rules in the wiki maintenance skill.
+
 ## Verification
 
 Follow the [concurrency skill](.agents/skills/datashoal-concurrency/SKILL.md) when changing dataset execution, storage, caching, or CI. Test new contracts at the public API. Run the regular suite and the free-threaded suite. Record the interpreter and any unverified paths when reporting results.

@@ -10,3 +10,9 @@ The published pages live in the separate [DataShoal wiki](https://github.com/Mod
 2. Update every affected task guide and reference for additions, changed defaults or semantics, renamed options, deprecations, removals and corrected limitations. Check troubleshooting, snippets and measured claims. Update `Home.md`, `_Sidebar.md`, incoming links and the README when their content or navigation changes.
 3. Exercise affected examples against the matching code. Check local wiki links against actual page names and confirm the old instructions no longer appear as current advice.
 4. Publish the wiki changes against the matching main-branch behavior. For an unmerged feature, prepare the edits alongside the code and identify when they should go live. Push the wiki commit to its default branch and verify the remote revision and rendered page. Include the affected page links in the change summary.
+
+## Benchmark presentation
+
+List every measured workload from the repository benchmark scripts in a README Markdown table. Give each operation its own row and each implementation a labeled column. Identify the input size, output type, units and whether lower or higher is better. Group related measurements so comparisons use the same workload and conditions.
+
+Check the cells against recorded results, including cases where another implementation wins. Mark unmeasured combinations explicitly. Report the hardware and timing statistic near the table, and link to the wiki for the benchmark command, versions and cache conditions. When adding or changing a workload, update its table and reproduction instructions together.
