@@ -43,11 +43,11 @@ Save two weights from a Python buffer, then read them back. PyTorch is optional.
 from struct import pack, unpack
 from datashoal import SafeTensors as st
 
-scale = st.TensorData("F32", (2,), pack("<2f", 1.25, 2.5))
+scale = st.wire.TensorData("F32", (2,), pack("<2f", 1.25, 2.5))
 st.save("example.safetensors", {"scale": scale})
 
 with st.load("example.safetensors") as archive:
-    assert archive.wire_tensors["scale"].wire_shape == (2,)
+    assert archive.wire.tensors["scale"].shape == (2,)
     assert unpack("<2f", archive.read("scale")) == (1.25, 2.5)
 ```
 

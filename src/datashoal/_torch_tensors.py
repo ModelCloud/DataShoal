@@ -112,16 +112,16 @@ def write_tensor(file, tensor, nbytes, limits, *, mapped=False):
 def load_tensor(archive, name, device):
     if sys.byteorder != "little":
         raise ValueError("The PyTorch adapter requires a little-endian host")
-    info = archive.wire_tensors[name]
-    if info.wire_dtype not in _DTYPES:
-        raise ValueError(f"PyTorch adapter does not support {info.wire_dtype}. Use archive.read() for raw bytes.")
-    dtype = _DTYPES[info.wire_dtype]
-    shape = info.wire_shape
-    if info.wire_dtype == "F4":
+    info = archive.wire.tensors[name]
+    if info.dtype not in _DTYPES:
+        raise ValueError(f"PyTorch adapter does not support {info.dtype}. Use archive.read() for raw bytes.")
+    dtype = _DTYPES[info.dtype]
+    shape = info.shape
+    if info.dtype == "F4":
         if not shape or shape[-1] % 2:
             raise ValueError("Packed FP4 requires an even trailing dimension")
         shape = (*shape[:-1], shape[-1] // 2)
-    buf = archive._bytes(archive._offsets[name], info.wire_bytes, mutable=True)
+    buf = archive._bytes(info.begin, info.nbytes, mutable=True)
     if not buf:
         return torch.empty(shape, device=device, dtype=dtype)
     return torch.frombuffer(buf, dtype=dtype).reshape(shape).to(device)

@@ -27,7 +27,7 @@ class SafeTensorsTests(unittest.TestCase):
         revision = "a" * 40
         root = self.path.parent / "hub/models--org--model"
         path = root / "snapshots" / revision / self.path.name
-        st.save(path, {"scale": st.TensorData("U8", (), b"x")})
+        st.save(path, {"scale": st.wire.TensorData("U8", (), b"x")})
         (root / "refs").mkdir()
         (root / "refs/main").write_text(revision)
         with (
@@ -47,45 +47,46 @@ class SafeTensorsTests(unittest.TestCase):
                 st.load(root)
 
     def test_in_memory_round_trip(self):
-        tensors = {"ids": st.TensorData("U8", (3,), b"abc")}
-        data = st.dumps(tensors, wire_metadata={"format": "pt"})
-        st.save(self.path, tensors, wire_metadata={"format": "pt"})
+        tensors = {"ids": st.wire.TensorData("U8", (3,), b"abc")}
+        data = st.dumps(tensors, metadata={"format": "pt"})
+        st.save(self.path, tensors, metadata={"format": "pt"})
         self.assertEqual(data, self.path.read_bytes())
         with st.loads(data) as archive:
             self.assertEqual(archive.read("ids"), b"abc")
-            self.assertEqual(dict(archive.wire_metadata), {"format": "pt"})
+            self.assertEqual(dict(archive.wire.metadata), {"format": "pt"})
         with self.assertRaises(ValueError):
             st.dumps(tensors, limits=st.TensorLimits(max_materialized_bytes=16))
         with self.assertRaises(ValueError), st.loads(data[:-1]):
             pass
 
     def test_wire_descriptors_match_standard_header_offsets(self):
-        values = st.TensorData(wire_dtype="U8", wire_shape=(2,), wire_data=b"ab")
-        st.save(self.path, {"values": values}, wire_metadata={"format": "pt"})
-        layout = st.wire_layout(self.path)
+        values = st.wire.TensorData(dtype="U8", shape=(2,), data=b"ab")
+        st.save(self.path, {"values": values}, metadata={"format": "pt"})
+        layout = st.wire.layout(self.path)
         stored = layout.select("values")
+        self.assertIs(stored.wire, layout.wire.tensors["values"])
         raw = self.path.read_bytes()
         payload_start = 8 + int.from_bytes(raw[:8], "little")
         header = json.loads(raw[8:payload_start])
-        self.assertEqual(layout.wire_header(), header)
+        self.assertEqual(layout.wire.header(), header)
         self.assertEqual(header["values"], {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]})
-        self.assertEqual((stored.wire_begin, stored.wire_end), (payload_start, payload_start + 2))
-        self.assertEqual(raw[stored.wire_begin:stored.wire_end], values.wire_data)
+        self.assertEqual((stored.wire.begin, stored.wire.end), (payload_start, payload_start + 2))
+        self.assertEqual(raw[stored.wire.begin:stored.wire.end], values.data)
         with st.load(self.path) as archive:
-            self.assertTrue(archive.wire_has_metadata)
-            self.assertEqual(archive.wire_metadata, header["__metadata__"])
-            self.assertEqual(archive.wire_data_start, payload_start)
-            info = archive.wire_tensors["values"]
-            self.assertEqual((info.wire_dtype, info.wire_shape, info.wire_bytes), ("U8", (2,), 2))
+            self.assertTrue(archive.wire.has_metadata)
+            self.assertEqual(archive.wire.metadata, header["__metadata__"])
+            self.assertEqual(archive.wire.data_start, payload_start)
+            info = archive.wire.tensors["values"]
+            self.assertEqual((info.dtype, info.shape, info.nbytes), ("U8", (2,), 2))
 
     def test_copy_selected_rows_and_reject_replaced_source(self):
-        st.save(self.path, {"x": st.TensorData("U8", (3, 2), b"abcdef")})
-        layout = st.wire_layout(self.path)
+        st.save(self.path, {"x": st.wire.TensorData("U8", (3, 2), b"abcdef")})
+        layout = st.wire.layout(self.path)
         subset = layout.select("x", rows=(1, 3))
         with st.loads(st.dumps({"y": subset})) as archive:
-            self.assertEqual(archive.wire_tensors["y"].wire_shape, (2, 2))
+            self.assertEqual(archive.wire.tensors["y"].shape, (2, 2))
             self.assertEqual(archive.read("y"), b"cdef")
-        st.save(self.path, {"x": st.TensorData("U8", (3, 2), b"123456")})
+        st.save(self.path, {"x": st.wire.TensorData("U8", (3, 2), b"123456")})
         with self.assertRaises(ValueError):
             st.dumps({"y": subset})
 
@@ -98,7 +99,7 @@ class SafeTensorsTests(unittest.TestCase):
         st.save(self.path, {"x": data})
         index = st.index([self.path])
         ref = index["x"]
-        self.assertEqual((ref.wire_dtype, ref.wire_shape), ("I32", tuple(data.shape)))
+        self.assertEqual((ref.wire.dtype, ref.wire.shape), ("I32", tuple(data.shape)))
         self.assertEqual((ref.dtype, ref.shape), (data.dtype, data.shape))
         self.assertTrue(torch.equal(ref.read(rows=(1, 9)), data[1:9]))
         _, mapped = next(st.read_tensors([ref]))
@@ -125,9 +126,9 @@ class SafeTensorsTests(unittest.TestCase):
         if not hasattr(torch, "float4_e2m1fn_x2"):
             self.skipTest("PyTorch lacks packed FP4")
         for shape in ((8,), (2, 4)):
-            st.save(self.path, {"x": st.TensorData("F4", shape, bytes(range(4)))})
+            st.save(self.path, {"x": st.wire.TensorData("F4", shape, bytes(range(4)))})
             ref = st.index(self.path)["x"]
-            self.assertEqual((ref.wire_dtype, ref.wire_shape, ref.wire_bytes), ("F4", shape, 4))
+            self.assertEqual((ref.wire.dtype, ref.wire.shape, ref.wire.nbytes), ("F4", shape, 4))
             value = ref.read()
             self.assertEqual((ref.dtype, ref.shape), (value.dtype, value.shape))
             self.assertEqual(ref.shape, (*shape[:-1], shape[-1] // 2))
@@ -145,21 +146,21 @@ class SafeTensorsTests(unittest.TestCase):
 
     def test_raw_wire_scalars_empty_packed_and_streams(self):
         tensors = {
-            "α": st.TensorData("U16", (2,), b"\x01\x00\x02\x00"),
-            "empty": st.TensorData("C64", (0, 2), b""),
-            "scalar": st.TensorData("BOOL", (), b"\x01"),
-            "packed": st.TensorData("F6_E2M3", (4,), bytes([1, 2, 3])),
+            "α": st.wire.TensorData("U16", (2,), b"\x01\x00\x02\x00"),
+            "empty": st.wire.TensorData("C64", (0, 2), b""),
+            "scalar": st.wire.TensorData("BOOL", (), b"\x01"),
+            "packed": st.wire.TensorData("F6_E2M3", (4,), bytes([1, 2, 3])),
         }
-        st.save(self.path, tensors, wire_metadata={"trainer": "Δ"})
+        st.save(self.path, tensors, metadata={"trainer": "Δ"})
         with st.load(self.path) as archive:
-            self.assertEqual(archive.wire_metadata, {"trainer": "Δ"})
-            self.assertEqual(archive.wire_tensors["empty"].wire_shape, (0, 2))
+            self.assertEqual(archive.wire.metadata, {"trainer": "Δ"})
+            self.assertEqual(archive.wire.tensors["empty"].shape, (0, 2))
             for name, tensor in tensors.items():
-                self.assertEqual(archive.read(name), tensor.wire_data)
-                self.assertEqual(b"".join(archive.chunks(name, size=2)), tensor.wire_data)
-                target = bytearray(len(tensor.wire_data))
-                self.assertEqual(archive.readinto(name, target), len(tensor.wire_data))
-                self.assertEqual(target, tensor.wire_data)
+                self.assertEqual(archive.read(name), tensor.data)
+                self.assertEqual(b"".join(archive.chunks(name, size=2)), tensor.data)
+                target = bytearray(len(tensor.data))
+                self.assertEqual(archive.readinto(name, target), len(tensor.data))
+                self.assertEqual(target, tensor.data)
             with self.assertRaises(ValueError):
                 archive.readinto("scalar", bytearray())
             with self.assertRaises(ValueError):
@@ -167,7 +168,7 @@ class SafeTensorsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 next(archive.chunks("scalar", 0))
             with self.assertRaises(TypeError):
-                archive.wire_tensors["new"] = None
+                archive.wire.tensors["new"] = None
 
     def test_invalid_headers_are_rejected_before_payload_access(self):
         good = dict(dtype="U8", shape=[2], data_offsets=[0, 2])
@@ -204,7 +205,7 @@ class SafeTensorsTests(unittest.TestCase):
 
     def test_native_multichunk_and_fallback(self):
         data = b"abcde" * 1_750_000
-        st.save(self.path, {"w": st.TensorData("U8", (len(data),), data)})
+        st.save(self.path, {"w": st.wire.TensorData("U8", (len(data),), data)})
         with st.load(self.path) as archive:
             self.assertEqual(archive.read("w"), data)
             start, end = archive.chunks("w")
@@ -233,11 +234,11 @@ class SafeTensorsTests(unittest.TestCase):
             self.assertEqual(module.wire_read_bytes(fd, 1, 2, False), b"bc")
 
     def test_reader_keeps_original_file_and_close_during_read(self):
-        st.save(self.path, {"w": st.TensorData("U8", (3,), b"old")})
+        st.save(self.path, {"w": st.wire.TensorData("U8", (3,), b"old")})
         entered, finish = threading.Event(), threading.Event()
         with st.load(self.path) as archive, ThreadPoolExecutor(max_workers=1) as workers:
             # New opens get the replacement, existing readers retain the original inode.
-            st.save(self.path, {"w": st.TensorData("U8", (3,), b"new")})
+            st.save(self.path, {"w": st.wire.TensorData("U8", (3,), b"new")})
             original = archive._fill
 
             def blocked(file, start, dest):
@@ -263,9 +264,9 @@ class SafeTensorsTests(unittest.TestCase):
     def test_failed_write_preserves_destination(self):
         self.path.write_bytes(b"original")
         for tensors in [
-            {"x": st.TensorData("U8", (1,), b"")},
-            {"__metadata__": st.TensorData("U8", (), b"o")},
-            {"x": st.TensorData("U8", (-1,), b"")},
+            {"x": st.wire.TensorData("U8", (1,), b"")},
+            {"__metadata__": st.wire.TensorData("U8", (), b"o")},
+            {"x": st.wire.TensorData("U8", (-1,), b"")},
         ]:
             with self.assertRaises(ValueError):
                 st.save(self.path, tensors)
@@ -320,7 +321,7 @@ class SafeTensorsTests(unittest.TestCase):
 
     def test_write_budgets_and_optional_adapter_visibility(self):
         self.path.write_bytes(b"keep")
-        tensors = {"a": st.TensorData("U8", (80,), bytes(80)), "b": st.TensorData("U8", (80,), bytes(80))}
+        tensors = {"a": st.wire.TensorData("U8", (80,), bytes(80)), "b": st.wire.TensorData("U8", (80,), bytes(80))}
         for limits in (
             st.TensorLimits(max_header_bytes=16),
             st.TensorLimits(max_tensors=1),
@@ -331,7 +332,7 @@ class SafeTensorsTests(unittest.TestCase):
                 st.save(self.path, tensors, limits=limits)
             self.assertEqual(self.path.read_bytes(), b"keep")
         with self.assertRaises(ValueError):
-            st.save(self.path, {}, wire_metadata={"k": "x" * 1000}, limits=st.TensorLimits(max_header_bytes=128))
+            st.save(self.path, {}, metadata={"k": "x" * 1000}, limits=st.TensorLimits(max_header_bytes=128))
         st.save(self.path, tensors)
         with st.load(
             self.path, limits=st.TensorLimits(max_materialized_bytes=1, max_chunk_bytes=3)

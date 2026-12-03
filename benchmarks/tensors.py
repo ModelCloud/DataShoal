@@ -27,7 +27,7 @@ def main():
         parser.error("mib and runs must be positive")
     data = np.arange(args.mib * (1 << 18), dtype=np.int32)
     expected = hashlib.sha256(memoryview(data)).digest()
-    raw = {"w": st.TensorData("I32", data.shape, data)}
+    raw = {"w": st.wire.TensorData("I32", data.shape, data)}
     arrays = {"w": data}
     chunk = 1 << 20
     with tempfile.TemporaryDirectory() as tmp:
