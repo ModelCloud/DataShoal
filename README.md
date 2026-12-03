@@ -7,6 +7,8 @@ artifacts with the Python standard library. The native API starts with
 `load()`. By default it reads local paths and the shared Hugging Face cache
 and makes **zero network requests**.
 
+[Documentation wiki](https://github.com/ModelCloud/DataShoal/wiki) · [Installation and quickstart](https://github.com/ModelCloud/DataShoal/wiki/Installation-and-Quickstart) · [Loading reference](https://github.com/ModelCloud/DataShoal/wiki/Loading-Reference)
+
 ```python
 from datashoal import DownloadConfig, load
 
@@ -23,7 +25,7 @@ config = load("org/model", type="model", file="config.json", download=DownloadCo
 A whole repository resolves to a snapshot directory. An individual model file
 resolves to a path. A supported dataset file opens as a row stream. For a
 named split, DataShoal first checks the pinned snapshot for a complete,
-unambiguous set of conventionally named JSONL, CSV or text shards, then uses
+unambiguous set of conventionally named Parquet, JSON, JSONL, CSV or text shards, then uses
 cached Viewer pages. `download=True` and `download=DownloadConfig()` permit filling a cache miss.
 Set `force=True` on the config to fetch fresh content even on a cache hit.
 Omitting `download` keeps the load offline.
