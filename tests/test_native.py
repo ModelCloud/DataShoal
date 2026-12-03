@@ -11,6 +11,87 @@ from datashoal._jit import native
 
 _native = native()
 
+
+def snappy_program(rng, size=None):
+    """Return (raw block, expected bytes) using every tag kind, near and far copies."""
+    out = bytearray()
+    tags = bytearray()
+    size = rng.randrange(1, 4000) if size is None else size
+    while len(out) < size:
+        room = size - len(out)
+        if not out or rng.random() < 0.3:
+            n = min(room, rng.choice([1, 2, 15, 16, 17, 60, 61, rng.randrange(1, 300)]))
+            data = rng.randbytes(n)
+            if n <= 60:
+                tags.append((n - 1) << 2)
+            else:
+                width = (n - 1).bit_length() + 7 >> 3
+                tags.append((59 + width) << 2)
+                tags += (n - 1).to_bytes(width, "little")
+            tags += data
+            out += data
+            continue
+        offset = min(len(out), rng.choice([1, 2, 3, 7, 8, 9, 15, 16, 17, rng.randrange(1, 70000)]))
+        kind = rng.choice([1, 2, 3]) if offset < 2048 else rng.choice([2, 3]) if offset < 65536 else 3
+        n = min(room, rng.randrange(4, 12) if kind == 1 else rng.choice([1, 16, 17, 33, 64, rng.randrange(1, 65)]))
+        if kind == 1 and n < 4:
+            kind = 2
+        if kind == 1:
+            tags += bytes([(offset >> 8) << 5 | (n - 4) << 2 | 1, offset & 255])
+        else:
+            tags.append((n - 1) << 2 | kind)
+            tags += offset.to_bytes(2 if kind == 2 else 4, "little")
+        for _ in range(n):
+            out.append(out[-offset])
+    length = bytearray()
+    value = len(out)
+    while value >= 128:
+        length.append(value & 127 | 128)
+        value >>= 7
+    length.append(value)
+    return bytes(length + tags), bytes(out)
+
+
+def lz4_program(rng, size=None):
+    """Return (frame, expected bytes) of linked LZ4 blocks with overlapping matches."""
+    out = bytearray()
+    frame = bytearray.fromhex("04224d18404082")  # Linked blocks, 64 KiB maximum.
+    size = rng.randrange(1, 20000) if size is None else size
+    while len(out) < size:
+        block = bytearray()
+        target = min(size, len(out) + rng.randrange(1, 9000))
+        while len(out) < target:
+            literals = rng.randbytes(min(target - len(out), rng.choice([0, 1, 14, 15, 16, 40, 300])))
+            if not out and not literals:
+                literals = rng.randbytes(1)
+            room = target - len(out) - len(literals)
+            match = min(room, rng.choice([4, 5, 18, 19, 20, 33, 300])) if room >= 4 else 0
+            token = min(len(literals), 15) << 4 | (min(match - 4, 15) if match else 0)
+            block.append(token)
+            if len(literals) >= 15:
+                rest = len(literals) - 15
+                while rest >= 255:
+                    block.append(255)
+                    rest -= 255
+                block.append(rest)
+            block += literals
+            out += literals
+            if not match:
+                break
+            offset = min(len(out), rng.choice([1, 2, 3, 7, 8, 15, 16, 17, rng.randrange(1, 65536)]))
+            block += offset.to_bytes(2, "little")
+            if match - 4 >= 15:
+                rest = match - 4 - 15
+                while rest >= 255:
+                    block.append(255)
+                    rest -= 255
+                block.append(rest)
+            for _ in range(match):
+                out.append(out[-offset])
+        frame += len(block).to_bytes(4, "little") + block
+    frame += bytes(4)
+    return bytes(frame), bytes(out)
+
 @unittest.skipIf(_native is None, "source checkout without compiled accelerator")
 class NativeTests(unittest.TestCase):
     def test_shared_immutable_inputs(self):
@@ -59,6 +140,93 @@ class NativeTests(unittest.TestCase):
             _native.snappy(bytes(1), 256 << 20)
         with self.assertRaises(ValueError):
             _native.records((), (), 0, 1 << 32)
+
+    def test_copy_lanes_match_portable_codecs(self):
+        from unittest.mock import patch
+
+        from datashoal import _jit, _parquet_codec
+        from datashoal.xet import _lz4
+
+        rng = random.Random(2026)
+        for size in (1, 15, 16, 17, 79, 80, 81, 200, 4096, None, None, None):
+            block, expected = snappy_program(rng, size)
+            self.assertEqual(_native.snappy(block, len(expected)), expected)
+            with patch.object(_jit, "_module", None):
+                self.assertEqual(_parquet_codec.snappy(block, len(expected)), expected)
+            frame, expected = lz4_program(rng, size)
+            self.assertEqual(_native.lz4(frame, len(expected)), expected)
+            with patch.object(_jit, "_module", None):
+                self.assertEqual(_lz4(frame, len(expected)), expected)
+            for cut in (1, 2, 17):
+                with self.assertRaises(ValueError):
+                    _native.snappy(block[:-cut], len(expected)) if len(block) > cut else _native.snappy(b"", 1)
+
+    def test_blake3_lane_boundaries(self):
+        data = random.Random(5).randbytes(70000)
+        key = bytes(range(32))
+        for size in (0, 1, 64, 1023, 1024, 1025, 2048, 4095, 4096, 4097, 8191, 8192, 8193, 12288, 16384, 69999):
+            self.assertEqual(_native.keyed(data[:size], key), _blake3.keyed(data[:size], key), size)
+
+    def test_chunk_scan_lengths(self):
+        rng = random.Random(8)
+        for length in (8190, 8191, 8192, 8193, 70000, 131072, 140000):
+            data = rng.randbytes(length)
+            for start in (0, 3):
+                end = min(start + 131072, len(data))
+                state = 0
+                for i in range(start + 8192 - 64, end):
+                    state = ((state << 1) + TABLE[data[i]]) & 0xFFFFFFFFFFFFFFFF
+                    if i + 1 >= start + 8192 and state >> 48 == 0:
+                        end = i + 1
+                        break
+                self.assertEqual(_native.boundary(data, start), end)
+
+    def test_pack_arrays_leaves_strings_unchanged(self):
+        import sys
+
+        values = ["ascii", "latin \xe9", "\u4e2d\u6587" * 100, "\U0001f600", ""]
+        sizes = [sys.getsizeof(v) for v in values]
+        packed = _native.pack_arrays(values, True)
+        expected = b"".join(len(v.encode()).to_bytes(4, "little") + v.encode() for v in values)
+        self.assertEqual(packed, expected)
+        # Encoding must not attach CPython's cached UTF-8 copy to caller strings.
+        self.assertEqual([sys.getsizeof(v) for v in values], sizes)
+        # A UTF-8 copy CPython already attached is reused verbatim.
+        import ctypes
+
+        cached = ["".join(map(chr, range(0x4E00, 0x4E40))), "caf\xe9 " * 9]
+        ctypes.pythonapi.PyUnicode_AsUTF8.argtypes = [ctypes.py_object]
+        ctypes.pythonapi.PyUnicode_AsUTF8.restype = ctypes.c_void_p
+        for value in cached:
+            ctypes.pythonapi.PyUnicode_AsUTF8(value)
+        expected = b"".join(len(v.encode()).to_bytes(4, "little") + v.encode() for v in cached)
+        self.assertEqual(_native.pack_arrays(cached, True), expected)
+        with self.assertRaises(UnicodeEncodeError):
+            _native.pack_arrays(["ok", "\ud800"], True)
+        with self.assertRaises(TypeError):
+            _native.pack_arrays([b"x"], True)
+
+    @unittest.skipUnless(hasattr(_native, "tensor_read"), "positional reads unavailable")
+    def test_tensor_read_parallel_and_truncated(self):
+        import os
+        import tempfile
+
+        data = random.Random(4).randbytes(1 << 20) * 40  # Crosses the parallel threshold.
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "t.bin")
+            with open(path, "wb") as handle:
+                handle.write(data)
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                for start, size in ((0, len(data)), (12345, len(data) - 12345 - 7), (1, 33 << 20)):
+                    self.assertEqual(_native.tensor_read(fd, start, size, False), data[start : start + size])
+                    copy = _native.tensor_read(fd, start, size, True, 1 << 20)
+                    self.assertIsInstance(copy, bytearray)
+                    self.assertEqual(copy, data[start : start + size])
+                with self.assertRaises(ValueError):
+                    _native.tensor_read(fd, 1, len(data), False)
+            finally:
+                os.close(fd)
 
     def test_compact_boolean_collection(self):
         import io

@@ -8,66 +8,86 @@
 #include <string.h>
 #include "gear.h"
 
-static uint32_t read32(const uint8_t *p) {
+// Detaching the thread state costs more than decoding a few KiB, so short work
+// keeps it. Only immutable input and private output are touched either way.
+#define DS_NOGIL_MIN 16384
+#define DS_NOGIL_BEGIN(work)                                                                       \
+    {                                                                                              \
+        PyThreadState *ds_saved_ = (uint64_t)(work) >= DS_NOGIL_MIN ? PyEval_SaveThread() : NULL;
+#define DS_NOGIL_END                                                                               \
+    if (ds_saved_)                                                                                 \
+        PyEval_RestoreThread(ds_saved_);                                                           \
+    }
+
+static inline uint32_t read32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-static uint32_t rotate(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+// BLAKE3 uses one fixed message schedule. Expanding it lets every round index
+// its message words directly instead of permuting a copy.
+static const uint8_t b3_schedule[7][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+    {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+    {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+    {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+    {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+    {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13}};
 
-static void mix(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t x, uint32_t y) {
-    *a += *b + x;
-    *d = rotate(*d ^ *a, 16);
-    *c += *d;
-    *b = rotate(*b ^ *c, 12);
-    *a += *b + y;
-    *d = rotate(*d ^ *a, 8);
-    *c += *d;
-    *b = rotate(*b ^ *c, 7);
-}
-
-static void compress(uint32_t cv[8], const uint32_t words[16], uint64_t counter, uint32_t length,
-                     uint32_t flags) {
-    static const unsigned perm[16] = {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
-    uint32_t v[16], m[16], next[16];
-    memcpy(v, cv, 32);
-    memcpy(m, words, 64);
-    v[8] = 0x6a09e667;
-    v[9] = 0xbb67ae85;
-    v[10] = 0x3c6ef372;
-    v[11] = 0xa54ff53a;
-    v[12] = (uint32_t)counter;
-    v[13] = (uint32_t)(counter >> 32);
-    v[14] = length;
-    v[15] = flags;
-    for (int round = 0; round < 7; round++) {
-        for (int i = 0; i < 4; i++)
-            mix(&v[i], &v[4 + i], &v[8 + i], &v[12 + i], m[2 * i], m[2 * i + 1]);
-        for (int i = 0; i < 4; i++)
-            mix(&v[i], &v[4 + (i + 1) % 4], &v[8 + (i + 2) % 4], &v[12 + (i + 3) % 4], m[8 + 2 * i],
-                m[9 + 2 * i]);
-        for (int i = 0; i < 16; i++)
-            next[i] = m[perm[i]];
-        memcpy(m, next, 64);
+#define B3_ROTR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+#define B3_G(a, b, c, d, x, y)                                                                     \
+    do {                                                                                           \
+        a += b + (x);                                                                              \
+        d = B3_ROTR(d ^ a, 16);                                                                    \
+        c += d;                                                                                    \
+        b = B3_ROTR(b ^ c, 12);                                                                    \
+        a += b + (y);                                                                              \
+        d = B3_ROTR(d ^ a, 8);                                                                     \
+        c += d;                                                                                    \
+        b = B3_ROTR(b ^ c, 7);                                                                     \
+    } while (0)
+// Seven rounds over locals v0..v15 and message array m. Works for scalars and
+// for GCC/Clang lane vectors alike.
+#define B3_ROUNDS(m)                                                                               \
+    for (int r = 0; r < 7; r++) {                                                                  \
+        const uint8_t *s = b3_schedule[r];                                                         \
+        B3_G(v0, v4, v8, v12, m[s[0]], m[s[1]]);                                                   \
+        B3_G(v1, v5, v9, v13, m[s[2]], m[s[3]]);                                                   \
+        B3_G(v2, v6, v10, v14, m[s[4]], m[s[5]]);                                                  \
+        B3_G(v3, v7, v11, v15, m[s[6]], m[s[7]]);                                                  \
+        B3_G(v0, v5, v10, v15, m[s[8]], m[s[9]]);                                                  \
+        B3_G(v1, v6, v11, v12, m[s[10]], m[s[11]]);                                                \
+        B3_G(v2, v7, v8, v13, m[s[12]], m[s[13]]);                                                 \
+        B3_G(v3, v4, v9, v14, m[s[14]], m[s[15]]);                                                 \
     }
-    for (int i = 0; i < 8; i++)
-        cv[i] = v[i] ^ v[i + 8];
-}
 
 enum { START = 1, END = 2, PARENT = 4, ROOT = 8, KEYED = 16 };
+#define B3_IV0 0x6a09e667u
+#define B3_IV1 0xbb67ae85u
+#define B3_IV2 0x3c6ef372u
+#define B3_IV3 0xa54ff53au
 
-static void subtree(uint32_t result[8], const uint32_t key[8], const uint8_t *p, size_t size,
-                    uint64_t counter, uint32_t flags) {
+static void compress(uint32_t cv[8], const uint32_t m[16], uint64_t counter, uint32_t length,
+                     uint32_t flags) {
+    uint32_t v0 = cv[0], v1 = cv[1], v2 = cv[2], v3 = cv[3], v4 = cv[4], v5 = cv[5], v6 = cv[6],
+             v7 = cv[7], v8 = B3_IV0, v9 = B3_IV1, v10 = B3_IV2, v11 = B3_IV3,
+             v12 = (uint32_t)counter, v13 = (uint32_t)(counter >> 32), v14 = length, v15 = flags;
+    B3_ROUNDS(m)
+    cv[0] = v0 ^ v8;
+    cv[1] = v1 ^ v9;
+    cv[2] = v2 ^ v10;
+    cv[3] = v3 ^ v11;
+    cv[4] = v4 ^ v12;
+    cv[5] = v5 ^ v13;
+    cv[6] = v6 ^ v14;
+    cv[7] = v7 ^ v15;
+}
+
+// Hash one chunk of at most 1024 bytes. A zero-length chunk is one empty block.
+static void b3_chunk(uint32_t result[8], const uint32_t key[8], const uint8_t *p, size_t size,
+                     uint64_t counter, uint32_t flags) {
     uint32_t words[16];
     memcpy(result, key, 32);
-    if (size > 1024) {
-        size_t left = 1024;
-        while (left <= (size - 1) / 2)
-            left *= 2;
-        subtree(words, key, p, left, counter, 0);
-        subtree(words + 8, key, p + left, size - left, counter + left / 1024, 0);
-        compress(result, words, 0, 64, KEYED | PARENT | flags);
-        return;
-    }
     uint32_t start = START;
     while (size > 64) {
         for (int i = 0; i < 16; i++)
@@ -84,6 +104,111 @@ static void subtree(uint32_t result[8], const uint32_t key[8], const uint8_t *p,
     compress(result, words, counter, (uint32_t)size, KEYED | start | END | flags);
 }
 
+static void b3_parent(uint32_t result[8], const uint32_t key[8], const uint32_t left[8],
+                      const uint32_t right[8], uint32_t flags) {
+    uint32_t words[16];
+    memcpy(words, left, 32);
+    memcpy(words + 8, right, 32);
+    memcpy(result, key, 32);
+    compress(result, words, 0, 64, KEYED | PARENT | flags);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+// Hash LANES consecutive full chunks at once, one chunk per vector lane, then
+// reduce them into their subtree. Outputs live on the stack; inputs are read only.
+#define B3_DEFINE_LANES(NAME, VT, LANES, ATTR)                                                     \
+    ATTR static void NAME(uint32_t result[8], const uint32_t key[8], const uint8_t *p,             \
+                          uint64_t counter, uint32_t flags) {                                      \
+        VT cv[8], m[16];                                                                           \
+        uint32_t lo[LANES], hi[LANES];                                                             \
+        for (int l = 0; l < LANES; l++) {                                                          \
+            lo[l] = (uint32_t)(counter + (uint64_t)l);                                             \
+            hi[l] = (uint32_t)((counter + (uint64_t)l) >> 32);                                     \
+        }                                                                                          \
+        VT vlo, vhi;                                                                               \
+        memcpy(&vlo, lo, sizeof(vlo));                                                             \
+        memcpy(&vhi, hi, sizeof(vhi));                                                             \
+        for (int i = 0; i < 8; i++)                                                                \
+            cv[i] = (VT){0} + key[i];                                                              \
+        for (int block = 0; block < 16; block++) {                                                 \
+            uint32_t lanes[16][LANES];                                                             \
+            for (int l = 0; l < LANES; l++)                                                        \
+                for (int w = 0; w < 16; w++)                                                       \
+                    lanes[w][l] = read32(p + (size_t)l * 1024 + (size_t)block * 64 + 4 * (size_t)w); \
+            memcpy(m, lanes, sizeof(m));                                                           \
+            uint32_t f = KEYED | (block == 0 ? START : 0) | (block == 15 ? END : 0);               \
+            VT v0 = cv[0], v1 = cv[1], v2 = cv[2], v3 = cv[3], v4 = cv[4], v5 = cv[5],             \
+               v6 = cv[6], v7 = cv[7], v8 = (VT){0} + B3_IV0, v9 = (VT){0} + B3_IV1,               \
+               v10 = (VT){0} + B3_IV2, v11 = (VT){0} + B3_IV3, v12 = vlo, v13 = vhi,               \
+               v14 = (VT){0} + 64u, v15 = (VT){0} + f;                                             \
+            B3_ROUNDS(m)                                                                           \
+            cv[0] = v0 ^ v8;                                                                       \
+            cv[1] = v1 ^ v9;                                                                       \
+            cv[2] = v2 ^ v10;                                                                      \
+            cv[3] = v3 ^ v11;                                                                      \
+            cv[4] = v4 ^ v12;                                                                      \
+            cv[5] = v5 ^ v13;                                                                      \
+            cv[6] = v6 ^ v14;                                                                      \
+            cv[7] = v7 ^ v15;                                                                      \
+        }                                                                                          \
+        uint32_t out[LANES][8];                                                                    \
+        for (int i = 0; i < 8; i++)                                                                \
+            for (int l = 0; l < LANES; l++)                                                        \
+                out[l][i] = cv[i][l];                                                              \
+        for (int n = LANES; n > 2; n /= 2)                                                         \
+            for (int l = 0; l < n / 2; l++)                                                        \
+                b3_parent(out[l], key, out[2 * l], out[2 * l + 1], 0);                             \
+        b3_parent(result, key, out[0], out[1], flags);                                             \
+    }
+
+typedef uint32_t b3_v4 __attribute__((vector_size(16)));
+B3_DEFINE_LANES(b3_lanes4, b3_v4, 4, )
+#if defined(__x86_64__) || defined(__i386__)
+#define B3_AVX2 1
+typedef uint32_t b3_v8 __attribute__((vector_size(32)));
+B3_DEFINE_LANES(b3_lanes8, b3_v8, 8, __attribute__((target("avx2"))))
+static int b3_have_avx2(void) {
+    static int cached = -1;
+    int value = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (value < 0) {
+        __builtin_cpu_init();
+        value = __builtin_cpu_supports("avx2") ? 1 : 0;
+        __atomic_store_n(&cached, value, __ATOMIC_RELAXED);
+    }
+    return value;
+}
+#endif
+#endif
+
+// Left subtrees always hold a power-of-two count of full chunks, so they map
+// onto whole lane groups. The partial right edge falls back to scalar chunks.
+static void subtree(uint32_t result[8], const uint32_t key[8], const uint8_t *p, size_t size,
+                    uint64_t counter, uint32_t flags) {
+    if (size <= 1024) {
+        b3_chunk(result, key, p, size, counter, flags);
+        return;
+    }
+#ifdef B3_AVX2
+    if (size == 8192 && b3_have_avx2()) {
+        b3_lanes8(result, key, p, counter, flags);
+        return;
+    }
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    if (size == 4096) {
+        b3_lanes4(result, key, p, counter, flags);
+        return;
+    }
+#endif
+    uint32_t left_cv[8], right_cv[8];
+    size_t left = 1024;
+    while (left <= (size - 1) / 2)
+        left *= 2;
+    subtree(left_cv, key, p, left, counter, 0);
+    subtree(right_cv, key, p + left, size - left, counter + left / 1024, 0);
+    b3_parent(result, key, left_cv, right_cv, flags);
+}
+
 static PyObject *keyed(PyObject *self, PyObject *args) {
     PyObject *data, *key;
     if (!PyArg_ParseTuple(args, "SS:keyed", &data, &key))
@@ -97,11 +222,31 @@ static PyObject *keyed(PyObject *self, PyObject *args) {
     uint32_t k[8], result[8];
     for (int i = 0; i < 8; i++)
         k[i] = read32((const uint8_t *)PyBytes_AS_STRING(key) + 4 * i);
-    Py_BEGIN_ALLOW_THREADS subtree(result, k, p, size, 0, ROOT);
-    Py_END_ALLOW_THREADS uint8_t digest[32];
+    DS_NOGIL_BEGIN(size)
+    subtree(result, k, p, size, 0, ROOT);
+    DS_NOGIL_END
+    uint8_t digest[32];
     for (int i = 0; i < 32; i++)
         digest[i] = (uint8_t)(result[i / 4] >> (8 * (i % 4)));
     return PyBytes_FromStringAndSize((const char *)digest, 32);
+}
+
+// The gear hash at position i covers bytes i-63..i. Warm it on the 64 bytes
+// before the first eligible cut, then test every later position. Returns the
+// cut length; the caller bounds n to one maximum chunk.
+static Py_ssize_t gear_cut(const uint8_t *p, Py_ssize_t n) {
+    const Py_ssize_t first = 8192 - 1;
+    if (n <= first)
+        return n;
+    uint64_t state = 0;
+    for (Py_ssize_t i = first - 64; i < first; i++)
+        state = (state << 1) + gear[p[i]];
+    for (Py_ssize_t i = first; i < n; i++) {
+        state = (state << 1) + gear[p[i]];
+        if (state < (UINT64_C(1) << 48))
+            return i + 1;
+    }
+    return n;
 }
 
 static PyObject *boundary(PyObject *self, PyObject *args) {
@@ -116,15 +261,10 @@ static PyObject *boundary(PyObject *self, PyObject *args) {
     }
     const uint8_t *p = (const uint8_t *)PyBytes_AS_STRING(data) + start;
     Py_ssize_t n = Py_MIN(total - start, 131072);
-    uint64_t state = 0;
-    Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 8192 - 64; i < n; i++) {
-        state = (state << 1) + gear[p[i]];
-        if (i + 1 >= 8192 && (state >> 48) == 0) {
-            n = i + 1;
-            break;
-        }
-    }
-    Py_END_ALLOW_THREADS return PyLong_FromSsize_t(start + n);
+    DS_NOGIL_BEGIN(n)
+    n = gear_cut(p, n);
+    DS_NOGIL_END
+    return PyLong_FromSsize_t(start + n);
 }
 
 // Parse a length nibble with the LZ4 extension bytes. Input is bounded by one Xet chunk.
@@ -176,10 +316,18 @@ static int decode_frame(const uint8_t *p, size_t size, uint8_t *out, size_t expe
             while (p < stop) {
                 unsigned token = *p++;
                 size_t literals = token >> 4, match = token & 15;
-                if (!length(&p, stop, &literals) || literals > (size_t)(stop - p) ||
-                    literals > expected - used)
-                    return 0;
-                memcpy(out + used, p, literals);
+                // Short literal runs copy one fixed 16-byte lane when both the
+                // frame and the output have that much room; only `literals` count.
+                if (literals < 15 && (size_t)(end - p) >= 16 && expected - used >= 16) {
+                    if (literals > (size_t)(stop - p))
+                        return 0;
+                    memcpy(out + used, p, 16);
+                } else {
+                    if (!length(&p, stop, &literals) || literals > (size_t)(stop - p) ||
+                        literals > expected - used)
+                        return 0;
+                    memcpy(out + used, p, literals);
+                }
                 used += literals;
                 p += literals;
                 if (p == stop)
@@ -193,6 +341,17 @@ static int decode_frame(const uint8_t *p, size_t size, uint8_t *out, size_t expe
                 match += 4;
                 if (match > expected - used)
                     return 0;
+                uint8_t *dest = out + used;
+                // Each 16-byte lane reads history at least 16 bytes behind it, so
+                // it never observes its own output. Lanes may overshoot the match
+                // by up to 15 bytes of not-yet-decoded output; later sequences
+                // overwrite them and a short frame is rejected as a whole.
+                if (offset >= 16 && expected - used >= match + 15) {
+                    for (size_t k = 0; k < match; k += 16)
+                        memcpy(dest + k, dest + k - offset, 16);
+                    used += match;
+                    continue;
+                }
                 // Expand overlapping matches by doubling the available prefix.
                 size_t available = offset;
                 while (match) {
@@ -228,13 +387,17 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
     uint8_t *out = (uint8_t *)PyBytes_AS_STRING(result);
     const uint8_t *src = (const uint8_t *)PyBytes_AS_STRING(frame);
     int ok;
-    Py_BEGIN_ALLOW_THREADS ok = decode_frame(src, (size_t)size, out, (size_t)expected);
-    Py_END_ALLOW_THREADS if (ok) return result;
+    DS_NOGIL_BEGIN(expected)
+    ok = decode_frame(src, (size_t)size, out, (size_t)expected);
+    DS_NOGIL_END
+    if (ok)
+        return result;
     Py_DECREF(result);
     PyErr_SetString(PyExc_ValueError, "Invalid Xet LZ4 frame");
     return NULL;
 }
 
+#include "unicode.h"
 #include "parquet.h"
 #include "safetensors.h"
 #include "compact.h"

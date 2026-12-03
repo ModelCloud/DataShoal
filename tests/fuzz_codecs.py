@@ -81,6 +81,21 @@ def check_case(rng, root, native, pool):
         assert fast == outcome(lambda: _parquet_codec.snappy(block, len(payload)))
 
     from datashoal.xet import _lz4
+    from test_native import lz4_program, snappy_program
+
+    # Programs with near and overlapping copies reach the lane fast paths.
+    block, expected = snappy_program(rng)
+    assert native.snappy(block, len(expected)) == expected
+    block = mutate(rng, block)
+    fast = outcome(lambda: native.snappy(block, len(expected)))
+    with patch.object(_jit, "_module", None):
+        assert fast == outcome(lambda: _parquet_codec.snappy(block, len(expected)))
+    frame, expected = lz4_program(rng)
+    assert native.lz4(frame, len(expected)) == expected
+    frame = mutate(rng, frame)
+    fast = outcome(lambda: native.lz4(frame, len(expected)))
+    with patch.object(_jit, "_module", None):
+        assert fast == outcome(lambda: _lz4(frame, len(expected)))
 
     frame = (
         bytes.fromhex("04224d18604082")
