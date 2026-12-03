@@ -30,7 +30,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT))
 from datashoal import Parquet, _jit  # noqa: E402
 
 SIZES = {"small": 64, "medium": 8_000, "large": 200_000}
@@ -42,7 +42,7 @@ def load_build(tree, cache):
     """Compile a checkout's accelerator in a subprocess and load it under a private name."""
     code = "import sys; sys.path.insert(0, sys.argv[1]); from datashoal._jit import native; print(native().__file__)"
     env = dict(os.environ, DATASHOAL_JIT_CACHE=str(cache))
-    path = subprocess.run([sys.executable, "-c", code, str(Path(tree) / "src")], env=env, check=True,
+    path = subprocess.run([sys.executable, "-c", code, str(Path(tree) / "src" if (Path(tree) / "src" / "datashoal").is_dir() else Path(tree))], env=env, check=True,
                           capture_output=True, text=True).stdout.strip().splitlines()[-1]
     spec = importlib.util.spec_from_file_location("datashoal._native", path)
     module = importlib.util.module_from_spec(spec)

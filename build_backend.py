@@ -27,9 +27,17 @@ def _metadata():
     ).encode("utf-8")
 
 
+PACKAGE = ROOT / "datashoal"
+
+
 def _sources():
-    src = ROOT / "src"
-    return sorted(path for pattern in ("*.py", "*.c", "*.h") for path in src.rglob(pattern))
+    """Package sources shipped in both distributions: Python modules and native C sources."""
+    return sorted(
+        path
+        for pattern in ("*.py", "*.c", "*.h")
+        for path in PACKAGE.rglob(pattern)
+        if "__pycache__" not in path.parts
+    )
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
@@ -37,7 +45,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     filename = f"{DIST}-{tag}.whl"
     info = f"{DIST}.dist-info"
     files = {
-        path.relative_to(ROOT / "src").as_posix(): path.read_bytes()
+        path.relative_to(ROOT).as_posix(): path.read_bytes()
         for path in _sources()
     }
     files[f"{info}/METADATA"] = _metadata()
@@ -59,7 +67,6 @@ def build_sdist(sdist_directory, config_settings=None):
     filename = f"{DIST}.tar.gz"
     paths = [ROOT / name for name in ("pyproject.toml", "README.md", "build_backend.py")]
     paths.extend(_sources())
-    paths.extend(sorted((ROOT / "tests").rglob("*.py")))
     with tarfile.open(Path(sdist_directory) / filename, "w:gz") as archive:
         for path in paths:
             archive.add(path, arcname=f"{DIST}/{path.relative_to(ROOT).as_posix()}")

@@ -11,7 +11,7 @@ Read the [project contract](../../../AGENTS.md) first.
 3. Run both suites from the repository root. Substitute your interpreter paths. The free-threaded runner checks the build flag and actual GIL state before and after the suite.
 
 ```sh
-PYTHONPATH=src python3 -S -m unittest discover -s tests
+python3 -S -m unittest discover -s tests
 python3.14t -X gil=0 -S tests/run_free_threaded.py
 ```
 
