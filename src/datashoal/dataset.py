@@ -1,3 +1,4 @@
+import csv
 import gzip
 import json
 import random
@@ -58,8 +59,28 @@ class Dataset:
 
 
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
-    opener = gzip.open if path.suffix.lower() == ".gz" else open
-    with opener(path, "rt", encoding="utf-8") as stream:
+    opener = open
+    if path.suffix.lower() == ".gz":
+        opener = gzip.open
+    elif path.suffix.lower() == ".zst":
+        try:
+            from compression import zstd
+        except ImportError as exc:
+            raise RuntimeError("Reading .zst shards requires Python 3.14+ with compression.zstd") from exc
+        opener = zstd.open
+    with opener(path, "rt", encoding="utf-8", newline="" if kind == ".csv" else None) as stream:
+        if kind == ".csv":
+            reader = csv.DictReader(stream)
+            fields = reader.fieldnames
+            if fields is None:
+                return
+            if len(set(fields)) != len(fields) or "" in fields:
+                raise ValueError(f"{path}: expected distinct nonempty CSV headers")
+            for row in reader:
+                if None in row or None in row.values():
+                    raise ValueError(f"{path}:{reader.line_num}: incorrect CSV field count")
+                yield row
+            return
         for number, line in enumerate(stream, 1):
             if kind == ".txt":
                 yield {"text": line.removesuffix("\n")}
@@ -76,16 +97,16 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
 
 
 def read(*paths: str | Path) -> Dataset:
-    """Stream UTF-8 .jsonl or .txt shards, optionally gzipped, in argument order."""
+    """Stream local JSONL, CSV or text shards in argument order."""
     if not paths:
         raise ValueError("supply at least one shard path")
     shards = []
     for value in paths:
         path = Path(value)
-        name = path.with_suffix("") if path.suffix.lower() == ".gz" else path
+        name = path.with_suffix("") if path.suffix.lower() in {".gz", ".zst"} else path
         kind = name.suffix.lower()
-        if kind not in {".jsonl", ".txt"}:
-            raise ValueError(f"{path}: expected .jsonl, .txt, .jsonl.gz, or .txt.gz")
+        if kind not in {".jsonl", ".csv", ".txt"}:
+            raise ValueError(f"{path}: expected .jsonl, .csv or .txt, optionally with .gz or .zst")
         shards.append((path, kind))
 
     def rows() -> Iterator[Row]:
