@@ -2,13 +2,25 @@
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import hub
 from .dataset import read
 
 
-def _cached_split(repo, split, config, commit):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DownloadConfig:
+    """Permit remote downloads and optionally refresh already cached content."""
+
+    force: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.force, bool):
+            raise TypeError("force must be a boolean")
+
+
+def _cached_split(repo, split, config, commit, token, force):
     """Recognize unambiguous, conventional source shards in a complete cached tree."""
     root = hub._repo_dir(repo)
     manifest = root / "trees" / f"{commit}.json"
@@ -29,25 +41,33 @@ def _cached_split(repo, split, config, commit):
             continue
         key = (path.parent, match[2], match[3], match[4])
         local = root / "snapshots" / commit / path
-        if not local.is_file() or local.stat().st_size != meta["size"]:
+        if not force and (not local.is_file() or local.stat().st_size != meta["size"]):
             return None
         groups.setdefault(key, []).append((int(match[1] or 0), local))
     if len(groups) == 1:
         key, files = next(iter(groups.items()))
         files.sort()
         if len(files) == int(key[1] or 1) and all(i == index for index, (i, _) in enumerate(files)):
-            return read(*(path for _, path in files))
+            paths = [path for _, path in files]
+            if force:
+                for path in paths:
+                    name = path.relative_to(root / "snapshots" / commit).as_posix()
+                    hub._snapshot_file(repo, "dataset", root, commit, name, listing["files"][name], token, force=True)
+            return read(*paths)
     return None
 
 
-def load(source, *, type, file=None, split=None, config="default", revision=None, download=False, token=None, provider="hf"):
+def load(source, *, type, file=None, split=None, config="default", revision=None, download: bool | DownloadConfig = False, token=None, provider="hf"):
     """Open a local path, a cached repository, an individual file, or a dataset split.
 
     Whole repositories and model files return paths. Dataset files and named
-    splits return repeatable row streams. Network access requires download=True.
+    splits return repeatable row streams. Pass True or a DownloadConfig to permit network access.
     """
-    if not isinstance(download, bool):
-        raise TypeError("download must be a boolean")
+    if not isinstance(download, (bool, DownloadConfig)):
+        raise TypeError("download must be a boolean or DownloadConfig")
+    force = isinstance(download, DownloadConfig) and download.force
+    allow_download = download is not False
+    offline = hub._offline(not allow_download)
     if type not in ("model", "dataset"):
         raise ValueError("type must be model or dataset")
     if split is not None and (file is not None or type != "dataset"):
@@ -63,18 +83,19 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
         path = local / hub._relative(file) if file is not None else local
         if not path.exists():
             raise FileNotFoundError(path)
+    elif force and offline:
+        raise PermissionError("HF_HUB_OFFLINE disables forced downloads")
     elif provider == "modelscope":
         from . import modelscope
         if split is not None:
             raise ValueError("Select a ModelScope dataset shard by filename")
-        path = modelscope._artifact(source, type, file, revision, token, not hub._offline(not download))
+        path = modelscope._artifact(source, type, file, revision, token, not offline, force=force)
     elif split is not None:
-        offline = hub._offline(not download)
-        commit = hub._resolve_commit(source, revision, offline, token)
-        cached = _cached_split(source, split, config, commit)
-        return cached if cached is not None else hub._split_rows(source, config, split, commit, token, offline)
+        commit = hub._resolve_commit(source, revision, offline, token, force=force)
+        cached = _cached_split(source, split, config, commit, token, force)
+        return cached if cached is not None else hub._split_rows(source, config, split, commit, token, offline, force=force)
     else:
-        path = hub._artifact(source, type, file, revision, token, download)
+        path = hub._artifact(source, type, file, revision, token, allow_download, force=force)
     return read(path) if type == "dataset" and path.is_file() else path
 
 

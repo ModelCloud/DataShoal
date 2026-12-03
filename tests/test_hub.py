@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import hashlib
 import io
 import json
@@ -7,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import download, read, hf_compat
+from datashoal import DownloadConfig, download, load, read, hf_compat
 
 COMMIT = "a" * 40
 
@@ -34,6 +36,56 @@ class HubTests(unittest.TestCase):
         with patch("datashoal.hub._open", side_effect=AssertionError):
             self.assertEqual(download("demo/fish", "data/train.csv", local_only=True), path)
             self.assertEqual(download("demo/fish", "data/train.csv", revision=COMMIT, local_only=False), path)
+
+    def test_force_refresh_and_offline_read_during_transfer(self):
+        data = b"checkpoint"
+        name = "weights.bin"
+        oid = hashlib.sha256(data).hexdigest()
+        info = {"sha": COMMIT, "siblings": [{"rfilename": name, "size": len(data),
+                                              "blobId": "b" * 40, "lfs": {"sha256": oid}}]}
+        def metadata(*_):
+            return Response(json.dumps(info).encode())
+        def fetch(config):
+            return load("demo/model", type="model", file=name, download=config)
+        with patch("datashoal.hub._open", side_effect=metadata), patch("datashoal.xet.reconstruct", return_value=[data]):
+            path = fetch(DownloadConfig())
+        with patch("datashoal.hub._open", side_effect=AssertionError):
+            self.assertEqual(fetch(DownloadConfig()), path)
+            with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), self.assertRaises(PermissionError):
+                fetch(DownloadConfig(force=True))
+        started, release = Event(), Event()
+        def broken(*_):
+            yield b"bad"
+            started.set()
+            self.assertTrue(release.wait(5))
+        with patch("datashoal.hub._open", side_effect=metadata), patch("datashoal.xet.reconstruct", broken):
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(fetch, DownloadConfig(force=True))
+                try:
+                    self.assertTrue(started.wait(5))
+                    self.assertEqual(fetch(False).read_bytes(), data)
+                finally:
+                    release.set()
+                with self.assertRaises(ValueError):
+                    pending.result(timeout=5)
+        self.assertEqual(path.read_bytes(), data)
+        # A snapshot made by another client can contain ordinary files.
+        path.unlink()
+        path.write_bytes(b"x" * len(data))
+        with patch("datashoal.hub._open", side_effect=metadata), patch("datashoal.xet.reconstruct", return_value=[data]):
+            self.assertEqual(fetch(DownloadConfig(force=True)).read_bytes(), data)
+
+    def test_force_refreshes_viewer_page(self):
+        def page(value):
+            return Response(json.dumps({"rows": [{"row_idx": 0, "row": {"id": value}}],
+                                        "num_rows_total": 1}).encode())
+        def rows(config):
+            return list(load("demo/rows", type="dataset", split="train", revision=COMMIT, download=config))
+        with patch("datashoal.hub._open", side_effect=[page(1), page(2)]) as get:
+            self.assertEqual(rows(True), [{"id": 1}])
+            self.assertEqual(rows(DownloadConfig(force=True)), [{"id": 2}])
+            self.assertEqual(rows(False), [{"id": 2}])
+            self.assertEqual(get.call_count, 2)
 
     def test_corrupt_lfs_download_never_published(self):
         entry = {"rfilename": "bad.txt", "size": 1, "blobId": "a" * 40, "lfs": {"sha256": "0" * 64}}

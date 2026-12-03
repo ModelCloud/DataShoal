@@ -6,7 +6,7 @@ artifacts with the Python standard library. The native API starts with
 and makes **zero network requests**.
 
 ```python
-from datashoal import load
+from datashoal import DownloadConfig, load
 
 model_dir = load("org/model", type="model")                    # cached snapshot
 config = load("org/model", type="model", file="config.json")  # cached file
@@ -14,13 +14,17 @@ rows = load("org/corpus", type="dataset", split="train")       # iterable rows
 local = load("train.jsonl.gz", type="dataset")
 # Explicit network permission, still cache-first:
 weights = load("org/model", type="model", file="model.safetensors", download=True)
+# Refresh a cached model file from the provider.
+config = load("org/model", type="model", file="config.json", download=DownloadConfig(force=True))
 ```
 
 A whole repository resolves to a snapshot directory. An individual model file
 resolves to a path. A supported dataset file opens as a row stream. For a
 named split, DataShoal first checks the pinned snapshot for a complete,
 unambiguous set of conventionally named JSONL, CSV or text shards, then uses
-cached Viewer pages. `download=True` permits filling a cache miss.
+cached Viewer pages. `download=True` and `download=DownloadConfig()` permit filling a cache miss.
+Set `force=True` on the config to fetch fresh content even on a cache hit.
+Omitting `download` keeps the load offline.
 `HF_HUB_OFFLINE=1` takes precedence. A full snapshot cache hit requires the
 Hub's `trees/<commit>.json` inventory and every listed file at its expected
 size. In older caches without an inventory, individual completed files can

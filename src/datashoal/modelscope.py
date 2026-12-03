@@ -111,7 +111,7 @@ def _matches(path, entry, checks):
     return True
 
 
-def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, endpoint=None):
+def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, endpoint=None, *, force=False):
     hub._repo_dir(repo, kind)
     if repo.count("/") != 1:
         raise ValueError("ModelScope requires an owner/repository ID")
@@ -123,8 +123,8 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
     snapshot = root / "snapshots" / revision
     manifest = root / "datashoal-trees" / (hashlib.sha256(revision.encode()).hexdigest() + ".json")
     checks = root / "datashoal-verified"
-    files = json.loads(manifest.read_bytes()) if manifest.is_file() else None
-    if filename is not None:
+    files = json.loads(manifest.read_bytes()) if not force and manifest.is_file() else None
+    if filename is not None and not force:
         path = snapshot / filename
         if path.is_file() and (files is None or filename in files and _matches(path, files[filename], checks)):
             return path
@@ -142,13 +142,14 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
     base = f"{endpoint}/api/v1/{kind}s/{quote(repo)}/repo"
     if files is None or filename is not None and filename not in files:
         files = _inventory(base, kind, revision, token)
-        hub._write(manifest, json.dumps(files).encode())
+        if not force:
+            hub._write(manifest, json.dumps(files).encode())
     if filename is not None and filename not in files:
         raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
     def fetch(name):
         target = snapshot / hub._relative(name)
         size, digest, commit = files[name]
-        if _matches(target, files[name], checks):
+        if not force and _matches(target, files[name], checks):
             return
         query = urlencode({"Revision": commit, "FilePath": name})
         checksum = hashlib.sha256()
@@ -164,6 +165,8 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
         with ThreadPoolExecutor(max_workers=4) as pool:
             for _ in pool.map(fetch, files):
                 pass
+    if force:
+        hub._write(manifest, json.dumps(files).encode())
     snapshot.mkdir(parents=True, exist_ok=True)
     return snapshot / filename if filename is not None else snapshot
 

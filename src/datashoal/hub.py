@@ -6,7 +6,7 @@ import os
 import re
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -100,16 +100,16 @@ def _save_ref(root, revision, commit):
         _write(root / "refs" / revision, commit.encode("ascii"))
 
 
-def _snapshot_file(repo, kind, root, commit, filename, entry, token):
+def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=False):
     snapshot = root / "snapshots" / commit / filename
     size = entry["size"]
-    if snapshot.is_file() and snapshot.stat().st_size == size:
+    if not force and snapshot.is_file() and snapshot.stat().st_size == size:
         return snapshot
     digest = entry.get("lfs_sha256") or entry["blob_id"]
     if not re.fullmatch(r"[0-9a-f]{64}" if "lfs_sha256" in entry else r"[0-9a-f]{40}", digest):
         raise ValueError("Invalid blob digest in Hub metadata")
     blob = root / "blobs" / digest
-    if not blob.is_file() or blob.stat().st_size != size:
+    if force or not blob.is_file() or blob.stat().st_size != size:
         with _atomic(blob) as tmp:
             if "lfs_sha256" in entry:
                 from .xet import reconstruct
@@ -133,12 +133,17 @@ def _snapshot_file(repo, kind, root, commit, filename, entry, token):
     try:
         snapshot.symlink_to(os.path.relpath(blob, snapshot.parent))
     except FileExistsError:
-        if not snapshot.is_file() or snapshot.stat().st_size != size:
+        if force and not (snapshot.is_file() and snapshot.samefile(blob)):
+            with TemporaryDirectory(dir=snapshot.parent) as tmp:
+                link = Path(tmp) / "link"
+                link.symlink_to(os.path.relpath(blob, snapshot.parent))
+                os.replace(link, snapshot)
+        elif not snapshot.is_file() or snapshot.stat().st_size != size:
             raise ValueError(f"Conflicting cache entry at {snapshot}")
     return snapshot
 
 
-def _artifact(repo, kind, filename, revision, token, allow_download):
+def _artifact(repo, kind, filename, revision, token, allow_download, *, force=False):
     if type(allow_download) is not bool:
         raise TypeError("download must be a boolean")
     root = _repo_dir(repo, kind)
@@ -147,7 +152,7 @@ def _artifact(repo, kind, filename, revision, token, allow_download):
         _relative(filename)
     offline = _offline(not allow_download)
     try:
-        commit = _cached_commit(root, revision)
+        commit = None if force else _cached_commit(root, revision)
     except FileNotFoundError:
         if offline:
             raise
@@ -186,7 +191,7 @@ def _artifact(repo, kind, filename, revision, token, allow_download):
         raise FileNotFoundError(f"{repo}@{commit} has no {filename!r}")
     snap = root / "snapshots" / commit
     for path in ([filename] if filename is not None else tree):
-        _snapshot_file(repo, kind, root, commit, _relative(path), tree[path], token)
+        _snapshot_file(repo, kind, root, commit, _relative(path), tree[path], token, force=force)
     snap.mkdir(parents=True, exist_ok=True)
     _save_ref(root, revision, commit)
     return snap / filename if filename is not None else snap
@@ -198,13 +203,13 @@ def download(repo: str, filename: str, *, revision: str = "main", local_only: bo
     return _artifact(repo, type, filename, revision, token, not local_only)
 
 
-def _viewer(repo, endpoint, params, commit, token, offline, validate):
+def _viewer(repo, endpoint, params, commit, token, offline, validate, *, force=False):
     query = urlencode(dict(dataset=repo, **params, revision=commit))
     url = f"{_VIEWER}/{endpoint}?{query}"
     cache = Path(os.getenv("HF_DATASETS_CACHE", _home() / "datasets")).expanduser()
     directory = Path(os.getenv("HF_DATASETS_DOWNLOADED_DATASETS_PATH", cache / "downloads")).expanduser()
     path = directory / hashlib.sha256(url.encode()).hexdigest()
-    if path.is_file():
+    if not force and path.is_file():
         result = json.loads(path.read_bytes())
         validate(result)
         return result
@@ -233,14 +238,15 @@ def _validate_page(page, offset):
             raise ValueError("Invalid Dataset Viewer row")
 
 
-def _resolve_commit(repo, revision, offline, token):
+def _resolve_commit(repo, revision, offline, token, *, force=False):
     root = _repo_dir(repo)
     _relative(revision)
-    try:
-        return _cached_commit(root, revision)
-    except FileNotFoundError:
-        if offline:
-            raise
+    if not force or offline or _SHA.fullmatch(revision):
+        try:
+            return _cached_commit(root, revision)
+        except FileNotFoundError:
+            if offline:
+                raise
     commit = _info(repo, revision, token)["sha"]
     _save_ref(root, revision, commit)
     return commit
@@ -258,12 +264,12 @@ def _splits(repo, config, commit, token, offline):
     return [entry["split"] for entry in response["splits"]]
 
 
-def _split_rows(repo, config, split, commit, token, offline):
+def _split_rows(repo, config, split, commit, token, offline, *, force=False):
     def rows():
         offset = 0
         while True:
             params = dict(config=config, split=split, offset=offset, length=100)
-            page = _viewer(repo, "rows", params, commit, token, offline, lambda p: _validate_page(p, offset))
+            page = _viewer(repo, "rows", params, commit, token, offline, lambda p: _validate_page(p, offset), force=force)
             for item in page["rows"]:
                 yield item["row"]
             offset += len(page["rows"])

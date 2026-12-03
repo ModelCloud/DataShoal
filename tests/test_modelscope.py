@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import load, modelscope
+from datashoal import DownloadConfig, load, modelscope
 
 
 class ModelScopeTests(unittest.TestCase):
@@ -44,6 +44,20 @@ class ModelScopeTests(unittest.TestCase):
                 path.write_bytes(b"X"*len(self.body))
                 with self.assertRaises(FileNotFoundError):
                     fetch("demo/shoal", path.name)
+
+    def test_force_refreshes_complete_snapshot(self):
+        def fetch(download):
+            return load("demo/shoal", type="dataset", provider="modelscope", download=download)
+        with patch.object(modelscope, "_get", side_effect=self.response) as calls:
+            old = fetch(DownloadConfig())
+            self.assertEqual(fetch(DownloadConfig()), old)
+            self.assertEqual(calls.call_count, 2)
+            self.assertEqual(fetch(DownloadConfig(force=True)), old)
+            self.assertEqual(calls.call_count, 4)
+            self.body = b'{"id":2}\n'
+            self.entry["Sha256"] = hashlib.sha256(self.body).hexdigest()
+            self.assertEqual((fetch(DownloadConfig(force=True)) / "train.jsonl").read_bytes(), self.body)
+            self.assertEqual(fetch(False), old)
 
     def test_never_publish_invalid_payload(self):
         replies = [self.response("listing", None), io.BytesIO(b"?" * len(self.body))]
