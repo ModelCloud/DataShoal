@@ -176,8 +176,8 @@ def _validate_page(page, offset):
             raise ValueError("Invalid Dataset Viewer row")
 
 
-def read_hf(repo: str, *, split: str, config: str = "default", revision: str = "main",
-            local_only: bool = False, token: str | None = None) -> Dataset:
+def hf_compat(repo: str, *, split: str, config: str = "default", revision: str = "main",
+              local_only: bool = False, token: str | None = None) -> Dataset:
     """Stream a named split through the Dataset Viewer, including Parquet-backed datasets."""
     root = _repo_dir(repo)
     _relative(revision)

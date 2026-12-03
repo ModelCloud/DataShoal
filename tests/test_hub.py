@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import download, read, read_hf
+from datashoal import download, read, hf_compat
 
 COMMIT = "a" * 40
 
@@ -50,12 +50,12 @@ class HubTests(unittest.TestCase):
             return Response(json.dumps({"rows": [{"row_idx": index, "row": {"id": index}, "truncated_cells": []}],
                                         "num_rows_total": 2}).encode())
         with patch("datashoal.hub._open", side_effect=[page(0), page(1)]) as get:
-            ds = read_hf("demo/fish", split="train", revision=COMMIT)
+            ds = hf_compat("demo/fish", split="train", revision=COMMIT)
             self.assertEqual(ds.take(1), [{"id": 0}])
             self.assertEqual(get.call_count, 1)
             self.assertEqual(list(ds), [{"id": 0}, {"id": 1}])
             self.assertEqual(get.call_count, 2)
-        self.assertEqual(list(read_hf("demo/fish", split="train", revision=COMMIT, local_only=True)), list(ds))
+        self.assertEqual(list(hf_compat("demo/fish", split="train", revision=COMMIT, local_only=True)), list(ds))
         directory = Path(self.home) / "datasets/downloads"
         for sidecar in directory.glob("*.json"):
             url = json.loads(sidecar.read_text())["url"]
@@ -64,11 +64,11 @@ class HubTests(unittest.TestCase):
     def test_rejects_truncation_and_revision_drift(self):
         bad = Response(b'{"rows":[{"truncated_cells":["text"]}],"num_rows_total":1}')
         with patch("datashoal.hub._open", return_value=bad), self.assertRaisesRegex(ValueError, "partial"):
-            read_hf("demo/fish", split="train", revision=COMMIT).take(1)
+            hf_compat("demo/fish", split="train", revision=COMMIT).take(1)
         drift = Response(b"{}")
         drift.headers = {"X-Revision": "b" * 40}
         with patch("datashoal.hub._open", return_value=drift), self.assertRaisesRegex(ValueError, "cannot serve"):
-            read_hf("demo/fish", split="train", revision=COMMIT).take(1)
+            hf_compat("demo/fish", split="train", revision=COMMIT).take(1)
 
     def test_rejects_unsafe_paths_before_io(self):
         for repo, name, revision in [("../demo", "x", "main"), ("demo", "../x", "main"), ("demo", "x", "/ref")]:

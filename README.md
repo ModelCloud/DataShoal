@@ -65,9 +65,9 @@ selected commit. Unavailable revisions, partial results and truncated cells
 raise an error.
 
 ```python
-from datashoal import read_hf
+from datashoal import hf_compat
 
-reviews = read_hf("lhoestq/demo1", config="default", split="train")
+reviews = hf_compat("lhoestq/demo1", config="default", split="train")
 calibration = reviews.map(lambda row: {"text": row["review"]}).take(128)
 ```
 
