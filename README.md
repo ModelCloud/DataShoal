@@ -219,3 +219,32 @@ across its consumers. Custom factories should provide a fresh iterable per
 pass, and callbacks that share mutable state must synchronize it.
 See the [project contract](AGENTS.md) and run
 `python3.14t -X gil=0 -S tests/run_free_threaded.py` to verify a checkout.
+
+## Attributions and citations 📚
+
+DataShoal implements the Xet protocol for uploads to and downloads from the
+Hugging Face Hub. Please credit Hugging Face’s Xet team when citing the protocol.
+
+| Work | Authors / project | Reference |
+| --- | --- | --- |
+| DataShoal | ModelCloud and contributors | [Project](https://github.com/ModelCloud/DataShoal) |
+| Xet | Hugging Face’s Xet team and contributors | [Protocol specification](https://huggingface.co/docs/xet/en/index) · [Reference implementation](https://github.com/huggingface/xet-core) |
+
+<details>
+<summary>Cite DataShoal and the Xet protocol (BibTeX)</summary>
+
+```bibtex
+@misc{modelcloud_datashoal,
+  author = {{ModelCloud and contributors}},
+  title  = {{DataShoal}},
+  url    = {https://github.com/ModelCloud/DataShoal}
+}
+
+@misc{huggingface_xet_protocol,
+  author = {{Hugging Face}},
+  title  = {{Xet Protocol Specification}},
+  url    = {https://huggingface.co/docs/xet/en/index}
+}
+```
+
+</details>
