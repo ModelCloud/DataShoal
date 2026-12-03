@@ -30,8 +30,11 @@ class SafeTensorsTests(unittest.TestCase):
         st.save(path, {"scale": st.TensorData("U8", (), b"x")})
         (root / "refs").mkdir()
         (root / "refs/main").write_text(revision)
-        with patch.dict(os.environ, {"HF_HOME": self.temp.name}, clear=True), patch(
-            "urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected network call")
+        with (
+            patch.dict(os.environ, {"HF_HOME": self.temp.name}, clear=True),
+            patch(
+                "urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected network call")
+            ),
         ):
             with st.load("org/model", file=path.name) as archive:
                 self.assertEqual(archive.read("scale"), b"x")
@@ -55,6 +58,44 @@ class SafeTensorsTests(unittest.TestCase):
             st.dumps(tensors, limits=st.TensorLimits(max_materialized_bytes=16))
         with self.assertRaises(ValueError), st.loads(data[:-1]):
             pass
+
+    def test_copy_selected_rows_and_reject_replaced_source(self):
+        st.save(self.path, {"x": st.TensorData("U8", (3, 2), b"abcdef")})
+        layout = st.layout(self.path)
+        subset = layout.select("x", rows=(1, 3))
+        with st.loads(st.dumps({"y": subset})) as archive:
+            self.assertEqual(archive.tensors["y"].shape, (2, 2))
+            self.assertEqual(archive.read("y"), b"cdef")
+        st.save(self.path, {"x": st.TensorData("U8", (3, 2), b"123456")})
+        with self.assertRaises(ValueError):
+            st.dumps({"y": subset})
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_indexed_ranges_are_private_and_limited(self):
+        import mmap
+        import torch
+
+        data = torch.arange(1 << 19, dtype=torch.int32).reshape(-1, 2)
+        st.save(self.path, {"x": data})
+        index = st.index([self.path])
+        ref = index["x"]
+        self.assertTrue(torch.equal(ref.read(rows=(1, 9)), data[1:9]))
+        _, mapped = next(st.read_tensors([ref]))
+        mapped.fill_(4)
+        self.assertTrue(torch.equal(ref.read(), data))
+        with self.assertRaises(ValueError):
+            list(st.read_tensors([ref], window_bytes=0))
+        with self.assertRaises(ValueError):
+            list(
+                st.read_tensors(
+                    [ref],
+                    window_bytes=mmap.ALLOCATIONGRANULARITY,
+                    limits=st.TensorLimits(max_materialized_bytes=16),
+                )
+            )
+        st.save(self.path, {"x": data + 1})
+        with self.assertRaises(ValueError):
+            ref.read()
 
     def fixture(self, header, data=b""):
         raw = header if isinstance(header, bytes) else json.dumps(header).encode()
@@ -206,7 +247,11 @@ class SafeTensorsTests(unittest.TestCase):
             self.fixture(header)
             for fallback in (False, True):
                 with self.subTest(limits=limits, fallback=fallback):
-                    codec = patch.object(implementation, "native", return_value=None) if fallback else nullcontext()
+                    codec = (
+                        patch.object(implementation, "native", return_value=None)
+                        if fallback
+                        else nullcontext()
+                    )
                     with (
                         codec,
                         patch.object(
@@ -250,9 +295,7 @@ class SafeTensorsTests(unittest.TestCase):
                 st.save(self.path, tensors, limits=limits)
             self.assertEqual(self.path.read_bytes(), b"keep")
         with self.assertRaises(ValueError):
-            st.save(
-                self.path, {}, metadata={"k": "x" * 1000}, limits=st.TensorLimits(max_header_bytes=128)
-            )
+            st.save(self.path, {}, metadata={"k": "x" * 1000}, limits=st.TensorLimits(max_header_bytes=128))
         st.save(self.path, tensors)
         with st.load(
             self.path, limits=st.TensorLimits(max_materialized_bytes=1, max_chunk_bytes=3)

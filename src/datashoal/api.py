@@ -4,12 +4,14 @@
 
 import json
 import re
+from importlib.util import find_spec
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import hub
 from .dataset import read
-from .safetensors import TensorData, TensorLimits, _DEFAULT_LIMITS, _load_archive, _save_archive
+from .tensor_layout import layout as _tensor_layout
+from .safetensors import TensorData, TensorLimits, _DEFAULT_LIMITS, _load_archive, _save_archive, encode_header
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -114,9 +116,24 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
     return read(path) if type == "dataset" and path.is_file() else path
 
 
+class _TorchRangeOperation:
+    """Resolve optional PyTorch operations only when requested."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __get__(self, instance, owner):
+        if find_spec("torch") is None:
+            raise AttributeError(f"{self.name} requires PyTorch")
+        from . import torch_ranges
+        return getattr(torch_ranges, self.name)
+
+
 class SafeTensors:
     """Load and save tensor archives using DataShoal's cache and resource policies."""
 
+    encode_header = staticmethod(encode_header)
+    layout = staticmethod(_tensor_layout)
     TensorData = TensorData
     TensorLimits = TensorLimits
 
@@ -127,10 +144,13 @@ class SafeTensors:
         return load(source, type="safetensors", file=file, revision=revision, download=download,
                     token=token, provider=provider, limits=limits)
 
+    index = _TorchRangeOperation("CheckpointIndex")
+    read_tensors = _TorchRangeOperation("read_tensors")
+
     @staticmethod
-    def save(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
+    def save(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durable=False):
         """Atomically write named raw buffers or PyTorch tensors to a local archive."""
-        return _save_archive(Path(path), tensors, metadata=metadata, limits=limits)
+        return _save_archive(Path(path), tensors, metadata=metadata, limits=limits, durable=durable)
 
     @staticmethod
     def dumps(tensors, *, metadata=None, limits=_DEFAULT_LIMITS):

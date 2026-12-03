@@ -2,6 +2,7 @@
 
 """Optional, lazily imported framework bridge for dense checkpoint tensors."""
 
+import mmap
 import sys
 
 try:
@@ -13,6 +14,7 @@ except ModuleNotFoundError as exc:
 
 
 _DTYPE_NAMES = {
+    "F4": "float4_e2m1fn_x2",
     "BOOL": "bool",
     "I8": "int8",
     "I16": "int16",
@@ -37,6 +39,10 @@ _DTYPES = {wire: getattr(torch, name) for wire, name in _DTYPE_NAMES.items() if 
 _WIRE = {dtype: name for name, dtype in _DTYPES.items()}
 
 
+def supports_dtype(dtype):
+    return dtype in _WIRE
+
+
 def describe_tensor(tensor):
     if sys.byteorder != "little":
         raise ValueError("The PyTorch adapter requires a little-endian host")
@@ -44,10 +50,16 @@ def describe_tensor(tensor):
         raise TypeError("Expected a TensorData buffer or a dense PyTorch tensor")
     if tensor.layout != torch.strided or tensor.device.type == "meta" or tensor.dtype not in _WIRE:
         raise ValueError("Unsupported PyTorch tensor dtype, layout, or device")
-    return _WIRE[tensor.dtype], tuple(tensor.shape)
+    dtype = _WIRE[tensor.dtype]
+    shape = tuple(tensor.shape)
+    if dtype == "F4":
+        if not shape:
+            raise ValueError("Packed FP4 requires a trailing dimension")
+        shape = (*shape[:-1], shape[-1] * 2)
+    return dtype, shape
 
 
-def write_tensor(file, tensor, nbytes, limits):
+def write_tensor(file, tensor, nbytes, limits, *, mapped=False):
     # PyTorch exposes no Python buffer for Tensor. Copy through a bounded, writable
     # CPU byte buffer via its public API, without NumPy or raw pointer access.
     if tensor.numel() * tensor.element_size() != nbytes:
@@ -56,11 +68,38 @@ def write_tensor(file, tensor, nbytes, limits):
         not tensor.is_contiguous() or tensor.is_conj() or tensor.is_neg()
     ):
         raise ValueError("Copying this PyTorch tensor exceeds max_materialized_bytes")
-    src = tensor.detach().resolve_conj().resolve_neg().contiguous().reshape(-1).view(torch.uint8)
+    source = tensor.detach().resolve_conj().resolve_neg().contiguous()
+    try:
+        src = source.reshape(-1).view(torch.uint8)
+    except RuntimeError as exc:
+        if "version counter" not in str(exc) or nbytes > limits.max_materialized_bytes:
+            raise
+        with torch.inference_mode(False):
+            src = source.clone().reshape(-1).view(torch.uint8)
     if src.numel() != nbytes:
         raise ValueError("PyTorch tensor changed size during serialization")
     if not src.numel():
         return
+    if mapped:
+        # The caller reserved these disk blocks before exposing writable mappings.
+        start = file.tell()
+        position = 0
+        while position < nbytes:
+            offset = start + position
+            aligned = offset - offset % mmap.ALLOCATIONGRANULARITY
+            prefix = offset - aligned
+            count = min(nbytes - position, min(8 << 20, limits.max_chunk_bytes) - prefix)
+            if count <= 0:
+                break
+            region = mmap.mmap(file.fileno(), prefix + count, access=mmap.ACCESS_WRITE, offset=aligned)
+            target = torch.frombuffer(region, dtype=torch.uint8, count=count, offset=prefix)
+            target.copy_(src[position : position + count])
+            del target, region
+            position += count
+        file.seek(start + position)
+        src = src[position:]
+        if not src.numel():
+            return
     scratch = bytearray(min(8 << 20, limits.max_chunk_bytes, src.numel()))
     dest = torch.frombuffer(scratch, dtype=torch.uint8)
     view = memoryview(scratch)
@@ -77,7 +116,12 @@ def load_tensor(archive, name, device):
     if info.dtype not in _DTYPES:
         raise ValueError(f"PyTorch adapter does not support {info.dtype}. Use archive.read() for raw bytes.")
     dtype = _DTYPES[info.dtype]
+    shape = info.shape
+    if info.dtype == "F4":
+        if not shape or shape[-1] % 2:
+            raise ValueError("Packed FP4 requires an even trailing dimension")
+        shape = (*shape[:-1], shape[-1] // 2)
     buf = archive._bytes(archive._offsets[name], info.nbytes, mutable=True)
     if not buf:
-        return torch.empty(info.shape, device=device, dtype=dtype)
-    return torch.frombuffer(buf, dtype=dtype).reshape(info.shape).to(device)
+        return torch.empty(shape, device=device, dtype=dtype)
+    return torch.frombuffer(buf, dtype=dtype).reshape(shape).to(device)

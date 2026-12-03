@@ -12,7 +12,7 @@ DataShoal is a small Python library for loading datasets and reading, writing an
 - **Stay offline by default.** Reuse completed files from your existing cache. Pass `download=True` to allow a fetch. DataShoal verifies new artifact downloads before publishing them to the cache.
 - **Keep the install small.** LogBar is the only required package. DataShoal handles calibration and artifact transfers without installing NumPy, pandas, PyArrow, HF Datasets or the Hub SDK.
 - **Read and write Parquet directly.** Select just the columns you need. Frequently used codecs compile locally on first use; a Python fallback runs when a compiler is unavailable.
-- **Read and write SafeTensors.** Inspect a checkpoint, stream individual weights as bytes, or load tensors into an installed PyTorch runtime. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
+- **Read and write SafeTensors.** Inspect shards, stream weights, or copy selected rows into a new checkpoint. With PyTorch installed, index several shards and load just the weights or rows your model needs. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
 - **Use threads with the GIL disabled.** Independent readers can run concurrently on free-threaded CPython. Threads sharing one iterator divide its rows between them.
 - **Work with model hubs.** Download files or snapshots from Hugging Face and ModelScope, upload to Hugging Face using native Xet support, or opt into HF-compatible imports for supported downstream consumers.
 

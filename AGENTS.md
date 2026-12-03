@@ -19,7 +19,7 @@ Every tracked file carries the project copyright header crediting ModelCloud.ai,
 
 ## Native memory and resource safety
 
-All native extensions and their Python callers must guard against overflow, underflow, out-of-bounds access, use before allocation or initialization, and use after free. Enforce resource limits before encoding, decoding or expanding untrusted sizes. Every change to these paths must follow the [native safety skill](.agents/skills/datashoal-native-safety/SKILL.md). Keep file mappings segmented and release consumed regions as soon as their last cursor moves on. SafeTensors raw I/O must work independently of PyTorch. Detect optional PyTorch integration without importing the framework on the raw path.
+All native extensions and their Python callers must guard against overflow, underflow, out-of-bounds access, use before allocation or initialization, and use after free. Enforce resource limits before encoding, decoding or expanding untrusted sizes. Every change to these paths must follow the [native safety skill](.agents/skills/datashoal-native-safety/SKILL.md). Keep file mappings segmented and release consumed regions as soon as their last cursor moves on. Keep reusable checkpoint indexing, range mapping, row slicing and shard copying in DataShoal. Consumers own model naming, placement and quantization policy. SafeTensors raw I/O must work independently of PyTorch. Detect optional PyTorch integration without importing the framework on the raw path.
 
 ## Free-threaded CPython
 

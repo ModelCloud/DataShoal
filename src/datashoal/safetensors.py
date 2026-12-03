@@ -2,12 +2,13 @@
 
 """Validated, local SafeTensors files with raw, little-endian payloads."""
 
+import errno
 import io
 import json
 import os
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields
 from importlib.util import find_spec
 from pathlib import Path
@@ -89,7 +90,7 @@ class TensorInfo:
 
 def _extent(dtype, shape, limits):
     if not isinstance(dtype, str) or dtype not in _BITS:
-        raise ValueError("Unsupported SafeTensors dtype")
+        raise ValueError("unknown dtype in SafeTensors descriptor")
     if (
         not isinstance(shape, (list, tuple))
         or len(shape) > limits.max_rank
@@ -111,7 +112,7 @@ def _extent(dtype, shape, limits):
 def _object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ValueError("Duplicate SafeTensors header key")
+        raise ValueError("duplicate SafeTensors header key")
     return obj
 
 
@@ -131,7 +132,7 @@ def _metadata(data, limits):
         or len(data) > limits.max_metadata_entries
         or any(not isinstance(k, str) or not isinstance(v, str) for k, v in data.items())
     ):
-        raise ValueError("SafeTensors metadata must map strings to strings")
+        raise ValueError("SafeTensors __metadata__ must map strings to strings")
     return data
 
 
@@ -211,9 +212,10 @@ def _header(file, limits):
             parse_constant=_invalid_constant,
         ).raw_decode(text)
         if text[end:].strip(" "):
-            raise ValueError("Invalid SafeTensors header padding")
+            raise ValueError("Expected a single JSON object with space padding")
     except RecursionError as exc:
         raise ValueError("SafeTensors header is too deeply nested") from exc
+    has_metadata = "__metadata__" in header
     metadata = _metadata(header.pop("__metadata__", {}), limits)
     if len(header) > limits.max_tensors:
         raise ValueError("SafeTensors tensor count exceeds max_tensors")
@@ -229,31 +231,31 @@ def _header(file, limits):
     spans = []
     for name, entry in header.items():
         if not isinstance(entry, dict) or entry.keys() != {"dtype", "shape", "data_offsets"}:
-            raise ValueError("Invalid SafeTensors tensor descriptor")
+            raise ValueError("SafeTensors entry is not a tensor descriptor")
         dtype, shape, span = entry["dtype"], entry["shape"], entry["data_offsets"]
         nbytes = _extent(dtype, shape, limits)
         if not isinstance(span, list) or len(span) != 2 or any(type(v) is not int or v < 0 for v in span):
             raise ValueError("Invalid SafeTensors byte offsets")
         start, stop = span
         if stop - start != nbytes or stop > size - 8 - length:
-            raise ValueError("SafeTensors tensor size or offset is invalid")
+            raise ValueError("SafeTensors tensor needs a matching in-file byte span")
         entries[name] = TensorInfo(dtype, tuple(shape), nbytes)
         offsets[name] = 8 + length + start
         spans.append((start, stop))
     position = 0
     for start, stop in sorted(spans):
         if start != position:
-            raise ValueError("SafeTensors payload contains overlapping tensors or gaps")
+            raise ValueError("SafeTensors tensor overlaps previous data or leaves unused bytes before it")
         position = stop
     if position != size - 8 - length:
-        raise ValueError("Unindexed SafeTensors payload")
-    return metadata, entries, offsets
+        raise ValueError("SafeTensors has unused bytes after the final tensor")
+    return metadata, entries, offsets, 8 + length, has_metadata
 
 
 class _Archive:
     def __init__(self, file, limits):
         self._limits = limits
-        metadata, entries, self._offsets = _header(file, limits)
+        metadata, entries, self._offsets, self.data_start, self.has_metadata = _header(file, limits)
         self.metadata = MappingProxyType(metadata)
         self.tensors = MappingProxyType(entries)
         self._file = file
@@ -367,6 +369,14 @@ class _Archive:
         return load_tensor(self, name, device)
 
 
+def _open_shard(path):
+    # Reject FIFOs via fstat without waiting for a writer during open.
+    return open(
+        path, "rb", buffering=0,
+        opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0)),
+    )
+
+
 @contextmanager
 def _load_archive(path, *, limits=_DEFAULT_LIMITS):
     """Open a local archive and validate its complete tensor index before exposing payloads."""
@@ -376,12 +386,7 @@ def _load_archive(path, *, limits=_DEFAULT_LIMITS):
     if isinstance(path, bytes):
         file = io.BytesIO(path)
     else:
-        file = open(
-            os.fspath(path),
-            "rb",
-            buffering=0,
-            opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0)),
-        )
+        file = _open_shard(os.fspath(path))
     try:
         archive = _Archive(file, limits)
     except BaseException:
@@ -418,12 +423,10 @@ class _HeaderWriter:
         return self.buffer.getvalue()
 
 
-def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
-    """Atomically write named TensorData buffers or PyTorch tensors to a local file."""
+def encode_header(specs, *, metadata=None, limits=_DEFAULT_LIMITS):
+    """Encode an ordered iterable of (name, wire dtype, shape, byte count) for streamed writers."""
     if not isinstance(limits, TensorLimits):
         raise TypeError("limits must be a TensorLimits instance")
-    if len(tensors) > limits.max_tensors:
-        raise ValueError("SafeTensors tensor count exceeds max_tensors")
     header = _HeaderWriter(min(limits.max_header_bytes, max(0, limits.max_file_bytes - 8)))
     header.add(b"{")
     comma = False
@@ -438,12 +441,61 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
             header.string(value)
         header.add(b"}")
         comma = True
+    offset = 0
+    seen = set()
+    for name, dtype, shape, size in specs:
+        if (
+            len(seen) >= limits.max_tensors
+            or not isinstance(name, str)
+            or name in seen
+            or name == "__metadata__"
+        ):
+            raise ValueError("Excessive, duplicate or reserved SafeTensors name")
+        if type(size) is not int or size != _extent(dtype, shape, limits) or offset + size > limits.max_file_bytes:
+            raise ValueError("Invalid SafeTensors payload size")
+        seen.add(name)
+        if comma:
+            header.add(b",")
+        comma = True
+        header.string(name)
+        header.add(b":")
+        if len(shape) * 2 > header.limit - header.buffer.tell():
+            raise ValueError("Tensor rank exceeds remaining header budget")
+        entry = dict(dtype=dtype, shape=shape, data_offsets=[offset, offset + size])
+        header.add(json.dumps(entry, separators=(",", ":")).encode("ascii"))
+        offset += size
+    encoded = header.finish()
+    if 8 + len(encoded) + offset > limits.max_file_bytes:
+        raise ValueError("SafeTensors archive exceeds max_file_bytes")
+    return encoded, offset
+
+
+def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durable=False):
+    """Atomically write named TensorData buffers or PyTorch tensors to a local file."""
+    from .tensor_layout import StoredTensor, file_identity, layout
+
+    if not isinstance(limits, TensorLimits):
+        raise TypeError("limits must be a TensorLimits instance")
+    if len(tensors) > limits.max_tensors:
+        raise ValueError("SafeTensors tensor count exceeds max_tensors")
     entries = []
     total = 0
     for name, tensor in tensors.items():
         if not isinstance(name, str) or name == "__metadata__":
             raise ValueError("Invalid or reserved SafeTensors tensor name")
-        if isinstance(tensor, TensorData):
+        if isinstance(tensor, StoredTensor):
+            indexed = layout(tensor.path, limits=limits)
+            entry = indexed.tensors.get(tensor.name)
+            if (
+                indexed.identity != tensor.identity
+                or entry is None
+                or entry[0] != tensor.dtype
+                or not entry[2] <= tensor.begin <= tensor.end <= entry[3]
+                or tensor.end - tensor.begin != _extent(tensor.dtype, tensor.shape, limits)
+            ):
+                raise ValueError("Invalid stored tensor range")
+            dtype, shape, payload = tensor.dtype, tensor.shape, tensor
+        elif isinstance(tensor, TensorData):
             dtype, shape = tensor.dtype, tensor.shape
             payload = memoryview(tensor.data).cast("B")
         else:
@@ -458,34 +510,64 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
         if total > limits.max_file_bytes - 8:
             raise ValueError("SafeTensors payload exceeds max_file_bytes")
         entries.append((name, dtype, tuple(shape), payload, size))
-    entries.sort(key=lambda entry: (-_BITS[entry[1]], entry[0]))
-    offset = 0
-    for name, dtype, shape, _, size in entries:
-        if comma:
-            header.add(b",")
-        comma = True
-        header.string(name)
-        header.add(b":")
-        if len(shape) * 2 > header.limit - header.buffer.tell():
-            raise ValueError("Tensor rank exceeds remaining header budget")
-        entry = dict(dtype=dtype, shape=shape, data_offsets=[offset, offset + size])
-        header.add(json.dumps(entry, separators=(",", ":")).encode("ascii"))
-        offset += size
-    encoded = header.finish()
-    if 8 + len(encoded) + total > limits.max_file_bytes:
-        raise ValueError("SafeTensors archive exceeds max_file_bytes")
+    if all(isinstance(entry[3], StoredTensor) for entry in entries):
+        entries.sort(key=lambda entry: (entry[3].path, entry[3].begin))
+    else:
+        entries.sort(key=lambda entry: (-_BITS[entry[1]], entry[0]))
+    encoded, total = encode_header(
+        ((name, dtype, shape, size) for name, dtype, shape, _, size in entries),
+        metadata=metadata,
+        limits=limits,
+    )
     if path is None and 8 + len(encoded) + total > limits.max_materialized_bytes:
         raise ValueError("Serialized archive exceeds max_materialized_bytes")
-    with (io.BytesIO() if path is None else _atomic(Path(path))) as file:
+    with io.BytesIO() if path is None else _atomic(Path(path)) as file, ExitStack() as sources:
+        source = None
+        scratch = None
+        mapped = False
+        if (
+            path is not None
+            and hasattr(os, "posix_fallocate")
+            and any(not isinstance(payload, (memoryview, StoredTensor)) for _, _, _, payload, _ in entries)
+        ):
+            try:
+                os.posix_fallocate(file.fileno(), 0, 8 + len(encoded) + total)
+                mapped = True
+            except OSError as exc:
+                if exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                    raise
         file.write(len(encoded).to_bytes(8, "little"))
         file.write(encoded)
         for _, _, _, payload, size in entries:
-            if isinstance(payload, memoryview):
+            if isinstance(payload, StoredTensor):
+                if source is None or source.name != payload.path:
+                    sources.close()
+                    source = sources.enter_context(_open_shard(payload.path))
+                if file_identity(os.fstat(source.fileno())) != payload.identity:
+                    raise ValueError("Source checkpoint changed before copying")
+                if source.tell() != payload.begin:
+                    source.seek(payload.begin)
+                remaining = size
+                capacity = min(remaining, _CHUNK, limits.max_chunk_bytes)
+                if scratch is None or len(scratch) < capacity:
+                    scratch = memoryview(bytearray(capacity))
+                while remaining:
+                    count = source.readinto(scratch[:remaining])
+                    if not count:
+                        raise ValueError("Truncated source tensor")
+                    file.write(scratch[:count])
+                    remaining -= count
+            elif isinstance(payload, memoryview):
                 for start in range(0, size, limits.max_chunk_bytes):
                     file.write(payload[start : start + limits.max_chunk_bytes])
             else:
                 from ._torch_tensors import write_tensor
 
-                write_tensor(file, payload, size, limits)
+                if mapped:
+                    file.flush()
+                write_tensor(file, payload, size, limits, mapped=mapped)
+        if durable:
+            file.flush()
+            os.fsync(file.fileno())
         if path is None:
             return file.getvalue()
