@@ -151,7 +151,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
 
         def source(key):
             from .api import load
-            return load(path, kind="dataset", config=config, split=key, revision=commit,
+            return load(path, type="dataset", config=config, split=key, revision=commit,
                         token=token, download=not offline)
 
         keys = [split] if split is not None else hub._splits(path, config, commit, token, offline)
@@ -197,7 +197,7 @@ def upload_file(*, path_or_fileobj, path_in_repo, repo_id, repo_type="model", re
                 commit_message="Upload with DataShoal"):
     """File-path subset of the Hub upload API. Return the new commit ID."""
     from .api import upload
-    return upload(path_or_fileobj, repo_id, kind=repo_type or "model", file=path_in_repo,
+    return upload(path_or_fileobj, repo_id, type=repo_type or "model", file=path_in_repo,
                   revision=revision, message=commit_message, token=token)
 
 

@@ -24,7 +24,7 @@ def _home():
 
 def _repo_dir(repo, kind="dataset"):
     if kind not in ("model", "dataset"):
-        raise ValueError("kind must be model or dataset")
+        raise ValueError("type must be model or dataset")
     parts = repo.split("/")
     if len(parts) > 2 or any(
         not re.fullmatch(r"[\w.-]+", part) or ".." in part or "--" in part or part.startswith(".")
@@ -193,9 +193,9 @@ def _artifact(repo, kind, filename, revision, token, allow_download):
 
 
 def download(repo: str, filename: str, *, revision: str = "main", local_only: bool = False,
-             token: str | None = None, kind: str = "dataset") -> Path:
+             token: str | None = None, type: str = "dataset") -> Path:
     """Explicitly fetch one artifact if absent from the shared Hub cache."""
-    return _artifact(repo, kind, filename, revision, token, not local_only)
+    return _artifact(repo, type, filename, revision, token, not local_only)
 
 
 def _viewer(repo, endpoint, params, commit, token, offline, validate):

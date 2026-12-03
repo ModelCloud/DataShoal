@@ -34,21 +34,21 @@ class ArtifactTests(unittest.TestCase):
         with patch("urllib.request.OpenerDirector.open", side_effect=AssertionError):
             for value in (None, 1, "false"):
                 with self.assertRaises(TypeError):
-                    load("org/demo", kind="dataset", download=value)
+                    load("org/demo", type="dataset", download=value)
             with self.assertRaises(FileNotFoundError):
-                load("org/demo", kind="model")
-            self.assertEqual(list(load("org/demo", kind="dataset", file=name)), [{"id": 1}])
+                load("org/demo", type="model")
+            self.assertEqual(list(load("org/demo", type="dataset", file=name)), [{"id": 1}])
             with self.assertRaises(FileNotFoundError):
-                load("org/demo", kind="dataset")
+                load("org/demo", type="dataset")
             (root / "trees").mkdir()
             (root / "trees" / (sha + ".json")).write_text(json.dumps({
                 "format_version": 1, "files": {name: {"size": len(data)}}}))
-            self.assertEqual(load("org/demo", kind="dataset", download=True), folder)
-            self.assertEqual(list(load("org/demo", kind="dataset", split="train")), [{"id": 1}])
+            self.assertEqual(load("org/demo", type="dataset", download=True), folder)
+            self.assertEqual(list(load("org/demo", type="dataset", split="train")), [{"id": 1}])
             self.assertEqual(list(hf_compat.load_dataset("org/demo", split="train")), [{"id": 1}])
             file.write_bytes(b"")
             with self.assertRaises(FileNotFoundError):
-                load("org/demo", kind="dataset")
+                load("org/demo", type="dataset")
 
     def test_shims(self):
         with patch.dict(sys.modules):
@@ -92,13 +92,13 @@ class ArtifactTests(unittest.TestCase):
         with patch("datashoal.hub._info", return_value={"sha": "a" * 40}), \
              patch("datashoal.xet._request", side_effect=hub), \
              patch("datashoal.xet._Session.request", side_effect=cas) as send:
-            self.assertEqual(upload(path, "org/demo", kind="model", token="write"), "published")
+            self.assertEqual(upload(path, "org/demo", type="model", token="write"), "published")
             self.assertEqual(len(events), 4)
             self.assertIn("/commit/", events[-1])
             events.clear()
             send.side_effect = OSError("CAS failed")
             with self.assertRaises(OSError):
-                upload(path, "org/demo", kind="model", token="write")
+                upload(path, "org/demo", type="model", token="write")
             self.assertFalse(any("/commit/" in url for url in events))
 
     def test_shard_registration_requires_terminal_success(self):

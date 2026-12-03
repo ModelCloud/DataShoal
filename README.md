@@ -8,12 +8,12 @@ and makes **zero network requests**.
 ```python
 from datashoal import load
 
-model_dir = load("org/model", kind="model")                    # cached snapshot
-config = load("org/model", kind="model", file="config.json")  # cached file
-rows = load("org/corpus", kind="dataset", split="train")       # iterable rows
-local = load("train.jsonl.gz", kind="dataset")
+model_dir = load("org/model", type="model")                    # cached snapshot
+config = load("org/model", type="model", file="config.json")  # cached file
+rows = load("org/corpus", type="dataset", split="train")       # iterable rows
+local = load("train.jsonl.gz", type="dataset")
 # Explicit network permission, still cache-first:
-weights = load("org/model", kind="model", file="model.safetensors", download=True)
+weights = load("org/model", type="model", file="model.safetensors", download=True)
 ```
 
 A whole repository resolves to a snapshot directory. An individual model file
@@ -32,7 +32,7 @@ from the cached branch ref.
 ```python
 from datashoal import upload
 
-commit = upload("checkpoint/", "org/model", kind="model", message="Publish checkpoint")
+commit = upload("checkpoint/", "org/model", type="model", message="Publish checkpoint")
 ```
 
 `upload` accepts a regular file or directory and targets an existing Hub
@@ -52,7 +52,7 @@ uploads has not been benchmarked.
 ```python
 from datashoal import load, modelscope
 
-config = load("Qwen/Qwen2.5-0.5B", provider="modelscope", kind="model",
+config = load("Qwen/Qwen2.5-0.5B", provider="modelscope", type="model",
               file="config.json", download=True)
 license_path = modelscope.dataset_file_download(
     "tencent-community/CL-bench", "LICENSE.txt", local_files_only=False)

@@ -40,17 +40,17 @@ def _cached_split(repo, split, config, commit):
     return None
 
 
-def load(source, *, kind, file=None, split=None, config="default", revision=None, download=False, token=None, provider="hf"):
+def load(source, *, type, file=None, split=None, config="default", revision=None, download=False, token=None, provider="hf"):
     """Open a local path, a cached repository, an individual file, or a dataset split.
 
     Whole repositories and model files return paths. Dataset files and named
     splits return repeatable row streams. Network access requires download=True.
     """
-    if type(download) is not bool:
+    if not isinstance(download, bool):
         raise TypeError("download must be a boolean")
-    if kind not in ("model", "dataset"):
-        raise ValueError("kind must be model or dataset")
-    if split is not None and (file is not None or kind != "dataset"):
+    if type not in ("model", "dataset"):
+        raise ValueError("type must be model or dataset")
+    if split is not None and (file is not None or type != "dataset"):
         raise ValueError("split applies to a dataset and cannot be combined with file")
     if provider not in ("hf", "modelscope"):
         raise ValueError("provider must be hf or modelscope")
@@ -67,18 +67,18 @@ def load(source, *, kind, file=None, split=None, config="default", revision=None
         from . import modelscope
         if split is not None:
             raise ValueError("Select a ModelScope dataset shard by filename")
-        path = modelscope._artifact(source, kind, file, revision, token, not hub._offline(not download))
+        path = modelscope._artifact(source, type, file, revision, token, not hub._offline(not download))
     elif split is not None:
         offline = hub._offline(not download)
         commit = hub._resolve_commit(source, revision, offline, token)
         cached = _cached_split(source, split, config, commit)
         return cached if cached is not None else hub._split_rows(source, config, split, commit, token, offline)
     else:
-        path = hub._artifact(source, kind, file, revision, token, download)
-    return read(path) if kind == "dataset" and path.is_file() else path
+        path = hub._artifact(source, type, file, revision, token, download)
+    return read(path) if type == "dataset" and path.is_file() else path
 
 
-def upload(source, repo, *, kind, file=None, revision="main", message="Upload with DataShoal", token=None):
+def upload(source, repo, *, type, file=None, revision="main", message="Upload with DataShoal", token=None):
     """Upload a file or directory into an existing repository in one Hub commit."""
     import base64
     import os
@@ -87,7 +87,7 @@ def upload(source, repo, *, kind, file=None, revision="main", message="Upload wi
     from ._xet_upload import store
     from .xet import _request, _Session
 
-    hub._repo_dir(repo, kind)
+    hub._repo_dir(repo, type)
     hub._relative(revision)
     if hub._offline(False):
         raise PermissionError("HF_HUB_OFFLINE disables uploads")
@@ -115,10 +115,10 @@ def upload(source, repo, *, kind, file=None, revision="main", message="Upload wi
         raise FileNotFoundError(path)
     if not files:
         raise ValueError("Upload source is empty")
-    parent = hub._info(repo, revision, token, kind=kind)["sha"]
-    base = f"{hub._HUB}/api/{kind}s/{quote(repo)}"
+    parent = hub._info(repo, revision, token, kind=type)["sha"]
+    base = f"{hub._HUB}/api/{type}s/{quote(repo)}"
     ref = quote(revision, safe="")
-    session = _Session(repo, kind, revision, "write", token)
+    session = _Session(repo, type, revision, "write", token)
     ops = [{"key": "header", "value": {"summary": message, "description": "", "parentCommit": parent}}]
     for item, remote in files:
         with item.open("rb") as reader:

@@ -31,16 +31,16 @@ class ModelScopeTests(unittest.TestCase):
         for kind in ("model", "dataset"):
             fetch = getattr(modelscope, kind + "_file_download")
             with patch.object(modelscope, "_get", side_effect=AssertionError), self.assertRaises(FileNotFoundError):
-                load("demo/shoal", kind=kind, provider="modelscope")
+                load("demo/shoal", type=kind, provider="modelscope")
             with patch.object(modelscope, "_get", side_effect=self.response) as calls:
                 path = Path(fetch("demo/shoal", "train.jsonl", local_files_only=False))
                 self.assertEqual(calls.call_count, 2)
                 suffix = "/tree?" if kind == "dataset" else "/files?"
                 self.assertIn(suffix, calls.call_args_list[0].args[0])
             with patch.object(modelscope, "_get", side_effect=AssertionError):
-                self.assertEqual(load("demo/shoal", kind=kind, provider="modelscope", download=True), path.parent)
+                self.assertEqual(load("demo/shoal", type=kind, provider="modelscope", download=True), path.parent)
                 if kind == "dataset":
-                    self.assertEqual(list(load("demo/shoal", kind=kind, provider="modelscope", file=path.name)), [{"id": 1}])
+                    self.assertEqual(list(load("demo/shoal", type=kind, provider="modelscope", file=path.name)), [{"id": 1}])
                 path.write_bytes(b"X"*len(self.body))
                 with self.assertRaises(FileNotFoundError):
                     fetch("demo/shoal", path.name)
