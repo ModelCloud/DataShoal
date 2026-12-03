@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
-"""A/B the JIT accelerator against another checkout on small, medium and large inputs.
+"""A/B the native CPython extension ops against another checkout on small, medium and large inputs.
 
 Parquet entry points replay the exact native calls made while reading PyArrow files and writing
 calibration rows. Both builds run in one process on identical inputs and alternate rounds, so the
@@ -39,7 +39,7 @@ WORDS = ["the", "model", "quantize", "token", "layer", "attention", "weight", "c
 
 
 def load_build(tree, cache):
-    """Compile a checkout's accelerator in a subprocess and load it under a private name."""
+    """Compile a checkout's native extension in a subprocess and load it under a private name."""
     code = "import sys; sys.path.insert(0, sys.argv[1]); from datashoal._jit import native; print(native().__file__)"
     env = dict(os.environ, DATASHOAL_JIT_CACHE=str(cache))
     path = subprocess.run([sys.executable, "-c", code, str(Path(tree) / "src")], env=env, check=True,
@@ -166,7 +166,7 @@ def main():
     args = parser.parse_args()
     candidate = _jit.native()
     if candidate is None:
-        parser.error("native codec unavailable")
+        parser.error("native extension unavailable")
     print(f"{platform.machine()} {platform.processor() or ''} CPython {platform.python_version()}")
     results = {}
     with tempfile.TemporaryDirectory() as temp:

@@ -108,11 +108,11 @@ DataShoal used the least memory in all four cases. HF Datasets reopened a prepar
 
 For a 64 MiB integer tensor, DataShoal read the payload into owned bytes in **2.89 ms** and streamed owned 1 MiB chunks in **2.34 ms**. The Rust-backed SafeTensors 0.8.0 NumPy interface took **5.16 ms** and **7.67 ms** for the same outputs. Writing the file took **5.29 ms** with DataShoal and **4.83 ms** with SafeTensors. DataShoal publishes writes atomically. [Benchmark details](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#safetensors-file-io)
 
-## Native accelerator benchmarks
+## Native extension op benchmarks
 
-Speedup of the current JIT accelerator over the previous release on identical inputs. Each cell is the median ratio of 15 alternating rounds with both builds loaded in one process.
+Speedup of the current native CPython extension ops over the previous release on identical inputs. Each cell is the median ratio of 15 alternating rounds with both builds loaded in one process.
 
-| Entry point | Used by | Small | Medium | Large |
+| Op | Used by | Small | Medium | Large |
 | --- | --- | ---: | ---: | ---: |
 | LZ4 frame decode | Xet downloads | **2.00x** | **3.49x** | **4.12x** |
 | Keyed BLAKE3 (64 B / 4 KiB / 64 KiB) | Xet hashing | 1.26x | **1.94x** | **3.23x** |
@@ -123,7 +123,7 @@ Speedup of the current JIT accelerator over the previous release on identical in
 | Snappy page decode | Parquet reads | **1.32x** | 1.18x | 1.17x |
 | Page and footer metadata | Parquet reads | 1.18x | 1.18x | 1.19x |
 
-String, dictionary and record assembly spend their time creating Python objects and stay within 5% of the previous release. Text packing no longer attaches a cached UTF-8 copy to every non-ASCII input string. That copy previously kept 15.3 MiB alive after writing a 15.7 MiB file. Measured on x86-64 with CPython 3.14.4. [Reproduce with `benchmarks/native.py`](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#native-accelerator)
+String, dictionary and record assembly spend their time creating Python objects and stay within 5% of the previous release. Text packing no longer attaches a cached UTF-8 copy to every non-ASCII input string. That copy previously kept 15.3 MiB alive after writing a 15.7 MiB file. Measured on x86-64 with CPython 3.14.4. [Reproduce with `benchmarks/native.py`](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#native-extension-ops)
 
 ## Attributions and citations 📚
 
