@@ -134,6 +134,11 @@ class SafeTensorsTests(unittest.TestCase):
         self.assertEqual([ref.name for ref, _ in index.load(["b"])], ["b"])
         with self.assertRaises(KeyError):
             next(index.load(["missing"]))
+        budget = st.TensorLimits(max_materialized_bytes=2 << 30)
+        wide = st.index(self.path, limits=budget)
+        with patch("datashoal.torch_ranges._load_refs", return_value=iter(())) as loader:
+            list(wide.load(["b"]))
+        self.assertIs(loader.call_args.kwargs["limits"], budget)
         with hf_compat.safe_open(self.path, framework="pt") as handle:
             self.assertEqual(sorted(handle.keys()), sorted(tensors))
             self.assertEqual(handle.metadata(), {"format": "pt"})

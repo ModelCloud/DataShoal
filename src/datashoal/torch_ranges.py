@@ -102,6 +102,7 @@ class CheckpointIndex:
         if sys.byteorder != "little":
             raise RuntimeError("safetensors data is little-endian; big-endian hosts are not supported.")
         self.files = [files] if isinstance(files, (str, os.PathLike)) else list(files)
+        self.limits = limits
         self.refs: Dict[str, TensorRef] = {}
         for path in self.files:
             header = parse_safetensors(path, limits=limits)
@@ -136,9 +137,11 @@ class CheckpointIndex:
         granularity: Union[str, GroupFor] = "module",
         zero_copy: bool = True,
         window_bytes: int = DEFAULT_WINDOW_BYTES,
-        limits=_DEFAULT_LIMITS,
+        limits=None,
     ) -> Iterator[Tuple[TensorRef, torch.Tensor]]:
         """Yield ``(ref, tensor)`` for ``names`` (default: every tensor) through targeted mappings.
+
+        ``limits=None`` uses the budgets this index was built with.
 
         ``device`` / ``dtype`` may be per-tensor callables (``dtype=None`` keeps
         the stored dtype). With ``zero_copy`` a CPU tensor at its stored dtype is a
@@ -149,7 +152,7 @@ class CheckpointIndex:
         refs = list(self.refs.values()) if names is None else [self.refs[name] for name in names]
         return _load_refs(
             refs, device=device, dtype=dtype, granularity=granularity, zero_copy=zero_copy,
-            window_bytes=window_bytes, limits=limits,
+            window_bytes=window_bytes, limits=self.limits if limits is None else limits,
         )
 
 
