@@ -139,8 +139,9 @@ Hugging Face Hub. Please credit Hugging Face’s Xet team when citing the protoc
 | --- | --- | --- |
 | DataShoal | ModelCloud.ai, [@qubitiium](https://x.com/qubitium), and DataShoal contributors | [Project](https://github.com/ModelCloud/DataShoal) |
 | Xet | Hugging Face’s Xet team and contributors | [Protocol specification](https://huggingface.co/docs/xet/en/index) · [Reference implementation](https://github.com/huggingface/xet-core) |
+| SafeTensors | SafeTensors contributors | [File format](https://github.com/safetensors/safetensors#format) · [Reference implementation](https://github.com/safetensors/safetensors) |
 
-### Cite DataShoal and the Xet protocol (BibTeX)
+### Cite DataShoal, Xet and SafeTensors (BibTeX)
 
 ```bibtex
 @misc{modelcloud_datashoal,
@@ -153,5 +154,11 @@ Hugging Face Hub. Please credit Hugging Face’s Xet team when citing the protoc
   author = {{Hugging Face}},
   title  = {{Xet Protocol Specification}},
   url    = {https://huggingface.co/docs/xet/en/index}
+}
+
+@misc{safetensors_format,
+  author = {{SafeTensors contributors}},
+  title  = {{SafeTensors}},
+  url    = {https://github.com/safetensors/safetensors}
 }
 ```
