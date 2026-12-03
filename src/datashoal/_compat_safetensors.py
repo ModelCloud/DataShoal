@@ -7,7 +7,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-from .tensor_layout import wire_layout as parse_safetensors
+from .tensor_layout import layout as parse_safetensors
 from .torch_ranges import CheckpointIndex, TensorRef, _load_one
 
 
