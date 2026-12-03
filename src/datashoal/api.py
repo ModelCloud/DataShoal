@@ -30,7 +30,7 @@ def _cached_split(repo, split, config, commit, token, force):
     if listing.get("format_version") != 1:
         return None
     groups = {}
-    pattern = re.compile(re.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(jsonl|csv|txt)(?:\.(gz|zst))?$")
+    pattern = re.compile(re.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(jsonl|json|csv|txt)(?:\.(gz|zst))?$")
     for name, meta in listing["files"].items():
         path = Path(hub._relative(name))
         match = pattern.fullmatch(path.name)

@@ -1,0 +1,80 @@
+import gzip
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
+
+from datashoal import hf_compat, load, read
+from test_hub import COMMIT, Response
+
+
+class ShardTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_gzip_json_array_streams_and_replays_large_unicode_rows(self):
+        path = self.root / "train.json.gz"
+        rows = [{"text": "🐋" * 80000}, {"id": 2}]
+        with gzip.open(path, "wt", encoding="utf-8") as stream:
+            stream.write(json.dumps(rows, ensure_ascii=False, indent=2)[:-1] + ",bad]")
+        data = load(path, type="dataset")
+        self.assertEqual(data.take(2), rows)
+        self.assertEqual(data.take(2), rows)
+        with self.assertRaises(ValueError):
+            list(data)
+        for bad in ("[{},]", "[{}]x", "[1]", "[{}", "[{}, {", "["):
+            path.write_bytes(gzip.compress(bad.encode()))
+            with self.assertRaises(ValueError, msg=bad):
+                list(read(path))
+
+    def test_ordered_files_and_percentage_prefix(self):
+        one = self.root / "b.json.gz"
+        two = self.root / "a.jsonl"
+        one.write_bytes(gzip.compress(b'{"id":0}\n{"id":1}\n'))
+        two.write_text('{"id":2}\n{"id":3}\n')
+        data = hf_compat.load_dataset("json", data_files={"train": [one, two]}, split="train[:75%]")
+        self.assertEqual(data["id"], [0, 1, 2])
+        streams = hf_compat.load_dataset(self.root, data_files={"train": [two.name, one.name]}, streaming=True)
+        self.assertEqual(list(streams["train"].take(2)), [{"id": 2}, {"id": 3}])
+
+    def test_reader_scope_manifest_order_and_shared_cursor(self):
+        split = self.root / "train"
+        split.mkdir()
+        names = ["b.bin", "a.bin"]
+        (split / "state.json").write_text(json.dumps({"_data_files": [{"filename": n} for n in names]}))
+        calls = []
+        def decoder(path):
+            calls.append(path.name)
+            yield {"name": path.name}
+        readers = {".bin": decoder}
+        ds = hf_compat.load_dataset(self.root, readers=readers, streaming=True, split="train")
+        readers.clear()
+        self.assertEqual(list(ds.take(1)), [{"name": names[0]}])
+        self.assertEqual(calls, names[:1])
+        barrier = Barrier(2)
+        cursor = iter(ds)
+        def advance(_):
+            barrier.wait(5)
+            return next(cursor)["name"]
+        with ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(pool.map(advance, range(2)), names)
+        self.assertEqual(list(cursor), [])
+        (split / "state.json").write_text('{"_data_files":[{"filename":"../escape.bin"}]}')
+        with self.assertRaises(ValueError):
+            hf_compat.load_dataset(self.root, readers={".bin": decoder}, split="train")
+
+    def test_pinned_remote_json_shard_and_offline_replay(self):
+        entry = b'{"id":7}\ninvalid unread row'
+        oid = hashlib.sha1(b"blob %d\0" % len(entry) + entry).hexdigest()
+        listing = {"sha": COMMIT, "siblings": [{"rfilename": "data/shard.json", "size": len(entry), "blobId": oid}]}
+        args = dict(data_files="data/shard.json", split="train[:1]", streaming=True, revision=COMMIT)
+        with patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True):
+            with patch("datashoal.hub._open", side_effect=[Response(json.dumps(listing).encode()), Response(entry)]):
+                self.assertEqual(list(hf_compat.load_dataset("demo/shoal", local_only=False, **args)), [{"id": 7}])
+            with patch("datashoal.hub._open", side_effect=AssertionError):
+                self.assertEqual(list(hf_compat.load_dataset("demo/shoal", **args)), [{"id": 7}])

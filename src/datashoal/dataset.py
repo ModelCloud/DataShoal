@@ -81,6 +81,51 @@ class Dataset:
         return _Cursor(groups())
 
 
+def _array_rows(stream, path):
+    """Read a top-level JSON array one object at a time, after the opening bracket."""
+    decoder = json.JSONDecoder()
+    buf = ""
+    pos = 0
+
+    def peek():
+        nonlocal buf, pos
+        while True:
+            while pos < len(buf) and buf[pos] in " \r\t\n":
+                pos += 1
+            if pos < len(buf):
+                return buf[pos]
+            buf = stream.read(65536)
+            pos = 0
+            if not buf:
+                return ""
+
+    if peek() != "]":
+        while True:
+            if peek() != "{":
+                raise ValueError(f"{path}: expected a JSON object")
+            while True:
+                try:
+                    row, pos = decoder.raw_decode(buf, pos)
+                    break
+                except json.JSONDecodeError as exc:
+                    # A row may span chunks. Grow geometrically for long records.
+                    tail = buf[pos:]
+                    more = stream.read(max(65536, len(tail)))
+                    if not more:
+                        raise ValueError(f"{path}: {exc.msg}") from exc
+                    buf, pos = tail + more, 0
+            yield row
+            delimiter = peek()
+            if delimiter == "]":
+                break
+            if delimiter != ",":
+                raise ValueError(f"{path}: expected a comma or closing bracket")
+            pos += 1
+    pos += 1
+    if peek():
+        raise ValueError(f"{path}: unexpected content after JSON array")
+
+
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
     opener = open
     if path.suffix.lower() == ".gz":
@@ -92,6 +137,16 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
             raise RuntimeError("Reading .zst shards requires Python 3.14+ with compression.zstd") from exc
         opener = zstd.open
     with opener(path, "rt", encoding="utf-8", newline="" if kind == ".csv" else None) as stream:
+        if kind == ".json":
+            for char in iter(lambda: stream.read(1), ""):
+                if char not in " \t\n\r":
+                    break
+            else:
+                return
+            if char == "[":
+                yield from _array_rows(stream, path)
+                return
+            stream.seek(0)
         if kind == ".csv":
             reader = csv.DictReader(stream)
             fields = reader.fieldnames
@@ -119,21 +174,30 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
             yield row
 
 
-def read(*paths: str | Path) -> Dataset:
-    """Stream local JSONL, CSV or text shards in argument order."""
+def _suffix(path):
+    if path.suffix.lower() in {".gz", ".zst"}:
+        path = path.with_suffix("")
+    return path.suffix.lower()
+
+
+def read(*paths: str | Path, readers=None) -> Dataset:
+    """Stream ordered shards. Optional suffix-to-reader callbacks take a Path and yield rows."""
     if not paths:
         raise ValueError("supply at least one shard path")
+    readers = dict(readers or {})
     shards = []
     for value in paths:
         path = Path(value)
-        name = path.with_suffix("") if path.suffix.lower() in {".gz", ".zst"} else path
-        kind = name.suffix.lower()
-        if kind not in {".jsonl", ".csv", ".txt"}:
-            raise ValueError(f"{path}: expected .jsonl, .csv or .txt, optionally with .gz or .zst")
+        kind = _suffix(path)
+        if kind not in {".json", ".jsonl", ".csv", ".txt"} and kind not in readers:
+            raise ValueError(f"{path}: expected a supported dataset shard (.json, .jsonl, .csv or .txt), optionally with .gz or .zst")
         shards.append((path, kind))
 
     def rows() -> Iterator[Row]:
         for path, kind in shards:
-            yield from _read_shard(path, kind)
+            if kind in readers:
+                yield from readers[kind](path)
+            else:
+                yield from _read_shard(path, kind)
 
     return Dataset(rows)

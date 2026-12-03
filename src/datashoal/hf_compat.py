@@ -1,6 +1,8 @@
 """Hugging Face–style operations used by calibration loaders, implemented in Python."""
 
+import json
 import random
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from itertools import islice
@@ -8,7 +10,7 @@ from pathlib import Path
 
 from . import hub
 from .dataset import Dataset as RowStream
-from .dataset import _Cursor, read
+from .dataset import _Cursor, _suffix, read
 
 __all__ = ["Dataset", "DatasetDict", "IterableDataset", "IterableDatasetDict", "load_dataset", "hf_hub_download", "snapshot_download", "upload_file", "install"]
 
@@ -141,46 +143,101 @@ class IterableDatasetDict(_SplitMap):
     """Named streaming splits."""
 
 
+def _directory_files(root, config, split, extensions):
+    # A name from the API or a saved HF manifest must stay inside the dataset.
+    directory = root / hub._relative(config) if config else root
+    hub._relative(split)
+    if directory.is_dir():
+        files = sorted(path for path in directory.iterdir() if path.is_file()
+                       and _suffix(path) in extensions and path.name.startswith((split + ".", split + "-")))
+        if files:
+            return files
+    if config and split == "train":
+        files = sorted(path for path in root.iterdir() if path.is_file()
+                       and path.name.startswith(config.lower() + ".") and _suffix(path) in extensions)
+        if files:
+            return files
+    saved = directory / split
+    manifest = saved / "state.json"
+    if manifest.is_file():
+        state = json.loads(manifest.read_bytes())
+        return [saved / hub._relative(item["filename"]) for item in state["_data_files"]]
+    raise FileNotFoundError(f"No shards for {split!r} in {directory}")
+
+
 def load_dataset(path, name=None, *, split=None, streaming=False, data_files=None, revision="main",
-                 local_only=True, token=None):
-    """Load a Hub config or explicit local JSONL, text, or CSV files."""
+                 local_only=True, token=None, readers=None):
+    """Load local or pinned Hub rows, optionally using per-call readers for additional formats."""
+    from .api import load
+
+    offline = hub._offline(local_only)
+    readers = dict(readers or {})
+    formats = {"json": {".json", ".jsonl"}, "csv": {".csv"}, "text": {".txt"}}
+    for extension in readers:
+        formats.setdefault(extension.lstrip("."), set()).add(extension)
+    prefix = re.fullmatch(r"([^\[\]]+)\[:(\d+)(%?)\]", split or "")
+    selected = prefix[1] if prefix else split
+    root = Path(path).expanduser().absolute()
+    if root.is_dir() and data_files is None:
+        if selected is None:
+            raise ValueError("Specify a split for a local dataset directory")
+        data_files = _directory_files(root, name, selected, set().union(*formats.values()))
+    single_file = root.is_file() and data_files is None
+    if single_file:
+        data_files = root
     if data_files is None:
-        offline = hub._offline(local_only)
         commit = hub._resolve_commit(path, revision, offline, token)
         config = name or "default"
 
         def source(key):
-            from .api import load
             return load(path, type="dataset", config=config, split=key, revision=commit,
                         token=token, download=not offline)
 
-        keys = [split] if split is not None else hub._splits(path, config, commit, token, offline)
+        keys = [selected] if selected is not None else hub._splits(path, config, commit, token, offline)
     else:
-        suffix = {"json": ".jsonl", "text": ".txt", "csv": ".csv"}.get(path)
-        if suffix is None or name is not None:
-            raise ValueError("local data_files require the json, text, or csv loader")
-        files = data_files if isinstance(data_files, Mapping) else {"train": data_files}
+        format_suffixes = formats.get(path)
+        remote = not (root.exists() or format_suffixes or isinstance(path, Path))
+        if format_suffixes and name is not None:
+            raise ValueError("A local file format takes no configuration name")
+        files = data_files if isinstance(data_files, Mapping) else {selected or "train": data_files}
+        keys = [selected] if selected is not None else list(files)
+        commit = hub._resolve_commit(path, revision, offline, token) if remote else None
 
         def source(key):
             paths = files[key]
             if isinstance(paths, (str, Path)):
                 paths = [paths]
-            paths = [Path(p) for p in paths]
-            for file in paths:
-                base = file.with_suffix("") if file.suffix.lower() in {".gz", ".zst"} else file
-                if base.suffix.lower() != suffix:
-                    raise ValueError(f"{file}: expected {suffix} data for {path} loader")
-            return read(*paths)
+            paths = tuple(paths)
+            if format_suffixes and any(_suffix(Path(item)) not in format_suffixes for item in paths):
+                raise ValueError(f"Unexpected file extension for {path} data")
 
-        keys = [split] if split is not None else files
+            def rows():
+                for item in paths:
+                    if remote:
+                        shard = hub._artifact(path, "dataset", str(item), commit, token, not offline)
+                    elif root.is_dir() and not Path(item).is_absolute():
+                        shard = root / hub._relative(str(item))
+                    else:
+                        shard = item
+                    yield from read(shard, readers=readers)
 
-    def load(key):
+            return RowStream(rows)
+
+    def build(key):
         rows = source(key)
+        if prefix:
+            count = int(prefix[2])
+            if prefix[3]:
+                if count > 100:
+                    raise ValueError("Split percentage exceeds 100")
+                rows = list(rows)
+                count = round(len(rows) * count / 100)
+            return IterableDataset(lambda: islice(rows, count)) if streaming else Dataset(islice(rows, count))
         return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
 
-    if split is not None:
-        return load(split)
-    return (IterableDatasetDict if streaming else DatasetDict)((key, load(key)) for key in keys)
+    if selected is not None or single_file:
+        return build(selected or "train")
+    return (IterableDatasetDict if streaming else DatasetDict)((key, build(key)) for key in keys)
 
 
 def hf_hub_download(repo_id, filename, *, repo_type="model", revision="main", local_files_only=True, token=None):

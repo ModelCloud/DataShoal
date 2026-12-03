@@ -209,6 +209,32 @@ path = download("lhoestq/demo1", "data/train.csv", local_only=True)
   `local_only=True` or `HF_HUB_OFFLINE=1` to restrict reads to cached files
   or pages. Pin `revision` to a commit for reproducible runs.
 
+### Calibration shards and split selection
+
+`read()` accepts JSONL and JSON, including gzip-compressed C4 shards named
+`.json.gz`. A JSON shard can contain one object per line or a top-level
+array of objects. The reader decodes array records incrementally.
+
+```python
+from datashoal import hf_compat
+
+rows = hf_compat.load_dataset("json", data_files={"train": ["a.json.gz", "b.jsonl"]},
+                              split="train[:128]", streaming=True)
+```
+
+Integer prefixes stop after the requested rows. Percentage prefixes such as
+`train[:10%]` materialize the split to determine its length. For explicit Hub
+files, pass the repository ID and relative shard names. DataShoal pins the
+revision and uses the shared cache, with network access gated by
+`local_only=False`.
+
+For local directories, specify a split and optionally a configuration name.
+DataShoal finds ordered split shards and honors the file order in a saved HF
+split's `state.json`. A caller with its own Parquet or Arrow decoder can pass
+`readers={".parquet": read_parquet_rows}` to `read()` or
+`hf_compat.load_dataset()`. Each callback receives a local path and yields
+row dictionaries. Each pass opens a fresh reader.
+
 ## Releases
 
 Publishing a GitHub Release builds, tests and uploads the wheel and source
