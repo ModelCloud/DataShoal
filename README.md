@@ -35,7 +35,25 @@ rows = load("train.jsonl", type="dataset")
 print(rows.take(3))
 ```
 
-### 2. Sample across several shards
+### 2. Write and read a SafeTensors checkpoint
+
+Save two weights from a Python buffer, then read them back. PyTorch is optional.
+
+```python
+from struct import pack, unpack
+from datashoal import TensorData, open_safetensors, write_safetensors
+
+scale = TensorData("F32", (2,), pack("<2f", 1.25, 2.5))
+write_safetensors("example.safetensors", {"scale": scale})
+
+with open_safetensors("example.safetensors") as archive:
+    assert archive.tensors["scale"].shape == (2,)
+    assert unpack("<2f", archive.read("scale")) == (1.25, 2.5)
+```
+
+For large weights, iterate over `archive.chunks("scale")`. With PyTorch installed, `archive.torch("scale")` returns a writable tensor. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
+
+### 3. Sample across several shards
 
 Read your training files in a stable order. Filter out blank text, then select up to 128 examples with a repeatable seed. Sampling scans every shard and keeps only the selected rows in memory.
 
@@ -48,7 +66,7 @@ train = read(*shards).filter(lambda row: row["text"].strip())
 calibration_rows = train.sample(128, seed=42)
 ```
 
-### 3. Fetch once and calibrate offline
+### 4. Fetch once and calibrate offline
 
 Pin a public calibration dataset to a specific revision. Run the first call on a connected machine to populate its cache. Later runs using that cache can omit download permission entirely.
 
