@@ -10,8 +10,8 @@ from pathlib import Path
 
 from . import hub
 from .dataset import read
-from .tensor_layout import layout as _tensor_layout
-from .safetensors import TensorData, TensorLimits, _DEFAULT_LIMITS, _load_archive, _save_archive, encode_header
+from .tensor_layout import wire_layout as _tensor_layout
+from .safetensors import TensorData, TensorLimits, _DEFAULT_LIMITS, _load_archive, _save_archive, wire_encode_header
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -132,8 +132,8 @@ class _TorchRangeOperation:
 class SafeTensors:
     """Load and save tensor archives using DataShoal's cache and resource policies."""
 
-    encode_header = staticmethod(encode_header)
-    layout = staticmethod(_tensor_layout)
+    wire_encode_header = staticmethod(wire_encode_header)
+    wire_layout = staticmethod(_tensor_layout)
     TensorData = TensorData
     TensorLimits = TensorLimits
 
@@ -148,14 +148,14 @@ class SafeTensors:
     read_tensors = _TorchRangeOperation("read_tensors")
 
     @staticmethod
-    def save(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durable=False):
+    def save(path, tensors, *, wire_metadata=None, limits=_DEFAULT_LIMITS, durable=False):
         """Atomically write named raw buffers or PyTorch tensors to a local archive."""
-        return _save_archive(Path(path), tensors, metadata=metadata, limits=limits, durable=durable)
+        return _save_archive(Path(path), tensors, metadata=wire_metadata, limits=limits, durable=durable)
 
     @staticmethod
-    def dumps(tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
+    def dumps(tensors, *, wire_metadata=None, limits=_DEFAULT_LIMITS):
         """Encode a complete archive into owned bytes within the materialization budget."""
-        return _save_archive(None, tensors, metadata=metadata, limits=limits)
+        return _save_archive(None, tensors, metadata=wire_metadata, limits=limits)
 
     @staticmethod
     def loads(data, *, limits=_DEFAULT_LIMITS):

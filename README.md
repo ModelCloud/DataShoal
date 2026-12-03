@@ -47,7 +47,7 @@ scale = st.TensorData("F32", (2,), pack("<2f", 1.25, 2.5))
 st.save("example.safetensors", {"scale": scale})
 
 with st.load("example.safetensors") as archive:
-    assert archive.tensors["scale"].shape == (2,)
+    assert archive.wire_tensors["scale"].wire_shape == (2,)
     assert unpack("<2f", archive.read("scale")) == (1.25, 2.5)
 ```
 

@@ -119,7 +119,7 @@ def check_case(rng, root, native, pool):
         assert dict(zip(weights, pool.map(archive.read, weights))) == weights
         for key, value in weights.items():
             assert b"".join(archive.chunks(key, size=rng.randrange(1, 65))) == value
-    layout = st.layout(path, limits=limits)
+    layout = st.wire_layout(path, limits=limits)
     key = rng.choice(list(weights))
     left = rng.randrange(len(weights[key]) + 1)
     right = rng.randrange(left, len(weights[key]) + 1)
@@ -141,7 +141,7 @@ def check_case(rng, root, native, pool):
 
     def read_weights():
         with st.load(path, limits=limits) as archive:
-            return {k: archive.read(k) for k in archive.tensors}
+            return {k: archive.read(k) for k in archive.wire_tensors}
 
     fast = outcome(read_weights)
     with patch.object(_jit, "_module", None):

@@ -415,9 +415,9 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"list_column", pq_list_column, METH_VARARGS, NULL},
                                 {"records", pq_records, METH_VARARGS, NULL},
                                 {"snappy_region", pq_snappy_region, METH_VARARGS, NULL},
-                                {"tensor_header_limits", st_header_limits, METH_VARARGS, NULL},
+                                {"wire_check_header", st_header_limits, METH_VARARGS, NULL},
 #ifndef MS_WINDOWS
-                                {"tensor_read", st_read, METH_VARARGS, NULL},
+                                {"wire_read_bytes", st_read, METH_VARARGS, NULL},
 #endif
                                 {"snappy", pq_snappy, METH_VARARGS, NULL},
                                 {"blake3_keyed", keyed, METH_VARARGS, NULL},

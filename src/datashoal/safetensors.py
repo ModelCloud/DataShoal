@@ -76,16 +76,16 @@ _DEFAULT_LIMITS = TensorLimits()
 class TensorData:
     """A dense row-major tensor as a wire dtype, shape, and contiguous little-endian buffer."""
 
-    dtype: str
-    shape: tuple[int, ...]
-    data: object
+    wire_dtype: str
+    wire_shape: tuple[int, ...]
+    wire_data: object
 
 
 @dataclass(frozen=True, slots=True)
 class TensorInfo:
-    dtype: str
-    shape: tuple[int, ...]
-    nbytes: int
+    wire_dtype: str
+    wire_shape: tuple[int, ...]
+    wire_bytes: int
 
 
 def _extent(dtype, shape, limits):
@@ -140,7 +140,7 @@ def _preflight(raw, limits):
     # Check container sizes before json creates collections for untrusted wire data.
     module = native()
     if module is not None:
-        module.tensor_header_limits(raw, limits.max_tensors, limits.max_rank, limits.max_metadata_entries)
+        module.wire_check_header(raw, limits.max_tensors, limits.max_rank, limits.max_metadata_entries)
         return
     stack = []
     quoted = escaped = wide_object = False
@@ -255,9 +255,9 @@ def _header(file, limits):
 class _Archive:
     def __init__(self, file, limits):
         self._limits = limits
-        metadata, entries, self._offsets, self.data_start, self.has_metadata = _header(file, limits)
-        self.metadata = MappingProxyType(metadata)
-        self.tensors = MappingProxyType(entries)
+        metadata, entries, self._offsets, self.wire_data_start, self.wire_has_metadata = _header(file, limits)
+        self.wire_metadata = MappingProxyType(metadata)
+        self.wire_tensors = MappingProxyType(entries)
         self._file = file
         self._state = Lock()
         self._seek = Lock()
@@ -302,8 +302,8 @@ class _Archive:
                     raise ValueError("Truncated SafeTensors tensor")
                 return data
             module = native()
-            if hasattr(module, "tensor_read"):
-                return module.tensor_read(
+            if hasattr(module, "wire_read_bytes"):
+                return module.wire_read_bytes(
                     file.fileno(),
                     offset,
                     size,
@@ -329,7 +329,7 @@ class _Archive:
 
     def read(self, name):
         """Return the selected tensor's owned, little-endian bytes."""
-        size = self.tensors[name].nbytes
+        size = self.wire_tensors[name].wire_bytes
         if size > self._limits.max_materialized_bytes:
             raise ValueError("Tensor exceeds max_materialized_bytes. Use chunks() or readinto().")
         return self._bytes(self._offsets[name], size)
@@ -337,7 +337,7 @@ class _Archive:
     def readinto(self, name, buffer):
         """Fill an exactly sized, writable contiguous buffer and return its byte count."""
         with memoryview(buffer).cast("B") as dest:
-            if dest.readonly or len(dest) != self.tensors[name].nbytes:
+            if dest.readonly or len(dest) != self.wire_tensors[name].wire_bytes:
                 raise ValueError("Expected a writable buffer matching the tensor size")
             with self._lease() as file:
                 self._fill(file, self._offsets[name], dest)
@@ -349,7 +349,7 @@ class _Archive:
             size = min(_CHUNK, self._limits.max_chunk_bytes)
         if type(size) is not int or not 1 <= size <= self._limits.max_chunk_bytes:
             raise ValueError("Chunk size must be positive and within max_chunk_bytes")
-        start, length = self._offsets[name], self.tensors[name].nbytes
+        start, length = self._offsets[name], self.wire_tensors[name].wire_bytes
         return _Cursor(self._bytes(start + pos, min(size, length - pos)) for pos in range(0, length, size))
 
     def __getattr__(self, name):
@@ -362,7 +362,7 @@ class _Archive:
 
     def _torch(self, name, *, device="cpu"):
         """Materialize an independently writable PyTorch tensor on the requested device."""
-        if self.tensors[name].nbytes > self._limits.max_materialized_bytes:
+        if self.wire_tensors[name].wire_bytes > self._limits.max_materialized_bytes:
             raise ValueError("Tensor exceeds max_materialized_bytes. Use chunks() or readinto().")
         from ._torch_tensors import load_tensor
 
@@ -423,17 +423,17 @@ class _HeaderWriter:
         return self.buffer.getvalue()
 
 
-def encode_header(specs, *, metadata=None, limits=_DEFAULT_LIMITS):
+def wire_encode_header(specs, *, wire_metadata=None, limits=_DEFAULT_LIMITS):
     """Encode an ordered iterable of (name, wire dtype, shape, byte count) for streamed writers."""
     if not isinstance(limits, TensorLimits):
         raise TypeError("limits must be a TensorLimits instance")
     header = _HeaderWriter(min(limits.max_header_bytes, max(0, limits.max_file_bytes - 8)))
     header.add(b"{")
     comma = False
-    if metadata is not None:
-        _metadata(metadata, limits)
+    if wire_metadata is not None:
+        _metadata(wire_metadata, limits)
         header.add(b'"__metadata__":{')
-        for i, (key, value) in enumerate(metadata.items()):
+        for i, (key, value) in enumerate(wire_metadata.items()):
             if i:
                 header.add(b",")
             header.string(key)
@@ -472,7 +472,7 @@ def encode_header(specs, *, metadata=None, limits=_DEFAULT_LIMITS):
 
 def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durable=False):
     """Atomically write named TensorData buffers or PyTorch tensors to a local file."""
-    from .tensor_layout import StoredTensor, file_identity, layout
+    from .tensor_layout import StoredTensor, file_identity, wire_layout
 
     if not isinstance(limits, TensorLimits):
         raise TypeError("limits must be a TensorLimits instance")
@@ -484,20 +484,20 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
         if not isinstance(name, str) or name == "__metadata__":
             raise ValueError("Invalid or reserved SafeTensors tensor name")
         if isinstance(tensor, StoredTensor):
-            indexed = layout(tensor.path, limits=limits)
-            entry = indexed.tensors.get(tensor.name)
+            indexed = wire_layout(tensor.path, limits=limits)
+            entry = indexed.wire_tensors.get(tensor.name)
             if (
                 indexed.identity != tensor.identity
                 or entry is None
-                or entry[0] != tensor.dtype
-                or not entry[2] <= tensor.begin <= tensor.end <= entry[3]
-                or tensor.end - tensor.begin != _extent(tensor.dtype, tensor.shape, limits)
+                or entry[0] != tensor.wire_dtype
+                or not entry[2] <= tensor.wire_begin <= tensor.wire_end <= entry[3]
+                or tensor.wire_end - tensor.wire_begin != _extent(tensor.wire_dtype, tensor.wire_shape, limits)
             ):
                 raise ValueError("Invalid stored tensor range")
-            dtype, shape, payload = tensor.dtype, tensor.shape, tensor
+            dtype, shape, payload = tensor.wire_dtype, tensor.wire_shape, tensor
         elif isinstance(tensor, TensorData):
-            dtype, shape = tensor.dtype, tensor.shape
-            payload = memoryview(tensor.data).cast("B")
+            dtype, shape = tensor.wire_dtype, tensor.wire_shape
+            payload = memoryview(tensor.wire_data).cast("B")
         else:
             from ._torch_tensors import describe_tensor
 
@@ -511,12 +511,12 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
             raise ValueError("SafeTensors payload exceeds max_file_bytes")
         entries.append((name, dtype, tuple(shape), payload, size))
     if all(isinstance(entry[3], StoredTensor) for entry in entries):
-        entries.sort(key=lambda entry: (entry[3].path, entry[3].begin))
+        entries.sort(key=lambda entry: (entry[3].path, entry[3].wire_begin))
     else:
         entries.sort(key=lambda entry: (-_BITS[entry[1]], entry[0]))
-    encoded, total = encode_header(
+    encoded, total = wire_encode_header(
         ((name, dtype, shape, size) for name, dtype, shape, _, size in entries),
-        metadata=metadata,
+        wire_metadata=metadata,
         limits=limits,
     )
     if path is None and 8 + len(encoded) + total > limits.max_materialized_bytes:
@@ -545,8 +545,8 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
                     source = sources.enter_context(_open_shard(payload.path))
                 if file_identity(os.fstat(source.fileno())) != payload.identity:
                     raise ValueError("Source checkpoint changed before copying")
-                if source.tell() != payload.begin:
-                    source.seek(payload.begin)
+                if source.tell() != payload.wire_begin:
+                    source.seek(payload.wire_begin)
                 remaining = size
                 capacity = min(remaining, _CHUNK, limits.max_chunk_bytes)
                 if scratch is None or len(scratch) < capacity:

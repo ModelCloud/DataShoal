@@ -117,7 +117,7 @@ def fixtures(rng, root, native):
         names = [f"layer.{i}.weight" for i in range(shape["header"])]
         header = {k: {"dtype": "F16", "shape": [64, 64], "data_offsets": [i * 8192, (i + 1) * 8192]}
                   for i, k in enumerate(names)}
-        log["tensor_header_limits"] = [(json.dumps(header).encode(), 1 << 20, 8, 1 << 10)]
+        log["wire_check_header"] = [(json.dumps(header).encode(), 1 << 20, 8, 1 << 10)]
         tensor = root / f"tensor-{label}.bin"
         with open(tensor, "wb") as handle:
             while handle.tell() < shape["tensor"]:
@@ -177,12 +177,12 @@ def main():
             cases = {}
             for name in ("compact_fields", "snappy", "snappy_text", "dictionary_values", "byte_arrays", "binary_levels",
                          "unpack_bits", "list_column", "dense_lists", "records", "split_struct", "split_list",
-                         "encode_levels", "blake3_keyed", "lz4", "tensor_header_limits"):
+                         "encode_levels", "blake3_keyed", "lz4", "wire_check_header"):
                 calls = log.get(name)
                 if not calls:
                     continue
                 target = "snappy" if name == "snappy_text" else name
-                baseline_target = target if hasattr(baseline, target) else {"compact_fields": "fields", "blake3_keyed": "keyed"}[target]
+                baseline_target = target if hasattr(baseline, target) else {"compact_fields": "fields", "blake3_keyed": "keyed", "wire_check_header": "tensor_header_limits"}[target]
                 valid = []
                 for call in calls:
                     try:
@@ -202,24 +202,25 @@ def main():
                 return run
 
             cases["boundary"] = (chunker(baseline), chunker(candidate))
-            if hasattr(candidate, "tensor_read"):
+            if hasattr(candidate, "wire_read_bytes"):
                 path, size = log["tensor"]
                 fd = os.open(path, os.O_RDONLY)
 
                 def reader(module, fd=fd, size=size):
+                    read_bytes = module.wire_read_bytes if hasattr(module, "wire_read_bytes") else module.tensor_read
                     def run():
                         start = time.perf_counter()
-                        module.tensor_read(fd, 0, size, False)
+                        read_bytes(fd, 0, size, False)
                         return time.perf_counter() - start
                     return run
 
-                cases["tensor_read"] = (reader(baseline), reader(candidate))
+                cases["wire_read_bytes"] = (reader(baseline), reader(candidate))
             for name, (old, new) in cases.items():
                 a, b, ratio = compare(old, new, args.rounds)
                 results[f"{name}/{label}"] = {"baseline": a, "candidate": b, "speedup": ratio}
                 print(f"{name:22s} {label:6s} baseline {a * 1e6:12.1f} us  candidate {b * 1e6:12.1f} us  "
                       f"{ratio:5.2f}x", flush=True)
-            if "tensor" in log and hasattr(candidate, "tensor_read"):
+            if "tensor" in log and hasattr(candidate, "wire_read_bytes"):
                 os.close(fd)
     if args.json:
         args.json.write_text(json.dumps(results, indent=1))
