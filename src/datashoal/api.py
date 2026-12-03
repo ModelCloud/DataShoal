@@ -130,7 +130,19 @@ class SafeTensors:
     @staticmethod
     def save(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
         """Atomically write named raw buffers or PyTorch tensors to a local archive."""
-        return _save_archive(path, tensors, metadata=metadata, limits=limits)
+        return _save_archive(Path(path), tensors, metadata=metadata, limits=limits)
+
+    @staticmethod
+    def dumps(tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
+        """Encode a complete archive into owned bytes within the materialization budget."""
+        return _save_archive(None, tensors, metadata=metadata, limits=limits)
+
+    @staticmethod
+    def loads(data, *, limits=_DEFAULT_LIMITS):
+        """Open an archive from immutable bytes without temporary files."""
+        if not isinstance(data, bytes):
+            raise TypeError("data must be bytes")
+        return _load_archive(data, limits=limits)
 
 
 def upload(source, repo, *, type, file=None, revision="main", message="Upload with DataShoal", token=None):

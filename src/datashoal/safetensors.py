@@ -184,14 +184,19 @@ def _preflight(raw, limits):
 
 
 def _header(file, limits):
-    info = os.fstat(file.fileno())
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("SafeTensors requires a regular local file")
-    if info.st_size > limits.max_file_bytes:
+    if isinstance(file, io.BytesIO):
+        size = file.seek(0, os.SEEK_END)
+        file.seek(0)
+    else:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("SafeTensors requires a regular local file")
+        size = info.st_size
+    if size > limits.max_file_bytes:
         raise ValueError("SafeTensors file exceeds max_file_bytes")
     prefix = file.read(8)
     length = int.from_bytes(prefix, "little")
-    if len(prefix) != 8 or not 2 <= length <= min(info.st_size - 8, limits.max_header_bytes):
+    if len(prefix) != 8 or not 2 <= length <= min(size - 8, limits.max_header_bytes):
         raise ValueError("Invalid SafeTensors header length")
     raw = file.read(length)
     if len(raw) != length or not raw.startswith(b"{"):
@@ -230,7 +235,7 @@ def _header(file, limits):
         if not isinstance(span, list) or len(span) != 2 or any(type(v) is not int or v < 0 for v in span):
             raise ValueError("Invalid SafeTensors byte offsets")
         start, stop = span
-        if stop - start != nbytes or stop > info.st_size - 8 - length:
+        if stop - start != nbytes or stop > size - 8 - length:
             raise ValueError("SafeTensors tensor size or offset is invalid")
         entries[name] = TensorInfo(dtype, tuple(shape), nbytes)
         offsets[name] = 8 + length + start
@@ -240,7 +245,7 @@ def _header(file, limits):
         if start != position:
             raise ValueError("SafeTensors payload contains overlapping tensors or gaps")
         position = stop
-    if position != info.st_size - 8 - length:
+    if position != size - 8 - length:
         raise ValueError("Unindexed SafeTensors payload")
     return metadata, entries, offsets
 
@@ -279,6 +284,14 @@ class _Archive:
 
     def _bytes(self, offset, size, mutable=False):
         with self._lease() as file:
+            if isinstance(file, io.BytesIO):
+                with self._seek:
+                    file.seek(offset)
+                    if not mutable:
+                        return file.read(size)
+                    result = bytearray(size)
+                    file.readinto(result)
+                    return result
             # Small byte reads already use CPython's single-allocation positional read.
             chunk = min(_CHUNK, self._limits.max_chunk_bytes)
             if not mutable and size <= chunk and hasattr(os, "pread"):
@@ -360,12 +373,15 @@ def _load_archive(path, *, limits=_DEFAULT_LIMITS):
     if not isinstance(limits, TensorLimits):
         raise TypeError("limits must be a TensorLimits instance")
     # A FIFO can block during open, before fstat gets a chance to reject it.
-    file = open(
-        os.fspath(path),
-        "rb",
-        buffering=0,
-        opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0)),
-    )
+    if isinstance(path, bytes):
+        file = io.BytesIO(path)
+    else:
+        file = open(
+            os.fspath(path),
+            "rb",
+            buffering=0,
+            opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0)),
+        )
     try:
         archive = _Archive(file, limits)
     except BaseException:
@@ -458,7 +474,9 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
     encoded = header.finish()
     if 8 + len(encoded) + total > limits.max_file_bytes:
         raise ValueError("SafeTensors archive exceeds max_file_bytes")
-    with _atomic(Path(path)) as file:
+    if path is None and 8 + len(encoded) + total > limits.max_materialized_bytes:
+        raise ValueError("Serialized archive exceeds max_materialized_bytes")
+    with (io.BytesIO() if path is None else _atomic(Path(path))) as file:
         file.write(len(encoded).to_bytes(8, "little"))
         file.write(encoded)
         for _, _, _, payload, size in entries:
@@ -469,3 +487,5 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
                 from ._torch_tensors import write_tensor
 
                 write_tensor(file, payload, size, limits)
+        if path is None:
+            return file.getvalue()

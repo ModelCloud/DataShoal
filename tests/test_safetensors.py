@@ -43,6 +43,19 @@ class SafeTensorsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 st.load(root)
 
+    def test_in_memory_round_trip(self):
+        tensors = {"ids": st.TensorData("U8", (3,), b"abc")}
+        data = st.dumps(tensors, metadata={"format": "pt"})
+        st.save(self.path, tensors, metadata={"format": "pt"})
+        self.assertEqual(data, self.path.read_bytes())
+        with st.loads(data) as archive:
+            self.assertEqual(archive.read("ids"), b"abc")
+            self.assertEqual(dict(archive.metadata), {"format": "pt"})
+        with self.assertRaises(ValueError):
+            st.dumps(tensors, limits=st.TensorLimits(max_materialized_bytes=16))
+        with self.assertRaises(ValueError), st.loads(data[:-1]):
+            pass
+
     def fixture(self, header, data=b""):
         raw = header if isinstance(header, bytes) else json.dumps(header).encode()
         self.path.write_bytes(len(raw).to_bytes(8, "little") + raw + data)
