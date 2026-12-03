@@ -108,7 +108,7 @@ class SafeTensorsTests(unittest.TestCase):
         for shape in ((8,), (2, 4)):
             st.save(self.path, {"x": st.TensorData("F4", shape, bytes(range(4)))})
             ref = st.index(self.path)["x"]
-            self.assertEqual((ref.wire_dtype, ref.wire_shape), ("F4", shape))
+            self.assertEqual((ref.wire_dtype, ref.wire_shape, ref.wire_bytes), ("F4", shape, 4))
             value = ref.read()
             self.assertEqual((ref.dtype, ref.shape), (value.dtype, value.shape))
             self.assertEqual(ref.shape, (*shape[:-1], shape[-1] // 2))

@@ -71,7 +71,8 @@ class TensorRef:
         return read_one(self, device, rows=rows, limits=limits)
 
     @property
-    def nbytes(self) -> int:
+    def wire_bytes(self) -> int:
+        """Payload length in the checkpoint, excluding its header."""
         return self.end - self.begin
 
     @property
@@ -163,9 +164,9 @@ def _materialize(view: torch.Tensor, device: torch.device, dtype: Optional[torch
 def _view(buffer, ref: TensorRef, offset: int) -> torch.Tensor:
     dtype = ref.dtype
     shape = ref.shape
-    if ref.nbytes == 0:
+    if ref.wire_bytes == 0:
         return torch.empty(shape, dtype=dtype)
-    raw = torch.frombuffer(buffer, dtype=torch.uint8, count=ref.nbytes, offset=offset)
+    raw = torch.frombuffer(buffer, dtype=torch.uint8, count=ref.wire_bytes, offset=offset)
     itemsize = torch.empty((), dtype=dtype).element_size()
     if offset % itemsize:
         # safetensors does not align tensors to their element size; realign.
@@ -188,7 +189,7 @@ def _advise(mapping) -> None:
 def _stream_large(fd: int, ref: TensorRef, device: torch.device, dtype, window_bytes: int) -> torch.Tensor:
     """Fill one oversized tensor chunk by chunk; never maps more than ``window_bytes``."""
 
-    target = torch.empty(ref.nbytes, dtype=torch.uint8, device=device)
+    target = torch.empty(ref.wire_bytes, dtype=torch.uint8, device=device)
     position = ref.begin
     while position < ref.end:
         aligned = position - position % _PAGE
@@ -260,7 +261,7 @@ def read_tensors(
     for count, ref in enumerate(refs):
         if count >= limits.max_tensors:
             raise ValueError("Too many tensor references in one read")
-        if not 0 <= ref.begin <= ref.end or _extent(ref.wire_dtype, ref.wire_shape, limits) != ref.nbytes:
+        if not 0 <= ref.begin <= ref.end or _extent(ref.wire_dtype, ref.wire_shape, limits) != ref.wire_bytes:
             raise UnsafeCheckpointError("Invalid tensor range or shape")
         groups.setdefault((group_for(ref), ref.path), []).append(ref)
 
@@ -275,7 +276,7 @@ def read_tensors(
                 and target.type == "cpu"
                 and (cast is None or cast == ref.dtype)
                 and ref.begin % ref.dtype.itemsize == 0
-                and ref.nbytes > 0
+                and ref.wire_bytes > 0
             )
             (mapped if keeps_view else copied).append((ref, target, cast))
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -313,7 +314,7 @@ def read_tensors(
             # same bytes). Map each accelerator copy exactly once instead.
             for ref, _, cast in copied:
                 budget = min(limits.max_materialized_bytes, ref.limits.max_materialized_bytes)
-                if ref.nbytes > budget or (
+                if ref.wire_bytes > budget or (
                     cast is not None and torch.Size(ref.shape).numel() * cast.itemsize > budget
                 ):
                     raise ValueError("Tensor copy exceeds max_materialized_bytes")
@@ -328,7 +329,7 @@ def read_tensors(
                 if end - (start - start % _PAGE) > window_bytes or end == start:
                     for ref in chunk:
                         target, cast = wanted[ref]
-                        if ref.nbytes == 0:
+                        if ref.wire_bytes == 0:
                             empty = torch.empty(ref.shape, dtype=ref.dtype)
                             yield ref, _materialize(empty, target, cast)
                         else:
@@ -387,7 +388,7 @@ def read_one(
         shape = ref.shape
         if not shape or type(start) is not int or type(stop) is not int or not 0 <= start <= stop <= shape[0]:
             raise ValueError("Invalid leading-dimension tensor range")
-        row_bytes = ref.nbytes // shape[0] if shape and shape[0] else 0
+        row_bytes = ref.wire_bytes // shape[0] if shape and shape[0] else 0
         logical_rows = stop - start
         if len(shape) == 1 and ref.wire_dtype == "F4":
             logical_rows *= 2
@@ -401,7 +402,7 @@ def read_one(
             ref.identity,
             ref.limits,
         )
-    zero_copy = ref.nbytes >= SMALL_TENSOR_BYTES
+    zero_copy = ref.wire_bytes >= SMALL_TENSOR_BYTES
     try:
         for _ref, tensor in read_tensors(
             [ref], device=device, granularity="tensor", zero_copy=zero_copy, limits=limits
