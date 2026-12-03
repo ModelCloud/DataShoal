@@ -199,12 +199,6 @@ def _artifact(repo, kind, filename, revision, token, allow_download, *, force=Fa
     return snap / filename if filename is not None else snap
 
 
-def download(repo: str, filename: str, *, revision: str = "main", local_only: bool = False,
-             token: str | None = None, type: str = "dataset") -> Path:
-    """Explicitly fetch one artifact if absent from the shared Hub cache."""
-    return _artifact(repo, type, filename, revision, token, not local_only)
-
-
 def _viewer(repo, endpoint, params, commit, token, offline, validate, *, force=False):
     query = urlencode(dict(dataset=repo, **params, revision=commit))
     url = f"{_VIEWER}/{endpoint}?{query}"

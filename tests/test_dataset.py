@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from datashoal import Dataset, read
+from datashoal import Dataset, load
 
 
 class DatasetTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class DatasetTests(unittest.TestCase):
         with gzip.open(first, "wt", encoding="utf-8") as stream:
             stream.write(json.dumps(rows[0]) + "\n")
         second.write_text("\n" + json.dumps(rows[1], ensure_ascii=False), encoding="utf-8")
-        dataset = read(first, second)
+        dataset = load([first, second], type="dataset")
         self.assertEqual(dataset.take(1), rows[:1])
         self.assertEqual(list(dataset), rows)
         self.assertEqual(list(dataset), rows)
@@ -35,12 +35,12 @@ class DatasetTests(unittest.TestCase):
         for path, opener in [(self.root / "a.txt", open), (self.root / "a.txt.gz", gzip.open)]:
             with opener(path, "wb") as stream:
                 stream.write(b"  first  \r\n\r\nlast")
-            self.assertEqual(list(read(path)), [{"text": "  first  "}, {"text": ""}, {"text": "last"}])
+            self.assertEqual(list(load(path, type="dataset")), [{"text": "  first  "}, {"text": ""}, {"text": "last"}])
 
     def test_partial_read_avoids_later_errors(self):
         path = self.root / "bad.jsonl"
         path.write_text('{"text":"valid"}\n\n{broken\n', encoding="utf-8")
-        dataset = read(path)
+        dataset = load(path, type="dataset")
         self.assertEqual(dataset.take(1), [{"text": "valid"}])
         with self.assertRaisesRegex(ValueError, r"bad\.jsonl:3:"):
             list(dataset)
@@ -58,7 +58,7 @@ class DatasetTests(unittest.TestCase):
         self.assertNotEqual(result, dataset.sample(7, seed=123))
         self.assertCountEqual(dataset.sample(101, seed=42), dataset)
         # A zero-size sample never opens the missing shard.
-        self.assertEqual(read(self.root / "missing.txt").sample(0, seed=42), [])
+        self.assertEqual(load([self.root / "missing.txt"], type="dataset").sample(0, seed=42), [])
 
     def test_transforms_and_partial_batches(self):
         ds = Dataset(lambda: ({"id": i} for i in range(6)))
@@ -71,6 +71,6 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(ds.sample(2, seed=1), [])
         self.assertEqual(list(ds.batches(2)), [])
         for action in (lambda: ds.take(-1), lambda: ds.sample(-1, seed=0), lambda: list(ds.batches(0)),
-                       lambda: read(), lambda: read("rows.zip")):
+                       lambda: load([], type="dataset"), lambda: load(["rows.zip"], type="dataset")):
             with self.assertRaises(ValueError):
                 action()

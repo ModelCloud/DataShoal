@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import DownloadConfig, download, load, read, hf_compat
+from datashoal import DownloadConfig, hf_compat, load
 
 COMMIT = "a" * 40
 
@@ -30,14 +30,18 @@ class HubTests(unittest.TestCase):
         blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
         info = {"sha": COMMIT, "siblings": [{"rfilename": "data/train.csv", "blobId": blob, "size": len(data)}]}
         with patch("datashoal.hub._open", side_effect=[Response(json.dumps(info).encode()), Response(data)]):
-            path = download("demo/fish", "data/train.csv")
+            rows = load("demo/fish", type="dataset", file="data/train.csv", download=True)
+        path = Path(hf_compat.hf_hub_download("demo/fish", "data/train.csv", repo_type="dataset"))
         repo = Path(self.home) / "hub/datasets--demo--fish"
         self.assertTrue(path.samefile(repo / "blobs" / blob))
         self.assertEqual((repo / "refs/main").read_text(), COMMIT)
-        self.assertEqual(read(path).take(1), [{"id": "1", "text": "hello, whale"}])
+        self.assertEqual(rows.take(1), [{"id": "1", "text": "hello, whale"}])
         with patch("datashoal.hub._open", side_effect=AssertionError):
-            self.assertEqual(download("demo/fish", "data/train.csv", local_only=True), path)
-            self.assertEqual(download("demo/fish", "data/train.csv", revision=COMMIT, local_only=False), path)
+            self.assertEqual(load("demo/fish", type="dataset", file="data/train.csv").collect(), rows.collect())
+            self.assertEqual(
+                load("demo/fish", type="dataset", file="data/train.csv", revision=COMMIT, download=True).collect(),
+                rows.collect(),
+            )
 
     def test_force_refresh_and_offline_read_during_transfer(self):
         data = b"checkpoint"
@@ -94,7 +98,7 @@ class HubTests(unittest.TestCase):
         with patch("datashoal.hub._open", side_effect=[
             Response(json.dumps({"sha": COMMIT, "siblings": [entry]}).encode()), Response(b"x")
         ]), patch("datashoal.xet.reconstruct", return_value=[b"x"]), self.assertRaisesRegex(ValueError, "do not match"):
-            download("demo/fish", "bad.txt")
+            load("demo/fish", type="dataset", file="bad.txt", download=True)
         repo = Path(self.home) / "hub/datasets--demo--fish"
         self.assertEqual(list((repo / "blobs").iterdir()), [])
         self.assertFalse((repo / "refs/main").exists())
@@ -127,4 +131,4 @@ class HubTests(unittest.TestCase):
     def test_rejects_unsafe_paths_before_io(self):
         for repo, name, revision in [("../demo", "x", "main"), ("demo", "../x", "main"), ("demo", "x", "/ref")]:
             with self.assertRaises(ValueError):
-                download(repo, name, revision=revision)
+                load(repo, type="dataset", file=name, revision=revision, download=True)

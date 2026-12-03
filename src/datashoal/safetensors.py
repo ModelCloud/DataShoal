@@ -353,7 +353,7 @@ class _Archive:
                     raise ValueError("Truncated SafeTensors tensor")
                 pos += count
 
-    def read(self, name):
+    def load(self, name):
         """Return the selected tensor's owned, little-endian bytes."""
         size = self.wire.tensors[name].nbytes
         if size > self._limits.max_materialized_bytes:

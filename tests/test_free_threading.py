@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import patch
 
-from datashoal import Dataset, download, hf_compat, read
+from datashoal import Dataset, hf_compat, load
 
 
 class FreeThreadingTests(unittest.TestCase):
@@ -48,7 +48,7 @@ class FreeThreadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             shard = Path(folder) / "data.txt"
             shard.write_text("a\nb\nc\n")
-            data = read(shard).map(transform)
+            data = load(shard, type="dataset").map(transform)
             with ThreadPoolExecutor(4) as pool:
                 samples = list(pool.map(lambda _: data.sample(2, seed=12), range(4)))
         self.assertTrue(all(sample == samples[0] for sample in samples))
@@ -85,11 +85,11 @@ class FreeThreadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HF_HOME": folder}, clear=True):
             def fetch(_):
                 gate.wait()
-                return download("demo/fish", "text.txt")
+                return Path(hf_compat.hf_hub_download("demo/fish", "text.txt", repo_type="dataset", local_files_only=False))
 
             with patch("datashoal.hub._open", open_response), ThreadPoolExecutor(workers) as pool:
                 paths = list(pool.map(fetch, range(workers)))
-            cached = download("demo/fish", "text.txt", local_only=True)
+            cached = Path(hf_compat.hf_hub_download("demo/fish", "text.txt", repo_type="dataset"))
             self.assertEqual(paths, [cached] * workers)
             self.assertEqual(cached.read_bytes(), data)
             root = Path(folder) / "hub/datasets--demo--fish"
@@ -104,7 +104,7 @@ class FreeThreadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             shard = Path(folder) / "tokens.jsonl.zst"
             shard.write_bytes(zstd.compress(b'{"input_ids":[1,2]}\n' * 8))
-            ds = read(shard)
+            ds = load(shard, type="dataset")
             with ThreadPoolExecutor(4) as pool:
                 for rows in pool.map(lambda _: list(ds), range(12)):
                     self.assertEqual(rows, [{"input_ids": [1, 2]}] * 8)

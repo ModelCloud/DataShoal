@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
+
+"""``safetensors.safe_open`` spelling over DataShoal's targeted, validated mappings."""
+
+import os
+from typing import Dict, List, Optional
+
+import torch
+
+from .tensor_layout import layout as parse_safetensors
+from .torch_ranges import CheckpointIndex, TensorRef, _load_one
+
+
+class _SafeTensorsSlice:
+    """``safe_open(...).get_slice(name)`` equivalent."""
+
+    def __init__(self, ref: TensorRef, device: torch.device):
+        self._ref = ref
+        self._device = device
+
+    def get_shape(self) -> List[int]:
+        return list(self._ref.wire.shape)
+
+    def get_dtype(self) -> str:
+        return self._ref.wire.dtype
+
+    def __getitem__(self, index) -> torch.Tensor:
+        leading = index[0] if isinstance(index, tuple) and index else index
+        rest = index[1:] if isinstance(index, tuple) else ()
+        shape = self._ref.shape
+        if (
+            shape
+            and isinstance(leading, slice)
+            and leading.step in (None, 1)
+            and all(isinstance(part, slice) and part == slice(None) for part in rest)
+        ):
+            start, stop, _ = leading.indices(shape[0])
+            stop = max(start, stop)
+            return _load_one(self._ref, self._device, rows=(start, stop))
+        return _load_one(self._ref, self._device)[index]
+
+
+class SafeTensorsHandle:
+    """``safetensors.safe_open`` replacement: validated, targeted, lifetime-bound.
+
+    Every ``get_tensor`` maps only that tensor's bytes; a CPU tensor >= 1 MiB is
+    a zero-copy view whose mapping is released when the tensor is freed, smaller
+    tensors and non-CPU reads are owning copies. Closing the handle releases
+    nothing that is still in use, because nothing whole-file is held.
+    """
+
+    def __init__(self, path, framework: str = "pt", device="cpu"):
+        if framework not in ("pt", "torch", "pytorch"):
+            raise ValueError(f"safe_open supports framework='pt' only, got {framework!r}.")
+        if isinstance(device, int) and not isinstance(device, bool):
+            device = torch.device("cuda", device)
+        self._device = torch.device(device)
+        self._index = CheckpointIndex([os.fspath(path)])
+
+        self._metadata = parse_safetensors(os.fspath(path)).wire.metadata
+
+    def __enter__(self) -> "SafeTensorsHandle":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+    def keys(self) -> List[str]:
+        return list(self._index.keys())
+
+    def metadata(self) -> Optional[Dict[str, str]]:
+        return None if self._metadata is None else dict(self._metadata)
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        return _load_one(self._index[name], self._device)
+
+    def get_slice(self, name: str) -> _SafeTensorsSlice:
+        return _SafeTensorsSlice(self._index[name], self._device)

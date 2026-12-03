@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-from datashoal import hf_compat, load, read
+from datashoal import hf_compat, load
 from test_hub import COMMIT, Response
 
 
@@ -32,7 +32,7 @@ class ShardTests(unittest.TestCase):
         for bad in ("[{},]", "[{}]x", "[1]", "[{}", "[{}, {", "["):
             path.write_bytes(gzip.compress(bad.encode()))
             with self.assertRaises(ValueError, msg=bad):
-                list(read(path))
+                list(load(path, type="dataset"))
 
     def test_ordered_files_and_percentage_prefix(self):
         one = self.root / "b.json.gz"

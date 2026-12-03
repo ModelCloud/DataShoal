@@ -12,9 +12,9 @@ from pathlib import Path
 
 from . import hub
 from .dataset import Dataset as RowStream
-from .dataset import _Cursor, _suffix, read
+from .dataset import _Cursor, _read, _suffix
 
-__all__ = ["Dataset", "DatasetDict", "IterableDataset", "IterableDatasetDict", "load_dataset", "hf_hub_download", "snapshot_download", "upload_file", "install"]
+__all__ = ["Dataset", "DatasetDict", "IterableDataset", "IterableDatasetDict", "load_dataset", "hf_hub_download", "snapshot_download", "upload_file", "safe_open", "install"]
 
 
 def _columns(rows, names):
@@ -221,7 +221,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
                         shard = root / hub._relative(str(item))
                     else:
                         shard = item
-                    yield from read(shard, readers=readers)
+                    yield from _read(shard, readers=readers)
 
             return RowStream(rows)
 
@@ -258,6 +258,12 @@ def upload_file(*, path_or_fileobj, path_in_repo, repo_id, repo_type="model", re
     from .api import upload
     return upload(path_or_fileobj, repo_id, type=repo_type or "model", file=path_in_repo,
                   revision=revision, message=commit_message, token=token)
+
+
+def safe_open(filename, framework="pt", device="cpu"):
+    """``safetensors.safe_open`` over targeted mappings that never map a whole file. Requires PyTorch."""
+    from ._compat_safetensors import SafeTensorsHandle
+    return SafeTensorsHandle(filename, framework=framework, device=device)
 
 
 def install(*packages):

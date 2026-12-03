@@ -198,7 +198,7 @@ def _suffix(path):
     return path.suffix.lower()
 
 
-def read(*paths: str | Path, readers=None) -> Dataset:
+def _read(*paths: str | Path, readers=None) -> Dataset:
     """Stream ordered shards. Optional suffix-to-reader callbacks take a Path and yield rows."""
     if not paths:
         raise ValueError("supply at least one shard path")
@@ -214,19 +214,19 @@ def read(*paths: str | Path, readers=None) -> Dataset:
         shards.append((path, kind))
 
     if len(shards) == 1 and shards[0][1] == ".parquet" and ".parquet" not in readers:
-        from .parquet import read_parquet
-        return read_parquet(shards[0][0])
+        from .parquet import _load as load_parquet
+        return load_parquet(shards[0][0])
 
     def rows() -> Iterator[Row]:
         for path, kind in shards:
             if kind in readers:
                 yield from readers[kind](path)
             elif kind == ".parquet":
-                from .parquet import read_parquet
-                yield from read_parquet(path)
+                from .parquet import _load as load_parquet
+                yield from load_parquet(path)
             elif kind == ".arrow":
-                from .arrow import read_arrow_ipc
-                yield from read_arrow_ipc(path)
+                from .arrow import _load as load_arrow
+                yield from load_arrow(path)
             else:
                 yield from _read_shard(path, kind)
 

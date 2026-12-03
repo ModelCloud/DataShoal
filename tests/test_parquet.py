@@ -8,8 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from datashoal.arrow import sample_arrow_ipc
-from datashoal import hf_compat, load, read, read_arrow_ipc, read_parquet, write_parquet
+from datashoal import ArrowIPC, Parquet, hf_compat, load
 
 # Independent PyArrow 26 fixtures. The Parquet has V2 pages, Snappy,
 # dictionary indices and page CRCs; the IPC stream has two record batches.
@@ -24,20 +23,40 @@ class ParquetTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "train.parquet"
 
+    def test_format_namespaces_resolve_files_like_load(self):
+        import datashoal
+
+        self.assertEqual(
+            sorted(datashoal.__all__),
+            ["ArrowIPC", "Dataset", "DownloadConfig", "Parquet", "SafeTensors", "hf_compat", "load", "upload"],
+        )
+        for removed in ("read", "download", "read_parquet", "read_parquet_buffers", "write_parquet", "read_arrow_ipc"):
+            self.assertFalse(hasattr(datashoal, removed), removed)
+        self.assertFalse(hasattr(datashoal.SafeTensors, "read_tensors"))
+        Parquet.save(self.path, [{"id": 1}, {"id": 2}], schema={"id": "int32"})
+        folder = self.path.parent
+        self.assertEqual(Parquet.load(folder, file=self.path.name, columns=["id"]).collect(), [{"id": 1}, {"id": 2}])
+        self.assertEqual(b"".join(Parquet.load_buffers(folder, "id", file=self.path.name)), bytes([1, 0, 0, 0, 2, 0, 0, 0]))
+        self.assertEqual(load([self.path, self.path], type="dataset").collect(), [{"id": 1}, {"id": 2}] * 2)
+        with self.assertRaises(ValueError):
+            load([self.path], type="model")
+        with self.assertRaises(FileNotFoundError):
+            Parquet.load(folder, file="missing.parquet")
+
     def test_external_pages(self):
         self.path.write_bytes(base64.b64decode(PARQUET))
         self.assertEqual(list(load(self.path, type="dataset")), ROWS)
-        self.assertEqual(list(read_parquet(self.path, columns=["ids"])), [{"ids": r["ids"]} for r in ROWS])
+        self.assertEqual(list(Parquet.load(self.path, columns=["ids"])), [{"ids": r["ids"]} for r in ROWS])
         rows = hf_compat.load_dataset("parquet", data_files=self.path, split="train[:2]", streaming=True)
         self.assertEqual(list(rows), ROWS[:2])
 
     def test_arrow_stream(self):
         path = self.path.with_suffix(".arrow")
         path.write_bytes(base64.b64decode(ARROW))
-        self.assertEqual(list(read(path)), ROWS)
-        self.assertEqual(list(read_arrow_ipc(path, columns=["text"])), [{"text": r["text"]} for r in ROWS])
+        self.assertEqual(list(load(path, type="dataset")), ROWS)
+        self.assertEqual(list(ArrowIPC.load(path, columns=["text"])), [{"text": r["text"]} for r in ROWS])
 
-        sampled = sample_arrow_ipc([path, path], 4, rng=random.Random(91))
+        sampled = ArrowIPC.sample([path, path], 4, rng=random.Random(91))
         self.assertEqual(sampled, random.Random(91).sample(ROWS * 2, 4))
 
     def test_read_write(self):
@@ -47,8 +66,8 @@ class ParquetTests(unittest.TestCase):
             for v in (None, [], [None], [{"ids": [1, None], "content": "☃"}, {"ids": [], "content": None}])
         ]
         for compression in ("gzip", "none"):
-            write_parquet(self.path, rows, schema=schema, row_group_size=2, compression=compression)
-            dataset = read(self.path)
+            Parquet.save(self.path, rows, schema=schema, row_group_size=2, compression=compression)
+            dataset = load(self.path, type="dataset")
             start = Barrier(4)
 
             def read_together(_):
@@ -58,10 +77,10 @@ class ParquetTests(unittest.TestCase):
             with ThreadPoolExecutor(4) as pool:
                 self.assertEqual(list(pool.map(read_together, range(4))), [rows] * 4)
             with self.assertRaises((TypeError, ValueError)):
-                write_parquet(self.path, rows + [{"unknown": 1}], schema=schema, row_group_size=1)
+                Parquet.save(self.path, rows + [{"unknown": 1}], schema=schema, row_group_size=1)
             self.assertEqual(list(dataset), rows)
-        write_parquet(self.path, [], schema=schema)
-        self.assertEqual(list(read(self.path)), [])
+        Parquet.save(self.path, [], schema=schema)
+        self.assertEqual(list(load(self.path, type="dataset")), [])
 
     def test_crc(self):
         data = bytearray(base64.b64decode(PARQUET))
@@ -70,17 +89,16 @@ class ParquetTests(unittest.TestCase):
         data[i] ^= 1
         self.path.write_bytes(data)
         with self.assertRaisesRegex(ValueError, "CRC"):
-            list(read(self.path))
+            list(load(self.path, type="dataset"))
 
     def test_parallel_collection_and_numeric_buffers(self):
-        from datashoal import read_parquet_buffers
 
         rows = [{"id": i, "words": [str(i), None]} for i in range(33)]
-        write_parquet(self.path, rows, schema={"id": "int32", "words": ["string"]}, row_group_size=8)
-        self.assertEqual(read_parquet(self.path).collect(), rows)
-        pages = list(read_parquet_buffers(self.path, "id"))
+        Parquet.save(self.path, rows, schema={"id": "int32", "words": ["string"]}, row_group_size=8)
+        self.assertEqual(Parquet.load(self.path).collect(), rows)
+        pages = list(Parquet.load_buffers(self.path, "id"))
         self.assertTrue(all(page.readonly and page.format == "i" for page in pages))
         self.assertEqual([v for page in pages for v in page], list(range(33)))
-        write_parquet(self.path, [{"id": None}], schema={"id": "int32"})
+        Parquet.save(self.path, [{"id": None}], schema={"id": "int32"})
         with self.assertRaisesRegex(ValueError, "non-null"):
-            list(read_parquet_buffers(self.path, "id"))
+            list(Parquet.load_buffers(self.path, "id"))

@@ -173,7 +173,7 @@ def _batches(path, columns, *, wanted=None):
                 raise ValueError("Expected an uncompressed Arrow IPC schema or record batch")
 
 
-def read_arrow_ipc(path, *, columns=None):
+def _load(path, *, columns=None):
     """Read text, binary, integer and list columns from a saved HF stream."""
     selected = None if columns is None else tuple(columns)
 
@@ -185,7 +185,7 @@ def read_arrow_ipc(path, *, columns=None):
     return Dataset(rows)
 
 
-def sample_arrow_ipc(paths, count, *, rng, columns=None):
+def _sample(paths, count, *, rng, columns=None):
     """Sample rows in RNG order, reading bodies only for selected record batches."""
     files = [(p, sum(n for n, _ in _batches(p, ()))) for p in paths]
     total = sum(n for _, n in files)

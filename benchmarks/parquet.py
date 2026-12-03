@@ -16,7 +16,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from datashoal import read_parquet, read_parquet_buffers, write_parquet
+from datashoal import Parquet
 from datashoal._jit import native
 
 
@@ -52,7 +52,7 @@ def main():
         ]:
 
             def shoal(file=file, columns=columns):
-                return read_parquet(file, columns=columns).collect()
+                return Parquet.load(file, columns=columns).collect()
 
             def arrow(file=file, columns=columns):
                 return pq.read_table(file, columns=columns).to_pylist()
@@ -76,7 +76,7 @@ def main():
             cases[label + "/Datasets cached"] = cached
 
         cases["array/DataShoal+NumPy"] = lambda: np.frombuffer(
-            b"".join(read_parquet_buffers(numeric, "id")), dtype=np.int32
+            b"".join(Parquet.load_buffers(numeric, "id")), dtype=np.int32
         )
         cases["array/PyArrow+NumPy"] = lambda: pq.read_table(numeric)["id"].combine_chunks().to_numpy()
 
@@ -98,7 +98,7 @@ def main():
         ):
             np.testing.assert_array_equal(cases[name](), ids)
 
-        cases["write/DataShoal"] = lambda: write_parquet(
+        cases["write/DataShoal"] = lambda: Parquet.save(
             path / "shoal.parquet", rows, schema=schema, row_group_size=1000
         )
         cases["write/PyArrow"] = lambda: pq.write_table(
@@ -112,7 +112,7 @@ def main():
         for fn in cases.values():
             fn()
         assert pq.read_table(path / "shoal.parquet").to_pylist() == rows
-        assert read_parquet(path / "arrow.parquet").collect() == rows
+        assert Parquet.load(path / "arrow.parquet").collect() == rows
         samples = {key: [] for key in cases}
         rng = random.Random(0)
         order = list(cases)
