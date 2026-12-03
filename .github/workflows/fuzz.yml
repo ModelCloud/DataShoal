@@ -26,7 +26,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Exercise native and Python codecs with a logged replay seed
         env:
-          PYTHONPATH: src
+          PYTHONPATH: ${{ github.workspace }}
           FUZZ_CASES: ${{ github.event_name == 'schedule' && '5000' || '250' }}
         run: |
           if [[ "${{ matrix.python }}" == '3.14t' ]]; then

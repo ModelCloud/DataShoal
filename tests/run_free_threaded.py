@@ -16,7 +16,7 @@ def check_runtime():
 if __name__ == "__main__":
     check_runtime()
     root = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(root / "src"))
+    sys.path.insert(0, str(root))
     print(sys.version, "GIL disabled", flush=True)
     suite = unittest.defaultTestLoader.discover(str(root / "tests"))
     result = unittest.TextTestRunner(verbosity=2).run(suite)

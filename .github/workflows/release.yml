@@ -33,10 +33,18 @@ jobs:
           import tarfile, zipfile
           wheel, = Path("dist").glob("*-py3-none-any.whl")
           archive, = Path("dist").glob("*.tar.gz")
+          package = {p.as_posix() for pattern in ("*.py", "*.c", "*.h") for p in Path("datashoal").rglob(pattern)
+                     if "__pycache__" not in p.parts}
+          assert {p for p in package if p.startswith("datashoal/native/")} >= {"datashoal/native/codec.c"}
           with zipfile.ZipFile(wheel) as w, tarfile.open(archive) as s:
+              shipped = {n for n in w.namelist() if not n.split("/")[0].endswith(".dist-info")}
+              # The wheel ships exactly the package sources, every C file included, and no tests.
+              assert shipped == package, sorted(shipped ^ package)
               for names in (w.namelist(), s.getnames()):
-                  assert any(name.endswith("/native/codec.c") for name in names)
                   assert not any(name.endswith((".so", ".pyd", ".dll", ".dylib", ".a", ".o")) for name in names)
+              sdist = {n.split("/", 1)[1] for n in s.getnames() if "/" in n}
+              assert package <= sdist, sorted(package - sdist)
+              assert not any(n.startswith(("tests/", "benchmarks/")) for n in sdist)
       - uses: actions/upload-artifact@v4
         with:
           name: distributions
