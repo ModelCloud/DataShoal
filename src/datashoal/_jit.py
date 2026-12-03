@@ -9,6 +9,7 @@ import os
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -48,6 +49,13 @@ def _build_lock(path):
         yield
 
 
+def _check_cache_entry(path, expected):
+    if os.name != "nt":
+        entry = path.lstat()
+        if not expected(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o022:
+            raise PermissionError(f"Unsafe JIT cache entry: {path}")
+
+
 def _compile_or_load():
     if sys.implementation.name != "cpython":
         raise RuntimeError("the native codec requires CPython")
@@ -72,12 +80,10 @@ def _compile_or_load():
     )
     root = Path(os.environ.get("DATASHOAL_JIT_CACHE") or default / "datashoal" / "jit")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name != "nt" and (
-        root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o022
-    ):
-        raise PermissionError(f"JIT cache must be owned by this user and writable only by its owner: {root}")
+    _check_cache_entry(root, stat.S_ISDIR)
     directory = root / digest.hexdigest()
     directory.mkdir(mode=0o700, exist_ok=True)
+    _check_cache_entry(directory, stat.S_ISDIR)
     library = directory / ("_native" + suffix)
     if not library.is_file():
         with _build_lock(directory / "build.lock"):
@@ -126,7 +132,9 @@ def _compile_or_load():
                     if result.returncode:
                         detail = (result.stderr or result.stdout).strip()[-1200:]
                         raise RuntimeError(f"{cc} exited with status {result.returncode}: {detail}")
+                    out.chmod(0o700)
                     os.replace(out, library)
+    _check_cache_entry(library, stat.S_ISREG)
     spec = importlib.util.spec_from_file_location("datashoal._native", library)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

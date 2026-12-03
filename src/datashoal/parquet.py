@@ -6,7 +6,8 @@ import io
 import os
 import sys
 from array import array
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from functools import lru_cache
 import struct
 import zlib
 from dataclasses import dataclass
@@ -147,26 +148,44 @@ def _levels(stream, maximum, count, length):
     return levels
 
 
-def _pages(file, meta, path, footer, *, buffers=False):
+class _HeaderReader:
+    def __init__(self, file, end):
+        self.file = file
+        self.end = min(end, file.tell() + (64 << 20))
+
+    def read(self, size):
+        if size > self.end - self.file.tell():
+            raise ValueError("Parquet header exceeds column extent")
+        return self.file.read(size)
+
+
+def _pages(file, meta, path, footer, *, buffers=False, prefetch=False):
     maxdef = sum(n.repetition != 0 for n in path)
     maxrep = sum(n.repetition == 2 for n in path)
     pos = meta.get(11, meta[9])
     end = pos + meta[7]
     if pos < 4 or not pos <= end <= footer:
         raise ValueError("Invalid Parquet column extent")
+    if prefetch and end - pos <= 8 << 20:
+        raw = os.pread(file.fileno(), end - pos, pos)
+        if len(raw) != end - pos:
+            raise ValueError("Truncated Parquet column")
+        file = io.BytesIO(raw)
+        end -= pos
+        pos = 0
     remaining = meta[5]
     dictionary = None
     while pos < end:
         file.seek(pos)
         module = native()
         if module is None:
-            head = thrift.fields(file)
+            head = thrift.fields(_HeaderReader(file, end))
         else:
             try:
                 head, used = module.fields(file.read(min(256, end - pos)))
             except EOFError:
                 file.seek(pos)
-                head = thrift.fields(file)
+                head = thrift.fields(_HeaderReader(file, end))
             else:
                 file.seek(pos + used)
         page, size, packed = head[1], head[2], head[3]
@@ -182,7 +201,7 @@ def _pages(file, meta, path, footer, *, buffers=False):
             count = head[7][1]
             if dictionary is not None or head[7][2] not in (0, 2) or not 0 <= count <= 1 << 24:
                 raise ValueError("Invalid Parquet dictionary")
-            dictionary = _plain(_decompress(data, meta[4], size), count, path[-1])
+            dictionary = tuple(_plain(_decompress(data, meta[4], size), count, path[-1]))
             continue
         if page not in (0, 3):
             raise ValueError(f"Unsupported Parquet page {page}")
@@ -213,6 +232,8 @@ def _pages(file, meta, path, footer, *, buffers=False):
         elif encoding in (2, 8) and dictionary is not None:
             if not payload and not present:
                 values = ()
+            elif module is not None:
+                values = module.dictionary_values(payload, dictionary, present)
             else:
                 if not payload:
                     raise ValueError("Missing Parquet dictionary bit width")
@@ -271,15 +292,19 @@ def _assemble(selected, leaves, pages, count):
                 raise ValueError("Inconsistent Parquet list repetition levels")
             members = tuple(leaves[i][-1].name for i in indices) if len(path) == 4 else ()
             outer = int(path[0].repetition == 1)
-            items = native().list_column(
-                tuple(reps),
-                tuple(tuple(pages[i][1]) for i in indices),
-                tuple(tuple(pages[i][2]) for i in indices),
-                members,
-                tuple(pages[i][3] for i in indices),
-                outer,
-                outer + 1 + (path[2].repetition == 1),
-            )
+            fields = tuple(tuple(pages[i][2]) for i in indices)
+            if all(len(field) == len(reps) for field in fields):
+                items = native().dense_lists(bytes(reps), members, fields)
+            else:
+                items = native().list_column(
+                    tuple(reps),
+                    tuple(tuple(pages[i][1]) for i in indices),
+                    fields,
+                    members,
+                    tuple(pages[i][3] for i in indices),
+                    outer,
+                    outer + 1 + (path[2].repetition == 1),
+                )
             if len(items) != count:
                 raise ValueError("Invalid nested Parquet column length")
             columns[name] = tuple(items)
@@ -376,12 +401,14 @@ def _metadata(file, columns):
         raise ValueError("Unknown projected Parquet column")
     leaves = list(_paths(root))
     groups = metadata[4]
+    if any(g[3] < 0 or len(g[1]) != len(leaves) or any(c[3][5] < g[3] for c in g[1]) for g in groups):
+        raise ValueError("Invalid Parquet row group counts")
     if sum(g[3] for g in groups) != metadata[3]:
         raise ValueError("Parquet row count mismatch")
     return root, selected, leaves, groups, footer
 
 
-def _group_batches(file, group, root, selected, leaves, footer):
+def _group_batches(file, group, root, selected, leaves, footer, *, prefetch=False):
     paths = []
     columns = []
     totals = []
@@ -395,7 +422,7 @@ def _group_batches(file, group, root, selected, leaves, footer):
         if chunk.get(1) or meta[1] != leaf[-1].physical or meta[3] != [n.name.encode() for n in leaf]:
             raise ValueError("Invalid or external Parquet column")
         paths.append(leaf)
-        columns.append(_pages(file, meta, leaf, footer))
+        columns.append(_pages(file, meta, leaf, footer, prefetch=prefetch))
         totals.append(meta[5])
     if columns and group[3] and native() is not None and all(map(_simple_path, paths)):
         first = [next(column, None) for column in columns]
@@ -432,6 +459,12 @@ def _group_batches(file, group, root, selected, leaves, footer):
         raise ValueError("Long Parquet column")
 
 
+@lru_cache(maxsize=1)
+def _reader_pool(pid):
+    """Share bounded workers across scans; a forked child gets its own pool."""
+    return ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 1), thread_name_prefix="datashoal")
+
+
 class _ParquetDataset(Dataset):
     def __init__(self, path, columns):
         self.path = Path(path)
@@ -450,8 +483,8 @@ class _ParquetDataset(Dataset):
             root, selected, leaves, groups, footer = _metadata(file, self.columns)
             args = root, selected, leaves, footer
 
-            def materialize(handle, group):
-                batches = iter(_group_batches(handle, group, *args))
+            def materialize(handle, group, prefetch=False):
+                batches = iter(_group_batches(handle, group, *args, prefetch=prefetch))
                 rows = next(batches, [])
                 for more in batches:
                     rows.extend(more)
@@ -465,16 +498,27 @@ class _ParquetDataset(Dataset):
             identity = os.fstat(file.fileno())
 
             def collect_group(group):
+                if hasattr(os, "pread") and all(chunk[3][7] <= 8 << 20 for chunk in group[1]):
+                    return materialize(file, group, True)
                 with self.path.open("rb") as handle:
                     if not os.path.samestat(identity, os.fstat(handle.fileno())):
                         raise OSError("Parquet file replaced during parallel read")
                     return materialize(handle, group)
 
-            with ThreadPoolExecutor(max_workers=min(8, len(groups), os.cpu_count() or 1)) as pool:
+            pool = _reader_pool(os.getpid())
+            futures = []
+            try:
+                for group in groups:
+                    futures.append(pool.submit(collect_group, group))
                 rows = []
-                for group_rows in pool.map(collect_group, groups):
-                    rows.extend(group_rows)
+                for future in futures:
+                    rows.extend(future.result())
                 return rows
+            finally:
+                # Workers using positional reads share this open descriptor.
+                for future in futures:
+                    future.cancel()
+                wait(futures)
 
 
 def read_parquet(path, *, columns=None):
@@ -558,6 +602,11 @@ def _shred(node, values, reps, defs, depth):
         yield reps, defs, present
         return
     if node.annotation == "list":
+        module = native()
+        if module is not None:
+            parts = module.split_list(tuple(values), tuple(reps), tuple(defs), depth)
+            yield from _shred(node.children[0].children[0], *parts, depth + 1)
+            return
         items, repetitions, definitions = [], [], []
         for value, rep, level in zip(values, reps, defs):
             if value is not None and not isinstance(value, (list, tuple)):
@@ -573,7 +622,15 @@ def _shred(node, values, reps, defs, depth):
                 definitions.append(level)
         yield from _shred(node.children[0].children[0], items, repetitions, definitions, depth + 1)
         return
-    names = {child.name for child in node.children}
+    fields = tuple(child.name for child in node.children)
+    module = native()
+    if module is not None:
+        for child, (column, levels) in zip(
+            node.children, module.split_struct(tuple(values), tuple(defs), fields)
+        ):
+            yield from _shred(child, column, reps, levels, depth)
+        return
+    names = set(fields)
     for value in values:
         if value is not None and (not isinstance(value, dict) or not value.keys() <= names):
             raise ValueError(f"Unexpected fields in {node.name}")
@@ -594,28 +651,40 @@ def _write_column(file, column, path, compression):
         (defs, sum(n.repetition != 0 for n in path)),
     ):
         if maximum:
-            encoded = codec.encode_levels(levels, maximum.bit_length())
+            if levels.count(maximum) == len(levels):
+                encoded = thrift.varint(len(levels) * 2) + maximum.to_bytes(
+                    (maximum.bit_length() + 7) // 8, "little"
+                )
+            else:
+                encoded = codec.encode_levels(levels, maximum.bit_length())
             data.extend(struct.pack("<I", len(encoded)))
             data.extend(encoded)
     leaf = path[-1]
     if leaf.physical == 6:
-        data.extend(codec.pack_arrays(present, leaf.annotation == "string"))
+        body = codec.pack_arrays(present, leaf.annotation == "string")
     elif leaf.physical == 0:
         if any(type(v) is not bool for v in present):
             raise TypeError(f"Expected booleans for {leaf.name}")
-        for start in range(0, len(present), 8):
-            data.append(sum(v << i for i, v in enumerate(present[start : start + 8])))
+        body = bytes(
+            sum(v << i for i, v in enumerate(present[start : start + 8]))
+            for start in range(0, len(present), 8)
+        )
     else:
-        data.extend(struct.pack(f"<{len(present)}{_NUMBERS[leaf.physical]}", *present))
-    if len(data) > 256 << 20 or len(defs) > 16 << 20:
+        body = struct.pack(f"<{len(present)}{_NUMBERS[leaf.physical]}", *present)
+    raw_size = len(data) + len(body)
+    if raw_size > 256 << 20 or len(defs) > 16 << 20:
         raise ValueError("Parquet page too large, reduce row_group_size")
-    payload = gzip.compress(data, mtime=0) if compression else data
+    if compression:
+        body = gzip.compress(data + body, mtime=0)
+        data.clear()
+    packed_size = len(data) + len(body)
     page = [(1, I32, len(defs)), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
-    header = thrift.encode([(1, I32, 0), (2, I32, len(data)), (3, I32, len(payload)), (5, STRUCT, page)])
+    header = thrift.encode([(1, I32, 0), (2, I32, raw_size), (3, I32, packed_size), (5, STRUCT, page)])
     offset = file.tell()
     file.write(header)
-    file.write(payload)
-    size = len(header) + len(data)
+    file.write(data)
+    file.write(body)
+    size = len(header) + raw_size
     meta = [
         (1, I32, leaf.physical),
         (2, LIST, (I32, [0, 3])),
@@ -623,7 +692,7 @@ def _write_column(file, column, path, compression):
         (4, I32, compression),
         (5, I64, len(defs)),
         (6, I64, size),
-        (7, I64, len(header) + len(payload)),
+        (7, I64, len(header) + packed_size),
         (9, I64, offset),
     ]
     return [(2, I64, offset), (3, STRUCT, meta)], size

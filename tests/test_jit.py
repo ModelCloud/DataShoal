@@ -71,3 +71,20 @@ class JitTests(unittest.TestCase):
             timestamp = library.stat().st_mtime_ns
             self.assertEqual(self.run_process(script, cache).strip(), str(library))
             self.assertEqual(library.stat().st_mtime_ns, timestamp)
+
+    @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
+    def test_cache_entry_type_and_permissions(self):
+        import stat
+        from datashoal._jit import _check_cache_entry
+
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "codec"
+            library.touch(mode=0o600)
+            _check_cache_entry(library, stat.S_ISREG)
+            link = library.with_suffix(".link")
+            link.symlink_to(library)
+            with self.assertRaises(PermissionError):
+                _check_cache_entry(link, stat.S_ISREG)
+            library.chmod(0o666)
+            with self.assertRaises(PermissionError):
+                _check_cache_entry(library, stat.S_ISREG)

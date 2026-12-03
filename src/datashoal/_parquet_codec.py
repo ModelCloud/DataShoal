@@ -99,6 +99,8 @@ def hybrid(data, width, count):
             if n > remaining:
                 raise ValueError("Oversized Parquet RLE run")
             value = int.from_bytes(exact(stream, (width + 7) // 8), "little")
+            if value >= 1 << width:
+                raise ValueError("Invalid Parquet RLE value")
             out.extend([value] * n)
     if stream.read(1):
         raise ValueError("Trailing Parquet run")

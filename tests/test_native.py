@@ -44,3 +44,12 @@ class NativeTests(unittest.TestCase):
             frame = hdr + len(block).to_bytes(4,"little") + block + bytes(4)
             with self.assertRaises(ValueError):
                 _native.lz4(frame, 1)
+
+    def test_compact_boolean_collection(self):
+        import io
+        from datashoal import _compact
+
+        # A list<bool> stores one compact boolean marker per element.
+        data = bytes([0x19, 0x31, 1, 2, 1, 0])
+        self.assertEqual(_native.fields(data), ({1: [True, False, True]}, len(data)))
+        self.assertEqual(_compact.fields(io.BytesIO(data)), {1: [True, False, True]})

@@ -20,6 +20,8 @@ def uint(stream):
     value = 0
     for shift in range(0, 70, 7):
         b = exact(stream, 1)[0]
+        if shift == 63 and b > 1:
+            raise ValueError("Invalid compact integer")
         value |= (b & 127) << shift
         if b < 128:
             return value
@@ -35,7 +37,7 @@ def varint(value):
     return bytes(out)
 
 
-def _value(stream, kind, depth):
+def _value(stream, kind, depth, budget):
     if depth > 64:
         raise ValueError("Parquet metadata nested too deeply")
     if kind in (1, 2):
@@ -57,23 +59,36 @@ def _value(stream, kind, depth):
         count = head >> 4
         if count == 15:
             count = uint(stream)
-        if count > 1000000:
+        budget[0] -= count
+        if budget[0] < 0 or count > 1000000:
             raise ValueError("Oversized Parquet metadata list")
-        return [_value(stream, head & 15, depth + 1) for _ in range(count)]
+        if head & 15 in (1, 2):
+            values = exact(stream, count)
+            if any(v not in (1, 2) for v in values):
+                raise ValueError("Invalid compact boolean")
+            return [v == 1 for v in values]
+        return [_value(stream, head & 15, depth + 1, budget) for _ in range(count)]
     if kind == STRUCT:
-        return fields(stream, depth + 1)
+        return fields(stream, depth + 1, budget)
     raise ValueError(f"Unsupported Parquet compact type {kind}")
 
 
-def fields(stream, depth=0):
+def fields(stream, depth=0, budget=None):
+    if budget is None:
+        budget = [1 << 20]
     out = {}
     last = 0
     while head := exact(stream, 1)[0]:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ValueError("Oversized compact metadata")
         delta, kind = divmod(head, 16)
-        last = last + delta if delta else _value(stream, I16, depth)
+        last = last + delta if delta else _value(stream, I16, depth, budget)
+        if not -32768 <= last <= 32767:
+            raise ValueError("Invalid compact field id")
         if last in out:
             raise ValueError("Duplicate compact field")
-        out[last] = _value(stream, kind, depth)
+        out[last] = _value(stream, kind, depth, budget)
     return out
 
 

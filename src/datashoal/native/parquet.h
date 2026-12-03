@@ -192,6 +192,21 @@ static int pq_snappy_block(const uint8_t *p, const uint8_t *end, uint8_t *out, s
                 ++n;
             if (!offset || offset > pos || n > size - pos)
                 return 0;
+            // A Snappy copy is at most 64 bytes. With sufficient destination
+            // space, constant-size transfers avoid the variable-length memcpy
+            // call. Each completed lane supplies valid history for the next.
+            if (offset >= 16 && size - pos >= 64) {
+                uint8_t *dest = out + pos;
+                memcpy(dest, dest - offset, 16);
+                if (n > 16)
+                    memcpy(dest + 16, dest - offset + 16, 16);
+                if (n > 32)
+                    memcpy(dest + 32, dest - offset + 32, 16);
+                if (n > 48)
+                    memcpy(dest + 48, dest - offset + 48, 16);
+                pos += n;
+                continue;
+            }
             while (n) {
                 size_t take = Py_MIN(n, offset);
                 memcpy(out + pos, out + pos - offset, take);
@@ -279,6 +294,21 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
     return result;
 }
 
+// Caller validated all column lengths and keeps the enclosing tuples alive.
+static PyObject *pq_record_at(PyObject *names, PyObject *columns, Py_ssize_t i) {
+    PyObject *row = PyDict_New();
+    if (!row)
+        return NULL;
+    for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(names); ++j) {
+        PyObject *value = PyTuple_GET_ITEM(PyTuple_GET_ITEM(columns, j), i);
+        if (PyDict_SetItem(row, PyTuple_GET_ITEM(names, j), value) < 0) {
+            Py_DECREF(row);
+            return NULL;
+        }
+    }
+    return row;
+}
+
 // Assemble projected columns in one pass while keeping the names shared.
 // All inputs are snapshots owned by the decoder.
 static PyObject *pq_records(PyObject *self, PyObject *args) {
@@ -287,7 +317,7 @@ static PyObject *pq_records(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "O!O!nn", &PyTuple_Type, &names, &PyTuple_Type, &columns, &start, &count))
         return NULL;
     Py_ssize_t width = PyTuple_GET_SIZE(names);
-    if (start < 0 || count < 0 || width != PyTuple_GET_SIZE(columns))
+    if (start < 0 || count < 0 || count > PY_SSIZE_T_MAX - start || width != PyTuple_GET_SIZE(columns))
         return pq_invalid("Invalid column slice");
     for (Py_ssize_t j = 0; j < width; ++j) {
         PyObject *values = PyTuple_GET_ITEM(columns, j);
@@ -299,19 +329,12 @@ static PyObject *pq_records(PyObject *self, PyObject *args) {
     if (!rows)
         return NULL;
     for (Py_ssize_t i = 0; i < count; ++i) {
-        PyObject *row = PyDict_New();
+        PyObject *row = pq_record_at(names, columns, start + i);
         if (!row) {
             Py_DECREF(rows);
             return NULL;
         }
         PyList_SET_ITEM(rows, i, row);
-        for (Py_ssize_t j = 0; j < width; ++j) {
-            PyObject *column = PyTuple_GET_ITEM(columns, j);
-            if (PyDict_SetItem(row, PyTuple_GET_ITEM(names, j), PyTuple_GET_ITEM(column, start + i)) < 0) {
-                Py_DECREF(rows);
-                return NULL;
-            }
-        }
     }
     return rows;
 }
@@ -388,5 +411,262 @@ fail:
     Py_XDECREF(items);
     Py_XDECREF(rows);
     PyMem_Free(consumed);
+    return NULL;
+}
+
+// Project nullable struct fields and derive their definition levels together.
+static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
+    PyObject *rows, *levels, *names;
+    if (!PyArg_ParseTuple(args, "O!O!O!", &PyTuple_Type, &rows, &PyTuple_Type, &levels, &PyTuple_Type,
+                          &names))
+        return NULL;
+    Py_ssize_t n = PyTuple_GET_SIZE(rows), width = PyTuple_GET_SIZE(names);
+    if (PyTuple_GET_SIZE(levels) != n)
+        return pq_invalid("Invalid struct levels");
+    PyObject *columns = PyTuple_New(width);
+    if (!columns)
+        return NULL;
+    for (Py_ssize_t j = 0; j < width; j++) {
+        PyObject *values = PyList_New(n), *defs = PyList_New(n);
+        if (!values || !defs) {
+            Py_XDECREF(values);
+            Py_XDECREF(defs);
+            goto fail;
+        }
+        PyObject *pair = Py_BuildValue("(NN)", values, defs);
+        if (!pair)
+            goto fail;
+        PyTuple_SET_ITEM(columns, j, pair);
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *row = PyTuple_GET_ITEM(rows, i);
+        if (row != Py_None && !PyDict_Check(row)) {
+            pq_invalid("Expected a struct mapping");
+            goto fail;
+        }
+        long level = PyLong_AsLong(PyTuple_GET_ITEM(levels, i));
+        if (PyErr_Occurred() || level < 0 || level >= INT32_MAX) {
+            if (!PyErr_Occurred())
+                pq_invalid("Invalid struct level");
+            goto fail;
+        }
+        Py_ssize_t found = 0;
+        for (Py_ssize_t j = 0; j < width; j++) {
+            PyObject *v = NULL, *pair = PyTuple_GET_ITEM(columns, j);
+            if (row != Py_None) {
+#if PY_VERSION_HEX >= 0x030d0000
+                int status = PyDict_GetItemRef(row, PyTuple_GET_ITEM(names, j), &v);
+                if (status < 0)
+                    goto fail;
+#else
+                v = PyDict_GetItemWithError(row, PyTuple_GET_ITEM(names, j));
+                if (!v && PyErr_Occurred())
+                    goto fail;
+                Py_XINCREF(v);
+#endif
+            }
+            if (v)
+                found++;
+            else
+                v = Py_NewRef(Py_None);
+            PyList_SET_ITEM(PyTuple_GET_ITEM(pair, 0), i, v);
+            PyObject *d = PyLong_FromLong(level + (v != Py_None));
+            if (!d)
+                goto fail;
+            PyList_SET_ITEM(PyTuple_GET_ITEM(pair, 1), i, d);
+        }
+        if (row != Py_None && found != PyDict_Size(row)) {
+            pq_invalid("Unexpected struct field");
+            goto fail;
+        }
+    }
+    return columns;
+fail:
+    Py_DECREF(columns);
+    return NULL;
+}
+
+// Decode dictionary indices directly into the immutable values column.
+static PyObject *pq_dictionary_values(PyObject *self, PyObject *args) {
+    PyObject *data, *dictionary;
+    Py_ssize_t count;
+    if (!PyArg_ParseTuple(args, "SO!n", &data, &PyTuple_Type, &dictionary, &count))
+        return NULL;
+    const uint8_t *p = (const uint8_t *)PyBytes_AS_STRING(data), *end = p + PyBytes_GET_SIZE(data);
+    if (count < 0 || count > (1 << 24) || p == end || *p > 32)
+        return pq_invalid("Invalid dictionary page");
+    unsigned width = *p++;
+    uint64_t mask = (UINT64_C(1) << width) - 1;
+    size_t size = (size_t)PyTuple_GET_SIZE(dictionary);
+    PyObject *result = PyTuple_New(count);
+    if (!result)
+        return NULL;
+    Py_ssize_t pos = 0;
+    while (pos < count) {
+        uint64_t header = 0;
+        unsigned shift = 0;
+        for (;;) {
+            if (p == end || shift > 28)
+                goto invalid;
+            unsigned b = *p++;
+            header |= (uint64_t)(b & 127) << shift;
+            if (b < 128)
+                break;
+            shift += 7;
+        }
+        uint64_t run = header >> 1;
+        if (!run)
+            goto invalid;
+        if (header & 1) {
+            if (run * 8 > (uint64_t)(count - pos) + 7 || run * width > (uint64_t)(end - p))
+                goto invalid;
+            const uint8_t *next = p + run * width;
+            uint64_t acc = 0;
+            unsigned bits = 0;
+            Py_ssize_t limit = pos + (Py_ssize_t)Py_MIN(run * 8, (uint64_t)(count - pos));
+            while (pos < limit) {
+                while (bits < width) {
+                    acc |= (uint64_t)*p++ << bits;
+                    bits += 8;
+                }
+                uint64_t idx = acc & mask;
+                if (idx >= size || idx > mask)
+                    goto invalid;
+                PyTuple_SET_ITEM(result, pos++, Py_NewRef(PyTuple_GET_ITEM(dictionary, (Py_ssize_t)idx)));
+                acc >>= width;
+                bits -= width;
+            }
+            p = next;
+        } else {
+            unsigned bytes = (width + 7) / 8;
+            if (end - p < bytes || run > (uint64_t)(count - pos))
+                goto invalid;
+            uint32_t idx = 0;
+            for (unsigned j = 0; j < bytes; j++)
+                idx |= (uint32_t)*p++ << (8 * j);
+            if (idx >= size || idx > mask)
+                goto invalid;
+            PyObject *value = PyTuple_GET_ITEM(dictionary, idx);
+            while (run--) {
+                PyTuple_SET_ITEM(result, pos++, Py_NewRef(value));
+            }
+        }
+    }
+    if (p == end)
+        return result;
+invalid:
+    Py_DECREF(result);
+    return pq_invalid("Invalid dictionary indices");
+}
+
+// A dense list column has one value per repetition level. Its child structs
+// are already assembled. Allocate each output list at its final length.
+static PyObject *pq_dense_lists(PyObject *self, PyObject *args) {
+    PyObject *levels, *names, *fields;
+    if (!PyArg_ParseTuple(args, "SO!O!", &levels, &PyTuple_Type, &names, &PyTuple_Type, &fields))
+        return NULL;
+    Py_ssize_t n = PyBytes_GET_SIZE(levels), width = PyTuple_GET_SIZE(names);
+    const uint8_t *p = (const uint8_t *)PyBytes_AS_STRING(levels);
+    if (PyTuple_GET_SIZE(fields) != (width ? width : 1) || (n && p[0] != 0))
+        return pq_invalid("Invalid dense LIST");
+    for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(fields); ++j) {
+        PyObject *column = PyTuple_GET_ITEM(fields, j);
+        if (!PyTuple_CheckExact(column) || PyTuple_GET_SIZE(column) != n)
+            return pq_invalid("Invalid dense LIST field");
+    }
+    PyObject *out = PyList_New(0);
+    if (!out)
+        return NULL;
+    for (Py_ssize_t start = 0; start < n;) {
+        Py_ssize_t stop = start + 1;
+        while (stop < n && p[stop] == 1)
+            ++stop;
+        if (stop < n && p[stop] != 0) {
+            Py_DECREF(out);
+            return pq_invalid("Invalid repetition level");
+        }
+        PyObject *items = PyList_New(stop - start);
+        if (!items) {
+            Py_DECREF(out);
+            return NULL;
+        }
+        for (Py_ssize_t i = start; i < stop; ++i) {
+            PyObject *v = width ? pq_record_at(names, fields, i)
+                                : Py_NewRef(PyTuple_GET_ITEM(PyTuple_GET_ITEM(fields, 0), i));
+            if (!v) {
+                Py_DECREF(items);
+                Py_DECREF(out);
+                return NULL;
+            }
+            PyList_SET_ITEM(items, i - start, v);
+        }
+        int status = PyList_Append(out, items);
+        Py_DECREF(items);
+        if (status < 0) {
+            Py_DECREF(out);
+            return NULL;
+        }
+        start = stop;
+    }
+    return out;
+}
+
+static PyObject *pq_split_list(PyObject *self, PyObject *args) {
+    PyObject *values, *reps, *defs;
+    int depth;
+    if (!PyArg_ParseTuple(args, "O!O!O!i", &PyTuple_Type, &values, &PyTuple_Type, &reps, &PyTuple_Type,
+                          &defs, &depth))
+        return NULL;
+    Py_ssize_t n = PyTuple_GET_SIZE(values);
+    if (depth < 0 || depth >= INT32_MAX || PyTuple_GET_SIZE(reps) != n || PyTuple_GET_SIZE(defs) != n)
+        return pq_invalid("Invalid LIST levels");
+    PyObject *items = PyList_New(0), *rr = PyList_New(0), *dd = PyList_New(0);
+    if (!items || !rr || !dd)
+        goto fail;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *value = PyTuple_GET_ITEM(values, i), *rep = PyTuple_GET_ITEM(reps, i),
+                 *def = PyTuple_GET_ITEM(defs, i);
+        long d = PyLong_AsLong(def);
+        if (PyErr_Occurred())
+            goto fail;
+        if (d < 0 || d > INT32_MAX - 2) {
+            pq_invalid("Invalid definition level");
+            goto fail;
+        }
+        if (value != Py_None && !PyList_Check(value) && !PyTuple_Check(value)) {
+            PyErr_SetString(PyExc_TypeError, "Expected a list");
+            goto fail;
+        }
+        PyObject *seq = value == Py_None ? NULL : PySequence_Tuple(value);
+        if (!seq && value != Py_None)
+            goto fail;
+        Py_ssize_t k = seq ? PyTuple_GET_SIZE(seq) : 0;
+        if (!k) {
+            Py_XDECREF(seq);
+            if (PyList_Append(items, Py_None) < 0 || PyList_Append(rr, rep) < 0 ||
+                PyList_Append(dd, def) < 0)
+                goto fail;
+            continue;
+        }
+        for (Py_ssize_t j = 0; j < k; j++) {
+            PyObject *child = PyTuple_GET_ITEM(seq, j);
+            PyObject *r = j ? PyLong_FromLong(depth + 1) : Py_NewRef(rep),
+                     *level = PyLong_FromLong(d + 1 + (child != Py_None));
+            int ok = r && level && PyList_Append(items, child) == 0 && PyList_Append(rr, r) == 0 &&
+                     PyList_Append(dd, level) == 0;
+            Py_XDECREF(r);
+            Py_XDECREF(level);
+            if (!ok) {
+                Py_DECREF(seq);
+                goto fail;
+            }
+        }
+        Py_DECREF(seq);
+    }
+    return Py_BuildValue("(NNN)", items, rr, dd);
+fail:
+    Py_XDECREF(items);
+    Py_XDECREF(rr);
+    Py_XDECREF(dd);
     return NULL;
 }

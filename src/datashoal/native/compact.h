@@ -4,6 +4,7 @@
 // a page header that exceeds the initial prefix using the streaming decoder.
 typedef struct {
     const uint8_t *pos, *end;
+    uint64_t budget;
 } CompactReader;
 
 static const uint8_t *compact_take(CompactReader *r, uint64_t n) {
@@ -75,13 +76,31 @@ static PyObject *compact_value(CompactReader *r, int type, int depth) {
         n = *p >> 4;
         if (n == 15 && !compact_uint(r, &n))
             return NULL;
-        if (n > 1000000)
+        if (n > r->budget || n > 1000000)
             return pq_invalid("Oversized metadata list");
+        if (n > (uint64_t)(r->end - r->pos)) {
+            PyErr_SetString(PyExc_EOFError, "Incomplete compact collection");
+            return NULL;
+        }
+        r->budget -= n;
         PyObject *items = PyList_New((Py_ssize_t)n);
         if (!items)
             return NULL;
         for (Py_ssize_t i = 0; i < (Py_ssize_t)n; i++) {
-            PyObject *value = compact_value(r, subtype, depth + 1);
+            int type = subtype;
+            if (subtype == 1 || subtype == 2) {
+                p = compact_take(r, 1);
+                if (!p) {
+                    Py_DECREF(items);
+                    return NULL;
+                }
+                type = *p;
+                if (type != 1 && type != 2) {
+                    Py_DECREF(items);
+                    return pq_invalid("Invalid compact boolean");
+                }
+            }
+            PyObject *value = compact_value(r, type, depth + 1);
             if (!value) {
                 Py_DECREF(items);
                 return NULL;
@@ -99,6 +118,11 @@ static PyObject *compact_value(CompactReader *r, int type, int depth) {
             int head = *p;
             if (!head)
                 return fields;
+            if (!r->budget) {
+                pq_invalid("Oversized compact metadata");
+                break;
+            }
+            r->budget--;
             if (head >> 4)
                 last += head >> 4;
             else {
@@ -141,7 +165,7 @@ static PyObject *pq_fields(PyObject *self, PyObject *data) {
     if (!PyBytes_Check(data))
         return pq_invalid("Expected compact bytes");
     const uint8_t *start = (const uint8_t *)PyBytes_AS_STRING(data);
-    CompactReader reader = {start, start + PyBytes_GET_SIZE(data)};
+    CompactReader reader = {start, start + PyBytes_GET_SIZE(data), 1U << 20};
     PyObject *fields = compact_value(&reader, 12, 0);
     return fields ? Py_BuildValue("(Nn)", fields, (Py_ssize_t)(reader.pos - start)) : NULL;
 }

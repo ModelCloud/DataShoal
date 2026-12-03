@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors -->
 
-# DataShoal
+<h1 align="center"><img src="https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/datashoal.png" width="520" alt="DataShoal"></h1>
 
 DataShoal loads calibration datasets and resolves or transfers model and dataset
 artifacts with the Python standard library. The native API starts with
