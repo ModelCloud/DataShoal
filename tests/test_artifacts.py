@@ -1,0 +1,134 @@
+import hashlib
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from datashoal import hf_compat, load, upload
+from datashoal._blake3 import keyed
+from datashoal._xet_upload import _send_shard
+from datashoal.xet import _chunk
+
+
+class ArtifactTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"HF_HOME": str(self.home)}, clear=True))
+
+    def test_cache_first(self):
+        sha = "a" * 40
+        data = b'{"id":1}\n'
+        name = "data/train.jsonl"
+        root = self.home / "hub/datasets--org--demo"
+        folder = root / "snapshots" / sha
+        file = folder / name
+        file.parent.mkdir(parents=True)
+        file.write_bytes(data)
+        (root / "refs").mkdir()
+        (root / "refs/main").write_text(sha)
+        with patch("urllib.request.OpenerDirector.open", side_effect=AssertionError):
+            for value in (None, 1, "false"):
+                with self.assertRaises(TypeError):
+                    load("org/demo", kind="dataset", download=value)
+            with self.assertRaises(FileNotFoundError):
+                load("org/demo", kind="model")
+            self.assertEqual(list(load("org/demo", kind="dataset", file=name)), [{"id": 1}])
+            with self.assertRaises(FileNotFoundError):
+                load("org/demo", kind="dataset")
+            (root / "trees").mkdir()
+            (root / "trees" / (sha + ".json")).write_text(json.dumps({
+                "format_version": 1, "files": {name: {"size": len(data)}}}))
+            self.assertEqual(load("org/demo", kind="dataset", download=True), folder)
+            self.assertEqual(list(load("org/demo", kind="dataset", split="train")), [{"id": 1}])
+            self.assertEqual(list(hf_compat.load_dataset("org/demo", split="train")), [{"id": 1}])
+            file.write_bytes(b"")
+            with self.assertRaises(FileNotFoundError):
+                load("org/demo", kind="dataset")
+
+    def test_shims(self):
+        with patch.dict(sys.modules):
+            sys.modules["huggingface_hub"] = object()
+            with self.assertRaises(RuntimeError):
+                hf_compat.install("datasets", "huggingface_hub")
+            self.assertNotIn("datasets", sys.modules)
+            del sys.modules["huggingface_hub"]
+            hf_compat.install("datasets", "huggingface_hub")
+            from huggingface_hub import snapshot_download
+            from datasets import load_dataset
+            self.assertIs(snapshot_download, hf_compat.snapshot_download)
+            self.assertIs(load_dataset, hf_compat.load_dataset)
+
+    def test_upload_commit_after_cas(self):
+        path = self.home / "weights.bin"
+        content = b"a weight"
+        path.write_bytes(content)
+        digest = hashlib.sha256(content).digest()
+        events = []
+
+        def cas(url, *, body, headers):
+            events.append(url)
+            if url == "/v2/shards":
+                self.assertIn(struct.pack("<4Q", *struct.unpack(">4Q", digest)), body)
+                return io.BytesIO(b'{"type":"result"}\n')
+            else:
+                self.assertEqual(_chunk(io.BytesIO(body)), content)
+            return io.BytesIO()
+
+        def hub(url, *, token, body, headers):
+            self.assertEqual(token, "write")
+            events.append(url)
+            if "/preupload/" in url:
+                return io.BytesIO(b'{"files":[{"uploadMode":"lfs","path":"weights.bin"}]}')
+            header, op = map(json.loads, body.splitlines())
+            self.assertEqual(header["value"]["parentCommit"], "a" * 40)
+            self.assertEqual(op["value"]["oid"], digest.hex())
+            return io.BytesIO(b'{"commitOid":"published"}')
+
+        with patch("datashoal.hub._info", return_value={"sha": "a" * 40}), \
+             patch("datashoal.xet._request", side_effect=hub), \
+             patch("datashoal.xet._Session.request", side_effect=cas) as send:
+            self.assertEqual(upload(path, "org/demo", kind="model", token="write"), "published")
+            self.assertEqual(len(events), 4)
+            self.assertIn("/commit/", events[-1])
+            events.clear()
+            send.side_effect = OSError("CAS failed")
+            with self.assertRaises(OSError):
+                upload(path, "org/demo", kind="model", token="write")
+            self.assertFalse(any("/commit/" in url for url in events))
+
+    def test_shard_registration_requires_terminal_success(self):
+        from unittest.mock import Mock
+        for body in (b'', b'{"type":"committing"}\n', b'{"type":"error","message":"invalid shard"}\n'):
+            session = Mock()
+            session.request.return_value = io.BytesIO(body)
+            with self.assertRaises(ValueError):
+                _send_shard(session, b"", [])
+
+    def test_lz4_and_byte_grouping(self):
+        for mode, block, expected in [
+            (1, b"\x22ab\x02\x00\x50hello", b"ababababhello"),
+            (2, b"\x70aebfcgd", b"abcdefg"),
+        ]:
+            frame = b"\x04\x22\x4d\x18\x60\x40\x82" + struct.pack("<I", len(block)) + block + bytes(4)
+            header = b"\0" + len(frame).to_bytes(3, "little") + bytes([mode]) + len(expected).to_bytes(3, "little")
+            self.assertEqual(_chunk(io.BytesIO(header + frame)), expected)
+
+    def test_keyed_blake3(self):
+        # BLAKE3 reference implementation test_vectors.json, first 32 output bytes.
+        for length, expected in VECTORS:
+            data = bytes(i % 251 for i in range(length))
+            self.assertEqual(keyed(data, b"whats the Elvish word for friend").hex(), expected)
+
+
+VECTORS = [
+    (0, "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26"),
+    (64, "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e6"),
+    (1024, "75c46f6f3d9eb4f55ecaaee480db732e6c2105546f1e675003687c31719c7ba4"),
+    (1025, "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69"),
+    (3073, "68dede9bef00ba89e43f31a6825f4cf433389fedae75c04ee9f0cf16a427c95a"),
+]

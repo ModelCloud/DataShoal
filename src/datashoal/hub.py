@@ -22,14 +22,16 @@ def _home():
     return Path(os.getenv("HF_HOME", default)).expanduser()
 
 
-def _repo_dir(repo):
+def _repo_dir(repo, kind="dataset"):
+    if kind not in ("model", "dataset"):
+        raise ValueError("kind must be model or dataset")
     parts = repo.split("/")
     if len(parts) > 2 or any(
         not re.fullmatch(r"[\w.-]+", part) or ".." in part or "--" in part or part.startswith(".")
         for part in parts
     ):
         raise ValueError(f"Invalid dataset repo ID: {repo!r}")
-    return Path(os.getenv("HF_HUB_CACHE", _home() / "hub")).expanduser() / ("datasets--" + "--".join(parts))
+    return Path(os.getenv("HF_HUB_CACHE", _home() / "hub")).expanduser() / (kind + "s--" + "--".join(parts))
 
 
 def _relative(name):
@@ -39,6 +41,8 @@ def _relative(name):
 
 
 def _offline(local_only):
+    if type(local_only) is not bool:
+        raise TypeError("local_only must be a boolean")
     return local_only or os.getenv("HF_HUB_OFFLINE", "").upper() in {"1", "YES", "TRUE", "ON"}
 
 
@@ -82,8 +86,8 @@ def _cached_commit(root, revision):
     return commit
 
 
-def _info(repo, revision, token, blobs=False):
-    url = f"{_HUB}/api/datasets/{quote(repo)}/revision/{quote(revision, safe='')}"
+def _info(repo, revision, token, blobs=False, kind="dataset"):
+    url = f"{_HUB}/api/{kind}s/{quote(repo)}/revision/{quote(revision, safe='')}"
     with _open(url + ("?blobs=true" if blobs else ""), token) as response:
         info = json.load(response)
     if not _SHA.fullmatch(info["sha"]) or (_SHA.fullmatch(revision) and info["sha"] != revision):
@@ -96,51 +100,102 @@ def _save_ref(root, revision, commit):
         _write(root / "refs" / revision, commit.encode("ascii"))
 
 
-def download(repo: str, filename: str, *, revision: str = "main", local_only: bool = False,
-             token: str | None = None) -> Path:
-    """Return a Hub dataset file in its commit-pinned snapshot, in its original format."""
-    root = _repo_dir(repo)
-    _relative(filename)
-    _relative(revision)
-    offline = _offline(local_only)
-    if offline or _SHA.fullmatch(revision):
-        commit = _cached_commit(root, revision)
-        snapshot = root / "snapshots" / commit / filename
-        if snapshot.is_file():
-            return snapshot
-        if offline:
-            raise FileNotFoundError(f"Missing cached dataset file: {snapshot}")
-
-    info = _info(repo, revision, token, blobs=True)
-    commit = info["sha"]
-    entry = next((item for item in info["siblings"] if item["rfilename"] == filename), None)
-    if entry is None:
-        raise FileNotFoundError(f"{repo}@{commit} has no file {filename!r}")
+def _snapshot_file(repo, kind, root, commit, filename, entry, token):
     snapshot = root / "snapshots" / commit / filename
-    if not snapshot.is_file():
-        lfs = entry.get("lfs")
-        digest = lfs["sha256"] if lfs else entry["blobId"]
-        if not re.fullmatch(r"[0-9a-f]{64}" if lfs else r"[0-9a-f]{40}", digest):
-            raise ValueError("Invalid blob digest in Hub metadata")
-        blob = root / "blobs" / digest
-        if not blob.is_file():
-            size = entry["size"]
-            checksum = hashlib.sha256() if lfs else hashlib.sha1(f"blob {size}\0".encode(), usedforsecurity=False)
-            url = f"{_HUB}/datasets/{quote(repo)}/resolve/{commit}/{quote(filename)}"
-            with _open(url, token) as response, _atomic(blob) as tmp:
-                while chunk := response.read(1024 * 1024):
-                    checksum.update(chunk)
-                    tmp.write(chunk)
-                if tmp.tell() != size or checksum.hexdigest() != digest:
-                    raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
-        snapshot.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            snapshot.symlink_to(os.path.relpath(blob, snapshot.parent))
-        except FileExistsError:
-            if not snapshot.is_file():
-                raise
-    _save_ref(root, revision, commit)
+    size = entry["size"]
+    if snapshot.is_file() and snapshot.stat().st_size == size:
+        return snapshot
+    digest = entry.get("lfs_sha256") or entry["blob_id"]
+    if not re.fullmatch(r"[0-9a-f]{64}" if "lfs_sha256" in entry else r"[0-9a-f]{40}", digest):
+        raise ValueError("Invalid blob digest in Hub metadata")
+    blob = root / "blobs" / digest
+    if not blob.is_file() or blob.stat().st_size != size:
+        with _atomic(blob) as tmp:
+            if "lfs_sha256" in entry:
+                from .xet import reconstruct
+                chunks = reconstruct(repo, kind, commit, filename, size, entry.get("xet_hash"), token)
+                checksum = hashlib.sha256()
+            else:
+                prefix = "datasets/" if kind == "dataset" else ""
+                url = f"{_HUB}/{prefix}{quote(repo)}/resolve/{commit}/{quote(filename)}"
+                checksum = hashlib.sha1(f"blob {size}\0".encode(), usedforsecurity=False)
+                def git_chunks():
+                    with _open(url, token) as response:
+                        while chunk := response.read(1024 * 1024):
+                            yield chunk
+                chunks = git_chunks()
+            for chunk in chunks:
+                tmp.write(chunk)
+                checksum.update(chunk)
+            if tmp.tell() != size or checksum.hexdigest() != digest:
+                raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        snapshot.symlink_to(os.path.relpath(blob, snapshot.parent))
+    except FileExistsError:
+        if not snapshot.is_file() or snapshot.stat().st_size != size:
+            raise ValueError(f"Conflicting cache entry at {snapshot}")
     return snapshot
+
+
+def _artifact(repo, kind, filename, revision, token, allow_download):
+    if type(allow_download) is not bool:
+        raise TypeError("download must be a boolean")
+    root = _repo_dir(repo, kind)
+    _relative(revision)
+    if filename is not None:
+        _relative(filename)
+    offline = _offline(not allow_download)
+    try:
+        commit = _cached_commit(root, revision)
+    except FileNotFoundError:
+        if offline:
+            raise
+        commit = None
+    tree = None
+    if commit:
+        snap = root / "snapshots" / commit
+        listing = root / "trees" / f"{commit}.json"
+        if listing.is_file():
+            manifest = json.loads(listing.read_bytes())
+            if manifest.get("format_version") == 1:
+                tree = manifest["files"]
+        if filename is not None and (snap / filename).is_file():
+            if tree is None or (filename in tree and (snap / filename).stat().st_size == tree[filename]["size"]):
+                return snap / filename
+        if filename is None and tree is not None and snap.is_dir() and all(
+            (snap / _relative(f)).is_file() and (snap / f).stat().st_size == e["size"] for f, e in tree.items()
+        ):
+            return snap
+    if offline:
+        raise FileNotFoundError(f"No complete cached {kind} {repo}@{revision} for {filename or 'whole snapshot'}")
+    if tree is None or (not _SHA.fullmatch(revision) and filename is not None and filename not in tree):
+        info = _info(repo, revision, token, blobs=True, kind=kind)
+        commit = info["sha"]
+        tree = {}
+        for item in info["siblings"]:
+            path = _relative(item["rfilename"])
+            entry = {"blob_id": item["blobId"], "size": item["size"]}
+            if item.get("lfs"):
+                entry.update(lfs_sha256=item["lfs"]["sha256"], lfs_size=item["size"])
+            if item.get("xetHash"):
+                entry["xet_hash"] = item["xetHash"]
+            tree[path] = entry
+        _write(root / "trees" / f"{commit}.json", json.dumps({"format_version": 1, "files": tree}).encode())
+    if filename is not None and filename not in tree:
+        raise FileNotFoundError(f"{repo}@{commit} has no {filename!r}")
+    snap = root / "snapshots" / commit
+    for path in ([filename] if filename is not None else tree):
+        _snapshot_file(repo, kind, root, commit, _relative(path), tree[path], token)
+    snap.mkdir(parents=True, exist_ok=True)
+    _save_ref(root, revision, commit)
+    return snap / filename if filename is not None else snap
+
+
+def download(repo: str, filename: str, *, revision: str = "main", local_only: bool = False,
+             token: str | None = None, kind: str = "dataset") -> Path:
+    """Explicitly fetch one artifact if absent from the shared Hub cache."""
+    return _artifact(repo, kind, filename, revision, token, not local_only)
 
 
 def _viewer(repo, endpoint, params, commit, token, offline, validate):
@@ -181,8 +236,11 @@ def _validate_page(page, offset):
 def _resolve_commit(repo, revision, offline, token):
     root = _repo_dir(repo)
     _relative(revision)
-    if offline or _SHA.fullmatch(revision):
+    try:
         return _cached_commit(root, revision)
+    except FileNotFoundError:
+        if offline:
+            raise
     commit = _info(repo, revision, token)["sha"]
     _save_ref(root, revision, commit)
     return commit

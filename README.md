@@ -1,8 +1,49 @@
 # DataShoal
 
-DataShoal streams local datasets as Python dictionaries. Use it to choose a
-calibration sample before GPT-QModel tokenizes, pads, and packs the selected
-rows. Python 3.11 or newer supplies the entire runtime and build toolchain.
+DataShoal loads calibration datasets and resolves or transfers model and dataset
+artifacts with the Python standard library. The native API starts with
+`load()`. By default it reads local paths and the shared Hugging Face cache
+and makes **zero network requests**.
+
+```python
+from datashoal import load
+
+model_dir = load("org/model", kind="model")                    # cached snapshot
+config = load("org/model", kind="model", file="config.json")  # cached file
+rows = load("org/corpus", kind="dataset", split="train")       # iterable rows
+local = load("train.jsonl.gz", kind="dataset")
+# Explicit network permission, still cache-first:
+weights = load("org/model", kind="model", file="model.safetensors", download=True)
+```
+
+A whole repository resolves to a snapshot directory. An individual model file
+resolves to a path. A supported dataset file opens as a row stream. For a
+named split, DataShoal first checks the pinned snapshot for a complete,
+unambiguous set of conventionally named JSONL, CSV or text shards, then uses
+cached Viewer pages. `download=True` permits filling a cache miss.
+`HF_HUB_OFFLINE=1` takes precedence. A full snapshot cache hit requires the
+Hub's `trees/<commit>.json` inventory and every listed file at its expected
+size. In older caches without an inventory, individual completed files can
+still be loaded by name. Specify a commit to select a different revision
+from the cached branch ref.
+
+## Transfer model or dataset artifacts
+
+```python
+from datashoal import upload
+
+commit = upload("checkpoint/", "org/model", kind="model", message="Publish checkpoint")
+```
+
+`upload` accepts a regular file or directory and targets an existing Hub
+repository. Supply a write token via `token=` or `HF_TOKEN`. Source directories
+skip `.git`, `.cache`, and symlinked directories. The Hub preupload decision
+selects ordinary Git metadata or Xet object storage. DataShoal reconstructs
+Xet chunks directly from signed CAS ranges and checks the resulting SHA-256.
+For writes it encodes content-defined chunks, registers xorbs and verification
+shards, and submits one parent-checked Hub commit. Uploads use uncompressed
+xorbs and a pure-Python BLAKE3 implementation. Throughput on multi-GB model
+uploads has not been benchmarked.
 
 ## Calibrate from shards
 
@@ -55,7 +96,7 @@ pass. Ordinary `for` loops work throughout.
 Install from this checkout with `python -m pip install .`. Run tests against
 the source with `PYTHONPATH=src python -m unittest discover -s tests`.
 
-## Hugging Face datasets
+## Hugging Face compatibility
 
 Use the `hf_compat` namespace for Hugging Face–style loading and transforms.
 `load_dataset(path, name=None, split=...)` returns an in-memory, indexable
@@ -65,9 +106,25 @@ For large datasets, `streaming=True` reads Viewer pages on demand.
 ```python
 from datashoal import hf_compat
 
-reviews = hf_compat.load_dataset("lhoestq/demo1", split="train", streaming=True)
+reviews = hf_compat.load_dataset("lhoestq/demo1", split="train", streaming=True, local_only=False)
 calibration = list(reviews.map(lambda row: {"text": row["review"]}).take(128))
 ```
+
+For a consumer that imports the HF names directly, enable the relevant shim
+at application startup, before importing that consumer:
+
+```python
+from datashoal import hf_compat
+
+hf_compat.install("datasets", "huggingface_hub")
+from huggingface_hub import hf_hub_download
+path = hf_hub_download("org/model", "config.json")  # cache only by default
+```
+
+The Hub shim exposes `hf_hub_download`, `snapshot_download`, and file-path
+`upload_file`. Network fills require explicit `local_files_only=False`.
+These are supported import surfaces for compatible consumers; applications
+using other Hub services or submodules still need their own integration.
 
 Indexable datasets support `len(ds)`, `ds[i]`, `ds["column"]`, column-oriented
 slices, `column_names`, `select(indices)`, seeded `shuffle`, `filter`, and
@@ -105,7 +162,8 @@ path = download("lhoestq/demo1", "data/train.csv", local_only=True)
 
 ### Cache layout and authentication
 
-- **Original Hub files** use `$HF_HUB_CACHE/datasets--ORG--REPO/` with
+- **Original Hub files** use `$HF_HUB_CACHE/models--ORG--REPO/` or
+  `$HF_HUB_CACHE/datasets--ORG--REPO/` with
   `refs/<revision>`, `blobs/<digest>` and `snapshots/<commit>/<filename>`.
   DataShoal verifies new downloads against the Git blob ID or LFS SHA-256
   before installing them. A snapshot downloaded by either client can be

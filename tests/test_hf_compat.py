@@ -49,6 +49,6 @@ class CompatTests(unittest.TestCase):
             rows = {"rows": [{"row_idx": 0, "row": {"x": 1}}], "num_rows_total": 1}
             replies = [Response(json.dumps(value).encode()) for value in (splits, rows)]
             with patch("datashoal.hub._open", side_effect=replies):
-                ds = hf_compat.load_dataset("demo/fish", "small", revision=COMMIT)
+                ds = hf_compat.load_dataset("demo/fish", "small", revision=COMMIT, local_only=False)
             offline = hf_compat.load_dataset("demo/fish", "small", revision=COMMIT, local_only=True)
             self.assertEqual(ds["test"][:], offline["test"][:])

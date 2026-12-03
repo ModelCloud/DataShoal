@@ -6,7 +6,7 @@ backend-path = ["."]
 [project]
 name = "datashoal"
 version = "0.1.0"
-description = "Streaming local datasets for model calibration"
+description = "Cache-first datasets and model artifacts with native Xet transfers"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

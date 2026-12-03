@@ -71,9 +71,9 @@ class FreeThreadingTests(unittest.TestCase):
         workers = 6
         gate = Barrier(workers, timeout=10)
         data = b"calibration\n"
-        digest = hashlib.sha256(data).hexdigest()
+        digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
         commit = "a" * 40
-        info = {"sha": commit, "siblings": [{"rfilename": "text.txt", "size": len(data), "lfs": {"sha256": digest}}]}
+        info = {"sha": commit, "siblings": [{"rfilename": "text.txt", "size": len(data), "blobId": digest}]}
 
         def open_response(url, token):
             if "/api/" in url:

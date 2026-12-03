@@ -10,7 +10,7 @@ from . import hub
 from .dataset import Dataset as RowStream
 from .dataset import _Cursor, read
 
-__all__ = ["Dataset", "DatasetDict", "IterableDataset", "IterableDatasetDict", "load_dataset"]
+__all__ = ["Dataset", "DatasetDict", "IterableDataset", "IterableDatasetDict", "load_dataset", "hf_hub_download", "snapshot_download", "upload_file", "install"]
 
 
 def _columns(rows, names):
@@ -142,7 +142,7 @@ class IterableDatasetDict(_SplitMap):
 
 
 def load_dataset(path, name=None, *, split=None, streaming=False, data_files=None, revision="main",
-                 local_only=False, token=None):
+                 local_only=True, token=None):
     """Load a Hub config or explicit local JSONL, text, or CSV files."""
     if data_files is None:
         offline = hub._offline(local_only)
@@ -150,7 +150,9 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
         config = name or "default"
 
         def source(key):
-            return hub._split_rows(path, config, key, commit, token, offline)
+            from .api import load
+            return load(path, kind="dataset", config=config, split=key, revision=commit,
+                        token=token, download=not offline)
 
         keys = [split] if split is not None else hub._splits(path, config, commit, token, offline)
     else:
@@ -179,3 +181,39 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
     if split is not None:
         return load(split)
     return (IterableDatasetDict if streaming else DatasetDict)((key, load(key)) for key in keys)
+
+
+def hf_hub_download(repo_id, filename, *, repo_type="model", revision="main", local_files_only=True, token=None):
+    """HF-style file resolver. Explicit local_files_only=False permits a download."""
+    return str(hub._artifact(repo_id, repo_type or "model", filename, revision, token, not hub._offline(local_files_only)))
+
+
+def snapshot_download(repo_id, *, repo_type="model", revision="main", local_files_only=True, token=None):
+    """HF-style whole-repository resolver."""
+    return str(hub._artifact(repo_id, repo_type or "model", None, revision, token, not hub._offline(local_files_only)))
+
+
+def upload_file(*, path_or_fileobj, path_in_repo, repo_id, repo_type="model", revision="main", token=None,
+                commit_message="Upload with DataShoal"):
+    """File-path subset of the Hub upload API. Return the new commit ID."""
+    from .api import upload
+    return upload(path_or_fileobj, repo_id, kind=repo_type or "model", file=path_in_repo,
+                  revision=revision, message=commit_message, token=token)
+
+
+def install(*packages):
+    """Opt into import shims during application startup, before importing consumers."""
+    import importlib
+    import sys
+
+    modules = {"datasets": "datashoal._compat_datasets", "huggingface_hub": "datashoal._compat_hub"}
+    if not packages or any(name not in modules for name in packages):
+        raise ValueError("choose datasets and/or huggingface_hub")
+    shims = {name: importlib.import_module(modules[name]) for name in packages}
+    for name, shim in shims.items():
+        if name in sys.modules and sys.modules[name] is not shim:
+            raise RuntimeError(f"{name} is already imported; install the DataShoal shim at startup")
+    for name, shim in shims.items():
+        existing = sys.modules.setdefault(name, shim)
+        if existing is not shim:
+            raise RuntimeError(f"{name} is already imported; install the DataShoal shim at startup")

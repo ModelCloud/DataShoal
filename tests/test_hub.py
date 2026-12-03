@@ -33,13 +33,13 @@ class HubTests(unittest.TestCase):
         self.assertEqual(read(path).take(1), [{"id": "1", "text": "hello, whale"}])
         with patch("datashoal.hub._open", side_effect=AssertionError):
             self.assertEqual(download("demo/fish", "data/train.csv", local_only=True), path)
-            self.assertEqual(download("demo/fish", "data/train.csv", revision=COMMIT), path)
+            self.assertEqual(download("demo/fish", "data/train.csv", revision=COMMIT, local_only=False), path)
 
     def test_corrupt_lfs_download_never_published(self):
-        entry = {"rfilename": "bad.txt", "size": 1, "lfs": {"sha256": "0" * 64}}
+        entry = {"rfilename": "bad.txt", "size": 1, "blobId": "a" * 40, "lfs": {"sha256": "0" * 64}}
         with patch("datashoal.hub._open", side_effect=[
             Response(json.dumps({"sha": COMMIT, "siblings": [entry]}).encode()), Response(b"x")
-        ]), self.assertRaisesRegex(ValueError, "do not match"):
+        ]), patch("datashoal.xet.reconstruct", return_value=[b"x"]), self.assertRaisesRegex(ValueError, "do not match"):
             download("demo/fish", "bad.txt")
         repo = Path(self.home) / "hub/datasets--demo--fish"
         self.assertEqual(list((repo / "blobs").iterdir()), [])
@@ -50,7 +50,7 @@ class HubTests(unittest.TestCase):
             return Response(json.dumps({"rows": [{"row_idx": index, "row": {"id": index}, "truncated_cells": []}],
                                         "num_rows_total": 2}).encode())
         with patch("datashoal.hub._open", side_effect=[page(0), page(1)]) as get:
-            ds = hf_compat.load_dataset("demo/fish", streaming=True, split="train", revision=COMMIT)
+            ds = hf_compat.load_dataset("demo/fish", streaming=True, split="train", revision=COMMIT, local_only=False)
             self.assertEqual(list(ds.take(1)), [{"id": 0}])
             self.assertEqual(get.call_count, 1)
             self.assertEqual(list(ds), [{"id": 0}, {"id": 1}])
@@ -64,11 +64,11 @@ class HubTests(unittest.TestCase):
     def test_rejects_truncation_and_revision_drift(self):
         bad = Response(b'{"rows":[{"truncated_cells":["text"]}],"num_rows_total":1}')
         with patch("datashoal.hub._open", return_value=bad), self.assertRaisesRegex(ValueError, "partial"):
-            list(hf_compat.load_dataset("demo/fish", streaming=True, split="train", revision=COMMIT).take(1))
+            list(hf_compat.load_dataset("demo/fish", streaming=True, split="train", revision=COMMIT, local_only=False).take(1))
         drift = Response(b"{}")
         drift.headers = {"X-Revision": "b" * 40}
         with patch("datashoal.hub._open", return_value=drift), self.assertRaisesRegex(ValueError, "cannot serve"):
-            list(hf_compat.load_dataset("demo/fish", streaming=True, split="train", revision=COMMIT).take(1))
+            list(hf_compat.load_dataset("demo/fish", streaming=True, split="train", revision=COMMIT, local_only=False).take(1))
 
     def test_rejects_unsafe_paths_before_io(self):
         for repo, name, revision in [("../demo", "x", "main"), ("demo", "../x", "main"), ("demo", "x", "/ref")]:

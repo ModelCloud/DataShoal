@@ -1,10 +1,13 @@
 # DataShoal project contract
 
-DataShoal is a clean-room Python library for loading and sampling GPT-QModel calibration rows. Preserve text, chat, token IDs, attention masks, and input shard order. GPT-QModel owns tokenization, padding, packing, tensor creation, and quantization.
+DataShoal is a clean-room replacement for two workflows: loading datasets for calibration, and resolving, downloading, and uploading model and dataset artifacts. Preserve text, chat, token IDs, attention masks, and input shard order. GPT-QModel owns tokenization, padding, packing, tensor creation, and quantization.
 
 ## Scope and dependencies
 
 - Keep the runtime and package build backend standard-library only. Do not add NumPy, Arrow, pandas, PyTorch, Hugging Face client libraries, or mandatory native toolchains. A developer may use those packages separately to test interoperability.
+- Own the native API. `load(..., kind="model"|"dataset", download=False)` checks local paths and the shared HF cache first. A load must never contact any server without explicit permission. A model load only resolves artifacts; never execute checkpoint code.
+- Implement current Xet CAS transfers directly, including reconstruction, content-defined chunking, keyed BLAKE3, xorbs, shard registration and Hub commits. Ordinary Git metadata files coexist with Xet objects. Do not add an old Git LFS transfer client or silently fall back to the HTTP Xet bridge.
+- Keep HF spellings and opt-in import overrides in the compatibility namespace. Never replace installed modules on an ordinary import.
 - Keep the native API small and streaming. A prefix read stops early. Seeded sampling uses a private RNG and memory proportional to the requested sample. Document operations that materialize a split.
 - Implement current HF-style operations needed by consumers in `datashoal.hf_compat`. Keep legacy aliases, historical-version branches and unused upstream machinery out of the project.
 - Use the existing Hugging Face cache layouts and revision semantics. Pinned reads resolve to one commit. Offline reads perform zero network requests. Validate downloaded content before publishing it. Keep credentials out of cache files and cross-origin redirects.
