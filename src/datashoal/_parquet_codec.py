@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Portable page codecs. The CPython wheel accelerates the byte loops."""
 
 import io

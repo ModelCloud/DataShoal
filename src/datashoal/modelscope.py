@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Native ModelScope model and dataset downloads using its repository API."""
 
 import hashlib

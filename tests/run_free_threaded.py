@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Run the source suite under a verified free-threaded interpreter."""
 
 import sys

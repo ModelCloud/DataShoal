@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Standard-library PEP 517 backend for DataShoal's CPython extension."""
 
 import base64

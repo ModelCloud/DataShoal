@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Encode a single file as Xet xorbs and footerless verification shards."""
 
 import hashlib

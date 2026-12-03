@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 // Parquet page primitives. Inputs crossing a GIL release are immutable bytes.
 static PyObject *pq_invalid(const char *message) {
     PyErr_SetString(PyExc_ValueError, message);

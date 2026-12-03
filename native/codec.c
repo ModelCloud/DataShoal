@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 // Stateless CPython accelerators for Xet. Only immutable bytes cross a GIL release.
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>

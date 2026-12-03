@@ -1,6 +1,10 @@
+<!-- SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors -->
+
 # DataShoal project contract
 
 DataShoal is a clean-room replacement for two workflows: loading datasets for calibration, and resolving, downloading, and uploading model and dataset artifacts. Preserve text, chat, token IDs, attention masks, and input shard order. GPT-QModel owns tokenization, padding, packing, tensor creation, and quantization.
+
+Every tracked file carries the project copyright header crediting ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors. Use a comment appropriate to the format and preserve required opening delimiters.
 
 ## Scope and dependencies
 

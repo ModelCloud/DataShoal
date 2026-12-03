@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Hugging Face–style operations used by calibration loaders, implemented in Python."""
 
 import json

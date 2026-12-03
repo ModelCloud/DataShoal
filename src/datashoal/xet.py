@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Xet CAS v2 reconstruction and xorb chunk decoding (Xet protocol 1.1)."""
 
 import io

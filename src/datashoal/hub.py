@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Hugging Face dataset files and split rows, using the shared HF caches."""
 
 import hashlib

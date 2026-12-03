@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import hashlib

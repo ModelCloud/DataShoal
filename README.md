@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors -->
+
 # DataShoal
 
 DataShoal loads calibration datasets and resolves or transfers model and dataset

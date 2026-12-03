@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+
 """Read uncompressed Arrow IPC stream fixtures with text and token columns."""
 
 import os
