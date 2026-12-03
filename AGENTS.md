@@ -4,9 +4,10 @@ DataShoal is a clean-room replacement for two workflows: loading datasets for ca
 
 ## Scope and dependencies
 
-- Keep the runtime and package build backend standard-library only. Do not add NumPy, Arrow, pandas, PyTorch, Hugging Face client libraries, or mandatory native toolchains. A developer may use those packages separately to test interoperability.
+- Keep the runtime and package build backend standard-library only. Do not add NumPy, Arrow, pandas, PyTorch, Hugging Face client libraries, or third-party native libraries. Build CPU-intensive byte codecs with the CPython C API and a C11 compiler. Publish binary wheels. A developer may use those packages separately to test interoperability.
 - Own the native API. `load(..., kind="model"|"dataset", download=False)` checks local paths and the shared HF cache first. A load must never contact any server without explicit permission. A model load only resolves artifacts; never execute checkpoint code.
 - Implement current Xet CAS transfers directly, including reconstruction, content-defined chunking, keyed BLAKE3, xorbs, shard registration and Hub commits. Ordinary Git metadata files coexist with Xet objects. Do not add an old Git LFS transfer client or silently fall back to the HTTP Xet bridge.
+- Support native ModelScope model and dataset downloads in its own cache and credential scope. Keep every provider offline by default.
 - Keep HF spellings and opt-in import overrides in the compatibility namespace. Never replace installed modules on an ordinary import.
 - Keep the native API small and streaming. A prefix read stops early. Seeded sampling uses a private RNG and memory proportional to the requested sample. Document operations that materialize a split.
 - Implement current HF-style operations needed by consumers in `datashoal.hf_compat`. Keep legacy aliases, historical-version branches and unused upstream machinery out of the project.

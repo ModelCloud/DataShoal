@@ -40,7 +40,7 @@ def _cached_split(repo, split, config, commit):
     return None
 
 
-def load(source, *, kind, file=None, split=None, config="default", revision="main", download=False, token=None):
+def load(source, *, kind, file=None, split=None, config="default", revision=None, download=False, token=None, provider="hf"):
     """Open a local path, a cached repository, an individual file, or a dataset split.
 
     Whole repositories and model files return paths. Dataset files and named
@@ -52,6 +52,10 @@ def load(source, *, kind, file=None, split=None, config="default", revision="mai
         raise ValueError("kind must be model or dataset")
     if split is not None and (file is not None or kind != "dataset"):
         raise ValueError("split applies to a dataset and cannot be combined with file")
+    if provider not in ("hf", "modelscope"):
+        raise ValueError("provider must be hf or modelscope")
+    if revision is None:
+        revision = "master" if provider == "modelscope" else "main"
     local = Path(source).expanduser()
     if local.exists() or isinstance(source, Path):
         if split is not None:
@@ -59,6 +63,11 @@ def load(source, *, kind, file=None, split=None, config="default", revision="mai
         path = local / hub._relative(file) if file is not None else local
         if not path.exists():
             raise FileNotFoundError(path)
+    elif provider == "modelscope":
+        from . import modelscope
+        if split is not None:
+            raise ValueError("Select a ModelScope dataset shard by filename")
+        path = modelscope._artifact(source, kind, file, revision, token, not hub._offline(not download))
     elif split is not None:
         offline = hub._offline(not download)
         commit = hub._resolve_commit(source, revision, offline, token)

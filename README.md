@@ -42,8 +42,33 @@ selects ordinary Git metadata or Xet object storage. DataShoal reconstructs
 Xet chunks directly from signed CAS ranges and checks the resulting SHA-256.
 For writes it encodes content-defined chunks, registers xorbs and verification
 shards, and submits one parent-checked Hub commit. Uploads use uncompressed
-xorbs and a pure-Python BLAKE3 implementation. Throughput on multi-GB model
+xorbs. Binary wheels accelerate keyed BLAKE3, content-defined chunking and
+LZ4 frame decoding with a GIL-independent CPython extension. Building from
+source requires a C11 compiler and CPython headers. Throughput on multi-GB model
 uploads has not been benchmarked.
+
+## Download from ModelScope
+
+```python
+from datashoal import load, modelscope
+
+config = load("Qwen/Qwen2.5-0.5B", provider="modelscope", kind="model",
+              file="config.json", download=True)
+license_path = modelscope.dataset_file_download(
+    "tencent-community/CL-bench", "LICENSE.txt", local_files_only=False)
+```
+
+Use `provider="modelscope"` for a whole snapshot or a file. A supported dataset
+shard opens as a row stream. The `datashoal.modelscope` namespace also provides
+the path-returning `model_file_download`, `dataset_file_download`,
+`snapshot_download`, and `dataset_snapshot_download` operations with
+`revision`, `cache_dir`, `token`, and `local_files_only` options. They
+default to cache-only access and the `master` revision. Transfers use
+ModelScope's native API and `MODELSCOPE_API_TOKEN`. The current SDK's
+`MODELSCOPE_CACHE/{models,datasets}/owner--name/snapshots/revision` layout
+is shared. Individual SDK-cached files work offline. A whole-snapshot load
+requires a DataShoal inventory to distinguish complete and partial snapshots.
+An initial online load can populate the inventory and reuse matching local files.
 
 ## Calibrate from shards
 

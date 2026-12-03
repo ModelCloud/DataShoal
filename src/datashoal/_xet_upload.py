@@ -37,19 +37,19 @@ def _root(nodes):
 
 
 def _chunks(reader):
-    pending = bytearray()
+    pending = b""
     for block in iter(lambda: reader.read(1 << 20), b""):
-        pending.extend(block)
+        pending += block
         start = 0
         while len(pending) - start >= 131072:
             end = _boundary(pending, start)
-            yield bytes(pending[start:end])
+            yield pending[start:end]
             start = end
-        del pending[:start]
+        pending = pending[start:]
     start = 0
     while start < len(pending):
         end = _boundary(pending, start)
-        yield bytes(pending[start:end])
+        yield pending[start:end]
         start = end
 
 
@@ -61,6 +61,13 @@ def _boundary(data, start):
         if i + 1 >= start + 8192 and state >> 48 == 0:
             return i + 1
     return end
+
+
+try:
+    from ._native import boundary as _boundary, keyed
+except ModuleNotFoundError as exc:
+    if exc.name != __package__ + "._native":
+        raise
 
 
 def _pack_xorb(session, packed, nodes):

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from datashoal import hf_compat, load, upload
-from datashoal._blake3 import keyed
+from datashoal._xet_upload import keyed
 from datashoal._xet_upload import _send_shard
 from datashoal.xet import _chunk
 

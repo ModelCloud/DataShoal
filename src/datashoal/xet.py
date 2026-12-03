@@ -99,6 +99,13 @@ def _lz4(frame, expected):
     return bytes(output)
 
 
+try:
+    from ._native import lz4 as _lz4
+except ModuleNotFoundError as exc:
+    if exc.name != __package__ + "._native":
+        raise
+
+
 def _chunk(reader):
     header = _exact(reader, 8)
     size = int.from_bytes(header[1:4], "little")

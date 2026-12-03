@@ -11,4 +11,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14t'
+      - run: python -c "import build_backend; build_backend.build_native('src/datashoal')"
+      - run: PYTHONPATH=src python -c "import sys, datashoal._native; assert not sys._is_gil_enabled()"
       - run: python -X gil=0 -S tests/run_free_threaded.py
