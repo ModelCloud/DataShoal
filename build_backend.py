@@ -8,6 +8,7 @@ import os
 import platform
 import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -69,18 +70,23 @@ def wheel_tag():
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    tag = wheel_tag()
+    compiler = "cl" if os.name == "nt" else shlex.split(os.environ.get("CC") or sysconfig.get_config_var("CC") or "cc")[0]
+    pure = (sys.implementation.name != "cpython" or not shutil.which(compiler)
+            or not (Path(sysconfig.get_path("include")) / "Python.h").exists()
+            or (config_settings or {}).get("pure-python") == "true")
+    tag = "py3-none-any" if pure else wheel_tag()
     filename = f"{DIST}-{tag}.whl"
     info = f"{DIST}.dist-info"
     files = {
         path.relative_to(ROOT / "src").as_posix(): path.read_bytes()
         for path in sorted((ROOT / "src").rglob("*.py"))
     }
-    with tempfile.TemporaryDirectory() as directory:
-        extension = build_native(directory)
-        files["datashoal/" + extension.name] = extension.read_bytes()
+    if not pure:
+        with tempfile.TemporaryDirectory() as directory:
+            extension = build_native(directory)
+            files["datashoal/" + extension.name] = extension.read_bytes()
     files[f"{info}/METADATA"] = _metadata()
-    files[f"{info}/WHEEL"] = f"Wheel-Version: 1.0\nGenerator: datashoal\nRoot-Is-Purelib: false\nTag: {tag}\n".encode()
+    files[f"{info}/WHEEL"] = f"Wheel-Version: 1.0\nGenerator: datashoal\nRoot-Is-Purelib: {str(pure).lower()}\nTag: {tag}\n".encode()
     record = io.StringIO(newline="")
     writer = csv.writer(record)
     for name, data in files.items():
@@ -97,7 +103,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 def build_sdist(sdist_directory, config_settings=None):
     filename = f"{DIST}.tar.gz"
     paths = [ROOT / name for name in ("pyproject.toml", "README.md", "build_backend.py")]
-    paths.append(ROOT / "native/codec.c")
+    paths.extend([ROOT / "native/codec.c", ROOT / "native/parquet.h"])
     paths.extend(sorted((ROOT / "src").rglob("*.py")))
     paths.extend(sorted((ROOT / "tests").rglob("*.py")))
     with tarfile.open(Path(sdist_directory) / filename, "w:gz") as archive:

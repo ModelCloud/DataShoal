@@ -232,7 +232,14 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
     return NULL;
 }
 
-static PyMethodDef methods[] = {{"keyed", keyed, METH_VARARGS, NULL},
+#include "parquet.h"
+
+static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NULL},
+                                {"encode_levels", pq_encode_levels, METH_VARARGS, NULL},
+                                {"pack_arrays", pq_pack_arrays, METH_VARARGS, NULL},
+                                {"unpack_bits", pq_unpack_bits, METH_VARARGS, NULL},
+                                {"snappy", pq_snappy, METH_VARARGS, NULL},
+                                {"keyed", keyed, METH_VARARGS, NULL},
                                 {"boundary", boundary, METH_VARARGS, NULL},
                                 {"lz4", lz4, METH_VARARGS, NULL},
                                 {NULL, NULL, 0, NULL}};

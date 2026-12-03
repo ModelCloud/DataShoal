@@ -172,7 +172,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
 
     offline = hub._offline(local_only)
     readers = dict(readers or {})
-    formats = {"json": {".json", ".jsonl"}, "csv": {".csv"}, "text": {".txt"}}
+    formats = {"arrow": {".arrow"}, "parquet": {".parquet"}, "json": {".json", ".jsonl"}, "csv": {".csv"}, "text": {".txt"}}
     for extension in readers:
         formats.setdefault(extension.lstrip("."), set()).add(extension)
     prefix = re.fullmatch(r"([^\[\]]+)\[:(\d+)(%?)\]", split or "")

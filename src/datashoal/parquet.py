@@ -1,0 +1,482 @@
+"""Parquet row streams and atomic writers for calibration records."""
+
+import io
+import struct
+import zlib
+from dataclasses import dataclass
+from itertools import islice
+from pathlib import Path
+
+from . import _compact as thrift
+from . import _parquet_codec as codec
+from .dataset import Dataset
+from .hub import _atomic
+
+
+@dataclass
+class Node:
+    name: str
+    repetition: int
+    physical: int | None
+    annotation: str
+    children: tuple = ()
+    width: int = 0
+
+
+def _schema(entries):
+    items = iter(entries)
+
+    def branch(depth):
+        if depth > 32:
+            raise ValueError("Parquet schema nested too deeply")
+        entry = next(items, None)
+        if entry is None:
+            raise ValueError("Incomplete Parquet schema")
+        logical = entry.get(10, {})
+        converted = entry.get(6)
+        annotation = ""
+        if 1 in logical or converted == 0:
+            annotation = "string"
+        elif 3 in logical or converted == 3:
+            annotation = "list"
+        elif 10 in logical:
+            annotation = "" if logical[10][2] else "unsigned"
+        elif converted in range(11, 15):
+            annotation = "unsigned"
+        elif 11 in logical:
+            annotation = "null"
+        elif logical or converted is not None and converted not in range(15, 19):
+            annotation = f"unsupported:{list(logical)}/{converted}"
+        children = tuple(branch(depth + 1) for _ in range(entry.get(5, 0)))
+        node = Node(entry[4].decode(), entry.get(3, 0), entry.get(1), annotation, children, entry.get(2, 0))
+        if node.repetition not in (0, 1, 2) or len({n.name for n in children}) != len(children):
+            raise ValueError("Invalid Parquet schema")
+        if (node.physical is None) != bool(children):
+            raise ValueError("Invalid Parquet group or leaf")
+        if annotation == "list" and (len(children) != 1 or children[0].repetition != 2):
+            raise ValueError("Invalid Parquet LIST")
+        return node
+
+    root = branch(0)
+    if next(items, None) is not None or not root.children:
+        raise ValueError("Invalid Parquet schema root")
+    return root
+
+
+def _paths(node, prefix=()):
+    for child in node.children:
+        path = (*prefix, child)
+        if child.children:
+            yield from _paths(child, path)
+        else:
+            yield path
+
+
+_NUMBERS = {1: "i", 2: "q", 4: "f", 5: "d"}
+
+
+def _plain(data, count, node):
+    kind = node.physical
+    if kind == 6:
+        return codec.byte_arrays(data, count, node.annotation == "string")
+    if kind == 0 and len(data) == (count + 7) // 8:
+        return list(map(bool, codec.unpack_bits(data, 1, count)))
+    if kind in _NUMBERS:
+        fmt = _NUMBERS[kind]
+        if node.annotation == "unsigned":
+            fmt = fmt.upper()
+        if len(data) == count * struct.calcsize("<" + fmt):
+            return struct.unpack(f"<{count}{fmt}", data)
+    if kind == 7 and node.width > 0 and len(data) == count * node.width:
+        return [data[i : i + node.width] for i in range(0, len(data), node.width)]
+    raise ValueError(f"Invalid or unsupported Parquet PLAIN type {kind}")
+
+
+def _decompress(data, compression, size):
+    if not 0 <= size <= 256 << 20:
+        raise ValueError("Invalid Parquet page size")
+    if compression == 1:
+        return codec.snappy(data, size)
+    if compression == 2:
+        decoder = zlib.decompressobj(31)
+        data = decoder.decompress(data, size + 1)
+        if not decoder.eof or decoder.unused_data:
+            raise ValueError("Invalid gzip page")
+    elif compression == 6:
+        try:
+            from compression import zstd
+        except ImportError as exc:
+            raise ValueError("Zstandard Parquet requires CPython 3.14+ with compression.zstd") from exc
+        decoder = zstd.ZstdDecompressor()
+        data = decoder.decompress(data, size + 1)
+        if not decoder.eof or decoder.unused_data:
+            raise ValueError("Invalid Zstandard page")
+    elif compression != 0:
+        raise ValueError(f"Unsupported Parquet compression {compression}")
+    if len(data) != size:
+        raise ValueError("Parquet page size mismatch")
+    return data
+
+
+def _levels(stream, maximum, count, length):
+    if not maximum:
+        if length:
+            raise ValueError("Unexpected Parquet levels")
+        return [0] * count
+    if length is None:
+        length = int.from_bytes(thrift.exact(stream, 4), "little")
+    levels = codec.hybrid(thrift.exact(stream, length), maximum.bit_length(), count)
+    if max(levels, default=0) > maximum:
+        raise ValueError("Invalid Parquet level")
+    return levels
+
+
+def _pages(file, meta, path, footer):
+    maxdef = sum(n.repetition != 0 for n in path)
+    maxrep = sum(n.repetition == 2 for n in path)
+    pos = meta.get(11, meta[9])
+    end = pos + meta[7]
+    if pos < 4 or not pos <= end <= footer:
+        raise ValueError("Invalid Parquet column extent")
+    remaining = meta[5]
+    dictionary = None
+    while pos < end:
+        file.seek(pos)
+        head = thrift.fields(file)
+        page, size, packed = head[1], head[2], head[3]
+        if not 0 <= packed <= min(256 << 20, end - file.tell()) or not 0 <= size <= 256 << 20:
+            raise ValueError("Invalid Parquet page extent")
+        data = thrift.exact(file, packed)
+        pos = file.tell()
+        if 4 in head and zlib.crc32(data) != head[4] & 0xFFFFFFFF:
+            raise ValueError("Parquet page CRC mismatch")
+        if page == 1:  # INDEX_PAGE
+            continue
+        if page == 2:
+            count = head[7][1]
+            if dictionary is not None or head[7][2] not in (0, 2) or not 0 <= count <= 1 << 24:
+                raise ValueError("Invalid Parquet dictionary")
+            dictionary = _plain(_decompress(data, meta[4], size), count, path[-1])
+            continue
+        if page not in (0, 3):
+            raise ValueError(f"Unsupported Parquet page {page}")
+        v2 = page == 3
+        info = head[8 if v2 else 5]
+        count = info[1]
+        if not 0 <= count <= min(remaining, 1 << 24):
+            raise ValueError("Invalid Parquet page value count")
+        remaining -= count
+        stream = io.BytesIO(data if v2 else _decompress(data, meta[4], size))
+        if not v2 and ((maxrep and info[4] != 3) or (maxdef and info[3] != 3)):
+            raise ValueError("Unsupported Parquet level encoding")
+        reps = _levels(stream, maxrep, count, info[6] if v2 else None)
+        defs = _levels(stream, maxdef, count, info[5] if v2 else None)
+        payload = stream.read()
+        if v2:
+            payload = _decompress(payload, meta[4] if info.get(7, True) else 0, size - info[5] - info[6])
+        encoding = info[4 if v2 else 2]
+        present = defs.count(maxdef)
+        if encoding == 0:
+            values = _plain(payload, present, path[-1])
+        elif encoding in (2, 8) and dictionary is not None:
+            if not payload and not present:
+                values = ()
+            else:
+                if not payload:
+                    raise ValueError("Missing Parquet dictionary bit width")
+                indices = codec.hybrid(payload[1:], payload[0], present)
+                if max(indices, default=-1) >= len(dictionary):
+                    raise ValueError("Invalid Parquet dictionary index")
+                values = (dictionary[i] for i in indices)
+        elif encoding == 3 and path[-1].physical == 0:
+            if len(payload) < 4 or int.from_bytes(payload[:4], "little") != len(payload) - 4:
+                raise ValueError("Invalid RLE boolean payload")
+            values = map(bool, codec.hybrid(payload[4:], 1, present))
+        else:
+            raise ValueError(f"Unsupported Parquet page encoding {encoding}")
+        it = iter(values)
+        for rep, definition in zip(reps, defs):
+            yield rep, definition, next(it) if definition == maxdef else None
+    if remaining:
+        raise ValueError("Incomplete Parquet column")
+
+
+def _leaf_rows(events):
+    """Group repetition events by row; indexes identify shared list elements across leaves."""
+    row = []
+    for rep, definition, value in events:
+        if rep == 0 and row:
+            yield row
+            row = []
+        if rep and not row:
+            raise ValueError("Repeated value without a preceding row")
+        row.append((rep, definition, value))
+    if row:
+        yield row
+
+
+def _insert(row, path, events):
+    indexes = [0] * sum(n.repetition == 2 for n in path)
+    for rep, definition, value in events:
+        if rep:
+            indexes[rep - 1] += 1
+            indexes[rep:] = [0] * (len(indexes) - rep)
+        obj = row
+        depth = 0
+        for node in path:
+            name = node.name
+            if node.repetition == 2:
+                items = obj.setdefault(name, [])
+                if not definition:
+                    break
+                index = indexes[depth]
+                depth += 1
+                if index == len(items):
+                    items.append({} if node.children else value)
+                if not node.children:
+                    break
+                obj = items[index]
+                definition -= 1
+            else:
+                if node.repetition == 1:
+                    if not definition:
+                        obj[name] = None
+                        break
+                    definition -= 1
+                if not node.children:
+                    obj[name] = value
+                    break
+                obj = obj.setdefault(name, {})
+
+
+def _normalize(node, data):
+    if data is None or not node.children:
+        return data
+    if node.annotation == "list":
+        (child,) = node.children
+        items = data[child.name]
+        if len(child.children) == 1 and child.name not in ("array", node.name + "_tuple"):
+            (element,) = child.children
+            return [_normalize(element, item[element.name]) for item in items]
+        return [_normalize(child, item) for item in items]
+    for child in node.children:
+        if child.children:
+            value = data[child.name]
+            data[child.name] = (
+                [_normalize(child, item) for item in value]
+                if child.repetition == 2
+                else _normalize(child, value)
+            )
+    return data
+
+
+def _rows(path, columns):
+    with Path(path).open("rb") as file:
+        if thrift.exact(file, 4) != b"PAR1":
+            raise ValueError("Invalid Parquet magic")
+        if file.seek(0, 2) < 12:
+            raise ValueError("Truncated Parquet file")
+        file.seek(-8, 2)
+        size, magic = struct.unpack("<I4s", thrift.exact(file, 8))
+        footer = file.tell() - 8 - size
+        if magic != b"PAR1" or footer < 4 or size > 64 << 20:
+            raise ValueError("Invalid Parquet footer")
+        file.seek(footer)
+        metadata = thrift.fields(io.BytesIO(thrift.exact(file, size)))
+        root = _schema(metadata[2])
+        names = [n.name for n in root.children]
+        selected = names if columns is None else columns
+        if set(selected) - set(names):
+            raise ValueError("Unknown projected Parquet column")
+        leaves = list(_paths(root))
+        groups = metadata[4]
+        if sum(g[3] for g in groups) != metadata[3]:
+            raise ValueError("Parquet row count mismatch")
+        for group in groups:
+            streams = []
+            for leaf, chunk in zip(leaves, group[1], strict=True):
+                if leaf[0].name not in selected:
+                    continue
+                for node in leaf:
+                    if node.annotation.startswith("unsupported:"):
+                        raise ValueError(
+                            f"Unsupported Parquet logical type in {node.name}: {node.annotation[12:]}"
+                        )
+                meta = chunk[3]
+                if chunk.get(1) or meta[1] != leaf[-1].physical or meta[3] != [n.name.encode() for n in leaf]:
+                    raise ValueError("Invalid or external Parquet column")
+                events = _pages(file, meta, leaf, footer)
+                flat = len(leaf) == 1 and leaf[0].repetition != 2
+                streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events)))
+            nested = [n for n in root.children if n.name in selected and n.children]
+            sentinel = object()
+            for _ in range(group[3]):
+                row = {}
+                for leaf, flat, stream in streams:
+                    value = next(stream, sentinel)
+                    if value is sentinel:
+                        raise ValueError("Short Parquet column")
+                    if flat:
+                        row[leaf[0].name] = value
+                    else:
+                        _insert(row, leaf, value)
+                for node in nested:
+                    row[node.name] = _normalize(node, row[node.name])
+                yield {name: row[name] for name in selected}
+            if any(next(stream, sentinel) is not sentinel for _, _, stream in streams):
+                raise ValueError("Long Parquet column")
+
+
+def read_parquet(path, *, columns=None):
+    """Return a repeatable row stream, optionally projecting top-level columns."""
+    if isinstance(columns, str):
+        raise TypeError("columns must be a sequence of column names")
+    selected = tuple(columns) if columns is not None else None
+    return Dataset(lambda: _rows(path, selected))
+
+
+_TYPES = {"bool": 0, "int32": 1, "int64": 2, "float32": 4, "float64": 5, "binary": 6, "string": 6}
+
+
+def _writer_node(name, spec):
+    if not isinstance(name, str) or not name:
+        raise ValueError("Parquet field names must be nonempty strings")
+    if isinstance(spec, list) and len(spec) == 1:
+        wrapper = Node("list", 2, None, "", (_writer_node("element", spec[0]),))
+        return Node(name, 1, None, "list", (wrapper,))
+    if isinstance(spec, dict) and spec:
+        return Node(name, 1, None, "", tuple(_writer_node(k, v) for k, v in spec.items()))
+    if isinstance(spec, str) and spec in _TYPES:
+        return Node(name, 1, _TYPES[spec], "string" if spec == "string" else "")
+    raise ValueError(f"Unsupported Parquet field {name!r}: {spec!r}")
+
+
+def _schema_entries(node, root=False):
+    from ._compact import BINARY, I32
+
+    fields = []
+    if node.physical is not None:
+        fields.append((1, I32, node.physical))
+    if not root:
+        fields.append((3, I32, node.repetition))
+    fields.append((4, BINARY, node.name.encode()))
+    if node.children:
+        fields.append((5, I32, len(node.children)))
+    if node.annotation:
+        fields.append((6, I32, {"string": 0, "list": 3}[node.annotation]))
+    yield fields
+    for child in node.children:
+        yield from _schema_entries(child)
+
+
+def _physical(node, value):
+    if value is None or not node.children:
+        return value
+    if node.annotation == "list":
+        if not isinstance(value, (tuple, list)):
+            raise TypeError(f"Expected a list for {node.name}")
+        element = node.children[0].children[0]
+        return {"list": [{"element": _physical(element, item)} for item in value]}
+    if not isinstance(value, dict) or value.keys() - {n.name for n in node.children}:
+        raise ValueError(f"Unexpected fields in {node.name}")
+    return {child.name: _physical(child, value.get(child.name)) for child in node.children}
+
+
+def _events(row, path, pos=0, definition=0, repetition=0, depth=0):
+    node = path[pos]
+    value = row[node.name]
+    repeated = node.repetition == 2
+    if value is None or (repeated and not value):
+        yield repetition, definition, None
+        return
+    definition += node.repetition != 0
+    for i, item in enumerate(value if repeated else (value,)):
+        level = depth + 1 if i else repetition
+        if node.children:
+            yield from _events(item, path, pos + 1, definition, level, depth + repeated)
+        else:
+            yield level, definition, item
+
+
+def _write_column(file, rows, path, compression):
+    from ._compact import BINARY, I32, I64, LIST, STRUCT
+    import gzip
+
+    reps, defs, values = zip(*(event for row in rows for event in _events(row, path)))
+    data = bytearray()
+    for levels, maximum in (
+        (reps, sum(n.repetition == 2 for n in path)),
+        (defs, sum(n.repetition != 0 for n in path)),
+    ):
+        if maximum:
+            encoded = codec.encode_levels(levels, maximum.bit_length())
+            data.extend(struct.pack("<I", len(encoded)))
+            data.extend(encoded)
+    present = tuple(v for v in values if v is not None)
+    leaf = path[-1]
+    if leaf.physical == 6:
+        data.extend(codec.pack_arrays(present, leaf.annotation == "string"))
+    elif leaf.physical == 0:
+        if any(type(v) is not bool for v in present):
+            raise TypeError(f"Expected booleans for {leaf.name}")
+        for start in range(0, len(present), 8):
+            data.append(sum(v << i for i, v in enumerate(present[start : start + 8])))
+    else:
+        data.extend(struct.pack(f"<{len(present)}{_NUMBERS[leaf.physical]}", *present))
+    if len(data) > 256 << 20 or len(values) > 16 << 20:
+        raise ValueError("Parquet page too large, reduce row_group_size")
+    payload = gzip.compress(data, mtime=0) if compression else data
+    page = [(1, I32, len(values)), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
+    header = thrift.encode([(1, I32, 0), (2, I32, len(data)), (3, I32, len(payload)), (5, STRUCT, page)])
+    offset = file.tell()
+    file.write(header)
+    file.write(payload)
+    size = len(header) + len(data)
+    meta = [
+        (1, I32, leaf.physical),
+        (2, LIST, (I32, [0, 3])),
+        (3, LIST, (BINARY, [n.name.encode() for n in path])),
+        (4, I32, compression),
+        (5, I64, len(values)),
+        (6, I64, size),
+        (7, I64, len(header) + len(payload)),
+        (9, I64, offset),
+    ]
+    return [(2, I64, offset), (3, STRUCT, meta)], size
+
+
+def write_parquet(path, rows, *, schema, row_group_size=1024, compression="none"):
+    """Atomically write row groups using an explicit mapping of names to types."""
+    from ._compact import BINARY, I32, I64, LIST, STRUCT
+
+    if (
+        not isinstance(schema, dict)
+        or not schema
+        or row_group_size <= 0
+        or compression not in ("none", "gzip")
+    ):
+        raise ValueError("Expected a nonempty schema, positive row_group_size and none/gzip compression")
+    root = _writer_node("schema", schema)
+    leaves = tuple(_paths(root))
+    iterator = iter(rows)
+    groups = []
+    total = 0
+    with _atomic(Path(path)) as file:
+        file.write(b"PAR1")
+        while batch := [_physical(root, row) for row in islice(iterator, row_group_size)]:
+            chunks, sizes = zip(
+                *(_write_column(file, batch, leaf, 2 if compression == "gzip" else 0) for leaf in leaves)
+            )
+            groups.append([(1, LIST, (STRUCT, chunks)), (2, I64, sum(sizes)), (3, I64, len(batch))])
+            total += len(batch)
+        footer = thrift.encode(
+            [
+                (1, I32, 1),
+                (2, LIST, (STRUCT, list(_schema_entries(root, True)))),
+                (3, I64, total),
+                (4, LIST, (STRUCT, groups)),
+                (6, BINARY, b"DataShoal"),
+            ]
+        )
+        file.write(footer)
+        file.write(struct.pack("<I4s", len(footer), b"PAR1"))

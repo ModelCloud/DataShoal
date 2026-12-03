@@ -189,14 +189,22 @@ def read(*paths: str | Path, readers=None) -> Dataset:
     for value in paths:
         path = Path(value)
         kind = _suffix(path)
-        if kind not in {".json", ".jsonl", ".csv", ".txt"} and kind not in readers:
-            raise ValueError(f"{path}: expected a supported dataset shard (.json, .jsonl, .csv or .txt), optionally with .gz or .zst")
+        if kind in {".arrow", ".parquet"} and path.suffix.lower() != kind:
+            raise ValueError(f"{path}: binary shards must use their own internal compression")
+        if kind not in {".arrow", ".parquet", ".json", ".jsonl", ".csv", ".txt"} and kind not in readers:
+            raise ValueError(f"{path}: expected a supported dataset shard (.arrow, .parquet, .json, .jsonl, .csv or .txt)")
         shards.append((path, kind))
 
     def rows() -> Iterator[Row]:
         for path, kind in shards:
             if kind in readers:
                 yield from readers[kind](path)
+            elif kind == ".parquet":
+                from .parquet import read_parquet
+                yield from read_parquet(path)
+            elif kind == ".arrow":
+                from .arrow import read_arrow_ipc
+                yield from read_arrow_ipc(path)
             else:
                 yield from _read_shard(path, kind)
 

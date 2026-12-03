@@ -30,14 +30,14 @@ def _cached_split(repo, split, config, commit, token, force):
     if listing.get("format_version") != 1:
         return None
     groups = {}
-    pattern = re.compile(re.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(jsonl|json|csv|txt)(?:\.(gz|zst))?$")
+    pattern = re.compile(re.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(parquet|jsonl|json|csv|txt)(?:\.(gz|zst))?$")
     for name, meta in listing["files"].items():
         path = Path(hub._relative(name))
         match = pattern.fullmatch(path.name)
         directories = {config, f"{config}/data", f"data/{config}"}
         if config == "default":
             directories.update({".", "data"})
-        if not match or path.parent.as_posix() not in directories:
+        if not match or path.parent.as_posix() not in directories or (match[3] == "parquet" and match[4]):
             continue
         key = (path.parent, match[2], match[3], match[4])
         local = root / "snapshots" / commit / path

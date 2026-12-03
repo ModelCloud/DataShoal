@@ -2,7 +2,9 @@
 
 from . import hf_compat
 from .api import DownloadConfig, load, upload
+from .arrow import read_arrow_ipc
 from .dataset import Dataset, read
 from .hub import download
+from .parquet import read_parquet, write_parquet
 
-__all__ = ["DownloadConfig", "load", "upload", "Dataset", "download", "read", "hf_compat"]
+__all__ = ["DownloadConfig", "load", "upload", "Dataset", "download", "read", "hf_compat", "read_parquet", "write_parquet", "read_arrow_ipc"]

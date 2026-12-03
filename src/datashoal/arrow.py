@@ -1,0 +1,204 @@
+"""Read uncompressed Arrow IPC stream fixtures with text and token columns."""
+
+import os
+import struct
+from bisect import bisect_left
+from pathlib import Path
+
+from ._compact import exact
+from .dataset import Dataset
+
+
+class _Table:
+    def __init__(self, data, pos):
+        self.data = data
+        self.pos = pos
+        self.vtable = pos - self.number("i", pos)
+        self.size = self.number("H", self.vtable)
+
+    def number(self, fmt, pos):
+        if pos < 0 or pos + struct.calcsize("<" + fmt) > len(self.data):
+            raise ValueError("Invalid Arrow metadata offset")
+        return struct.unpack_from("<" + fmt, self.data, pos)[0]
+
+    def field(self, slot):
+        off = 4 + 2 * slot
+        if off + 2 <= self.size:
+            relative = self.number("H", self.vtable + off)
+            if relative:
+                return self.pos + relative
+        return None
+
+    def scalar(self, slot, fmt):
+        pos = self.field(slot)
+        return self.number(fmt, pos) if pos is not None else 0
+
+    def target(self, slot):
+        pos = self.field(slot)
+        if pos is None:
+            raise ValueError("Missing Arrow metadata field")
+        return pos + self.number("I", pos)
+
+    def child(self, slot):
+        return _Table(self.data, self.target(slot))
+
+    def vector(self, slot, width):
+        pos = self.target(slot)
+        count = self.number("I", pos)
+        start = pos + 4
+        if count * width > len(self.data) - start:
+            raise ValueError("Invalid Arrow vector")
+        return self.data[start : start + count * width]
+
+    def children(self, slot):
+        if self.field(slot) is None:
+            return []
+        start = self.target(slot) + 4
+        return [
+            _Table(self.data, start + i * 4 + off)
+            for i, (off,) in enumerate(struct.iter_unpack("<I", self.vector(slot, 4)))
+        ]
+
+
+def _field(table, depth=0):
+    if depth > 32 or table.field(4) is not None:
+        raise ValueError("Unsupported nested or dictionary Arrow schema")
+    kind = table.scalar(2, "B")
+    fmt = ""
+    if kind == 2:
+        integer = table.child(3)
+        fmt = {8: "b", 16: "h", 32: "i", 64: "q"}[integer.scalar(0, "i")]
+        if not integer.scalar(1, "B"):
+            fmt = fmt.upper()
+    elif kind not in (4, 5, 12, 19, 20, 21):
+        raise ValueError(f"Unsupported Arrow IPC fixture field type {kind}")
+    return (table.vector(0, 1).decode(), kind, fmt, [_field(c, depth + 1) for c in table.children(5)])
+
+
+def _array(field, nodes, buffers, body, decode):
+    _, kind, fmt, children = field
+    count, nulls = next(nodes)
+    if not 0 <= nulls <= count <= (1 << 26):
+        raise ValueError("Invalid Arrow field length")
+
+    def buffer():
+        offset, length = next(buffers)
+        if offset < 0 or length < 0 or offset + length > len(body):
+            raise ValueError("Invalid Arrow buffer")
+        return body[offset : offset + length]
+
+    valid = buffer()
+    if nulls and len(valid) < (count + 7) // 8:
+        raise ValueError("Missing Arrow validity bits")
+    data = buffer()
+    if kind == 2:
+        if len(data) != struct.calcsize("<" + fmt) * count:
+            raise ValueError("Invalid Arrow integer buffer")
+        values = [v for (v,) in struct.iter_unpack("<" + fmt, data)] if decode else None
+    else:
+        if kind in (12, 21):
+            (child,) = children
+            payload, limit = _array(child, nodes, buffers, body, decode)
+        else:
+            payload = buffer()
+            limit = len(payload)
+        width = 8 if kind in (19, 20, 21) else 4
+        if len(data) != width * (count + 1):
+            raise ValueError("Invalid Arrow offset buffer")
+        values = None
+        if decode:
+            offsets = [v for (v,) in struct.iter_unpack("<q" if width == 8 else "<i", data)]
+            if offsets[0] < 0 or offsets[-1] > limit or any(a > b for a, b in zip(offsets, offsets[1:])):
+                raise ValueError("Invalid Arrow offsets")
+            values = [payload[a:b] for a, b in zip(offsets, offsets[1:])]
+            if kind not in (12, 21):
+                values = [bytes(v).decode() if kind in (5, 20) else bytes(v) for v in values]
+    if decode and nulls:
+        for i in range(count):
+            if not valid[i // 8] & (1 << (i % 8)):
+                values[i] = None
+    return values, count
+
+
+def _batches(path, columns, *, wanted=None):
+    start = 0
+    fields = None
+    with Path(path).open("rb") as stream:
+        end = os.fstat(stream.fileno()).st_size
+        while prefix := stream.read(4):
+            size = int.from_bytes(exact(stream, 4) if prefix == b"\xff" * 4 else prefix, "little")
+            if len(prefix) != 4 or size > 16 << 20:
+                raise ValueError("Invalid Arrow stream frame")
+            if size == 0:
+                return
+            data = exact(stream, size)
+            message = _Table(data, struct.unpack_from("<I", data)[0])
+            kind = message.scalar(1, "B")
+            header = message.child(2)
+            length = message.scalar(3, "q")
+            if not 0 <= length <= 256 << 20:
+                raise ValueError("Invalid Arrow batch size")
+            if length > end - stream.tell():
+                raise ValueError("Truncated Arrow batch body")
+            if kind == 1 and fields is None:
+                stream.seek(length, 1)
+                fields = [_field(f) for f in header.children(1)]
+                if columns is not None and set(columns) - {f[0] for f in fields}:
+                    raise ValueError("Unknown Arrow IPC column")
+            elif kind == 3 and fields is not None and header.field(3) is None:
+                count = header.scalar(0, "q")
+                if not 0 <= count <= (1 << 26):
+                    raise ValueError("Invalid Arrow batch row count")
+                first = bisect_left(wanted, start) if wanted is not None else None
+                start += count
+                if columns == () or (first is not None and (first == len(wanted) or wanted[first] >= start)):
+                    stream.seek(length, 1)
+                    yield count, {}
+                    continue
+                body = memoryview(exact(stream, length))
+                nodes = struct.iter_unpack("<qq", header.vector(1, 16))
+                buffers = struct.iter_unpack("<qq", header.vector(2, 16))
+                selected = {}
+                for field in fields:
+                    decode = columns is None or field[0] in columns
+                    values, n = _array(field, nodes, buffers, body, decode)
+                    if n != count:
+                        raise ValueError("Arrow record batch length mismatch")
+                    if decode:
+                        selected[field[0]] = values
+                yield count, selected
+            else:
+                raise ValueError("Expected an uncompressed Arrow IPC schema or record batch")
+
+
+def read_arrow_ipc(path, *, columns=None):
+    """Read text, binary, integer and list columns from a saved HF stream."""
+    selected = None if columns is None else tuple(columns)
+
+    def rows():
+        for count, batch in _batches(path, selected):
+            for i in range(count):
+                yield {k: v[i] for k, v in batch.items()}
+
+    return Dataset(rows)
+
+
+def sample_arrow_ipc(paths, count, *, rng, columns=None):
+    """Sample rows in RNG order, reading bodies only for selected record batches."""
+    files = [(p, sum(n for n, _ in _batches(p, ()))) for p in paths]
+    total = sum(n for _, n in files)
+    order = rng.sample(range(total), min(count, total))
+    wanted = sorted(order)
+    found = {}
+    offset = 0
+    for path, length in files:
+        selected = wanted[bisect_left(wanted, offset) : bisect_left(wanted, offset + length)]
+        if selected:
+            local = [i - offset for i in selected]
+            start = 0
+            for n, batch in _batches(path, columns, wanted=local):
+                for i in local[bisect_left(local, start) : bisect_left(local, start + n)]:
+                    found[offset + i] = {name: values[i - start] for name, values in batch.items()}
+                start += n
+        offset += length
+    return [found[i] for i in order]

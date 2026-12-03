@@ -230,10 +230,41 @@ revision and uses the shared cache, with network access gated by
 
 For local directories, specify a split and optionally a configuration name.
 DataShoal finds ordered split shards and honors the file order in a saved HF
-split's `state.json`. A caller with its own Parquet or Arrow decoder can pass
-`readers={".parquet": read_parquet_rows}` to `read()` or
+split's `state.json`. Saved, uncompressed Arrow IPC streams with text, binary,
+integer or list fields can also be read directly. For a custom format, pass
+`readers={".custom": read_custom_rows}` to `read()` or
 `hf_compat.load_dataset()`. Each callback receives a local path and yields
 row dictionaries. Each pass opens a fresh reader.
+
+### Parquet
+
+`read()`, `load(..., type="dataset")` and `hf_compat.load_dataset("parquet", ...)`
+accept Parquet shards. Use `read_parquet` to read only selected top-level columns.
+
+```python
+from datashoal import read_parquet, write_parquet
+
+write_parquet("train.parquet", [{"text": "hello", "input_ids": [42]}],
+              schema={"text": "string", "input_ids": ["int32"]})
+rows = read_parquet("train.parquet", columns=["input_ids"])
+```
+
+The writer requires an explicit schema. Fields can be nullable booleans,
+int32/int64, float32/float64, binary, strings, lists or structs. Spell
+booleans as `"bool"`, lists as `[element_type]`, and structs as field
+dictionaries. It writes PLAIN data pages, groups 1,024 rows by default,
+and atomically replaces the destination after writing the footer. Set
+`row_group_size=` to tune memory usage and `compression="gzip"` to compress.
+
+The reader supports V1 and V2 pages with PLAIN and dictionary values,
+RLE booleans, nested lists and structs, and uncompressed, Snappy or gzip
+pages. Zstandard pages require Python 3.14+ with `compression.zstd`.
+Other encodings and logical types, including decimals and timestamps, can
+raise an unsupported-format error. DataShoal implements the
+[Apache Parquet format](https://parquet.apache.org/docs/file-format/) directly.
+CPython wheels accelerate Snappy, bit packing, and byte-array encoding and
+decoding. Source installs can use the Python fallback when the compiler or
+CPython headers are unavailable.
 
 ## Releases
 
