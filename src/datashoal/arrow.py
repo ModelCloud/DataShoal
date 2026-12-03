@@ -2,10 +2,9 @@
 
 """Read uncompressed Arrow IPC stream fixtures with text and token columns."""
 
-import os
 import struct
 from bisect import bisect_left
-from pathlib import Path
+from ._mapped import mapped_file
 
 from ._compact import exact
 from .dataset import Dataset
@@ -125,8 +124,8 @@ def _array(field, nodes, buffers, body, decode):
 def _batches(path, columns, *, wanted=None):
     start = 0
     fields = None
-    with Path(path).open("rb") as stream:
-        end = os.fstat(stream.fileno()).st_size
+    with mapped_file(path) as stream:
+        end = stream.source.size
         while prefix := stream.read(4):
             size = int.from_bytes(exact(stream, 4) if prefix == b"\xff" * 4 else prefix, "little")
             if len(prefix) != 4 or size > 16 << 20:
@@ -168,6 +167,7 @@ def _batches(path, columns, *, wanted=None):
                         raise ValueError("Arrow record batch length mismatch")
                     if decode:
                         selected[field[0]] = values
+                del body
                 yield count, selected
             else:
                 raise ValueError("Expected an uncompressed Arrow IPC schema or record batch")

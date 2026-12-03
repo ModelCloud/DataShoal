@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
+
+"""Optional, lazily imported framework bridge for dense checkpoint tensors."""
+
+import sys
+
+try:
+    import torch
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
+    raise ImportError("Install torch to use DataShoal's PyTorch tensor adapter") from exc
+
+
+_DTYPE_NAMES = {
+    "BOOL": "bool",
+    "I8": "int8",
+    "I16": "int16",
+    "I32": "int32",
+    "I64": "int64",
+    "U8": "uint8",
+    "U16": "uint16",
+    "U32": "uint32",
+    "U64": "uint64",
+    "F16": "float16",
+    "BF16": "bfloat16",
+    "F32": "float32",
+    "F64": "float64",
+    "C64": "complex64",
+    "F8_E4M3": "float8_e4m3fn",
+    "F8_E5M2": "float8_e5m2",
+    "F8_E8M0": "float8_e8m0fnu",
+    "F8_E4M3FNUZ": "float8_e4m3fnuz",
+    "F8_E5M2FNUZ": "float8_e5m2fnuz",
+}
+_DTYPES = {wire: getattr(torch, name) for wire, name in _DTYPE_NAMES.items() if hasattr(torch, name)}
+_WIRE = {dtype: name for name, dtype in _DTYPES.items()}
+
+
+def describe_tensor(tensor):
+    if sys.byteorder != "little":
+        raise ValueError("The PyTorch adapter requires a little-endian host")
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError("Expected a TensorData buffer or a dense PyTorch tensor")
+    if tensor.layout != torch.strided or tensor.device.type == "meta" or tensor.dtype not in _WIRE:
+        raise ValueError("Unsupported PyTorch tensor dtype, layout, or device")
+    return _WIRE[tensor.dtype], tuple(tensor.shape)
+
+
+def write_tensor(file, tensor, nbytes, limits):
+    # PyTorch exposes no Python buffer for Tensor. Copy through a bounded, writable
+    # CPU byte buffer via its public API, without NumPy or raw pointer access.
+    if tensor.numel() * tensor.element_size() != nbytes:
+        raise ValueError("PyTorch tensor changed size during serialization")
+    if nbytes > limits.max_materialized_bytes and (
+        not tensor.is_contiguous() or tensor.is_conj() or tensor.is_neg()
+    ):
+        raise ValueError("Copying this PyTorch tensor exceeds max_materialized_bytes")
+    src = tensor.detach().resolve_conj().resolve_neg().contiguous().reshape(-1).view(torch.uint8)
+    if src.numel() != nbytes:
+        raise ValueError("PyTorch tensor changed size during serialization")
+    if not src.numel():
+        return
+    scratch = bytearray(min(8 << 20, limits.max_chunk_bytes, src.numel()))
+    dest = torch.frombuffer(scratch, dtype=torch.uint8)
+    view = memoryview(scratch)
+    for start in range(0, src.numel(), len(scratch)):
+        part = src[start : start + len(scratch)]
+        dest[: part.numel()].copy_(part)
+        file.write(view[: part.numel()])
+
+
+def load_tensor(archive, name, device):
+    if sys.byteorder != "little":
+        raise ValueError("The PyTorch adapter requires a little-endian host")
+    info = archive.tensors[name]
+    if info.dtype not in _DTYPES:
+        raise ValueError(f"PyTorch adapter does not support {info.dtype}. Use archive.read() for raw bytes.")
+    dtype = _DTYPES[info.dtype]
+    buf = archive._bytes(archive._offsets[name], info.nbytes, mutable=True)
+    if not buf:
+        return torch.empty(info.shape, device=device, dtype=dtype)
+    return torch.frombuffer(buf, dtype=dtype).reshape(info.shape).to(device)

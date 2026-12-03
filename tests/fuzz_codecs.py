@@ -1,0 +1,260 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
+
+"""Seeded, resource-limited differential tests for binary readers and writers (Linux/macOS)."""
+
+import argparse
+import base64
+import io
+import json
+import random
+import resource
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+
+def mutate(rng, payload):
+    data = bytearray(payload)
+    if not data:
+        return rng.randbytes(1)
+    pos = rng.randrange(len(data))
+    operation = rng.randrange(4)
+    if operation == 0:
+        del data[pos:]
+    elif operation == 1:
+        data[pos:pos] = rng.randbytes(rng.randrange(1, 9))
+    elif operation == 2:
+        data[pos] ^= 1 << rng.randrange(8)
+    else:
+        data[pos : pos + 4] = rng.choice([bytes(4), b"\xff" * 4])
+    return bytes(data)
+
+
+def outcome(fn):
+    try:
+        return True, fn()
+    except (ValueError, EOFError):
+        return False, None
+
+
+def check_case(rng, root, native, pool):
+    from datashoal import (
+        TensorData,
+        TensorLimits,
+        open_safetensors,
+        read_parquet,
+        write_parquet,
+        write_safetensors,
+    )
+    from datashoal import _compact, _jit, _parquet_codec
+
+    count = rng.randrange(1, 129)
+    bits = [rng.randrange(2) for _ in range(count)]
+    encoded = native.encode_levels(bits, 1)
+    assert native.binary_levels(encoded, count) == bytes(bits)
+    mutated = mutate(rng, encoded)
+    assert outcome(lambda: native.binary_levels(mutated, count)) == outcome(
+        lambda: bytes(_parquet_codec.hybrid(mutated, 1, count))
+    )
+
+    fields = _compact.encode([(1, _compact.BINARY, rng.randbytes(count)), (2, _compact.I64, count)])
+    raw = mutate(rng, fields)
+
+    def portable_fields():
+        stream = io.BytesIO(raw)
+        return _compact.fields(stream), stream.tell()
+
+    assert outcome(lambda: native.fields(raw)) == outcome(portable_fields)
+
+    # A complete literal gives both Snappy implementations a valid starting point.
+    payload = rng.randbytes(rng.randrange(1, 60))
+    snappy = bytes([len(payload), (len(payload) - 1) << 2]) + payload
+    assert native.snappy(snappy, len(payload)) == payload
+    block = mutate(rng, snappy)
+    fast = outcome(lambda: native.snappy(block, len(payload)))
+    with patch.object(_jit, "_module", None):
+        assert fast == outcome(lambda: _parquet_codec.snappy(block, len(payload)))
+
+    from datashoal.xet import _lz4
+
+    frame = (
+        bytes.fromhex("04224d18604082")
+        + ((1 << 31) + len(payload)).to_bytes(4, "little")
+        + payload
+        + bytes(4)
+    )
+    assert native.lz4(frame, len(payload)) == payload
+    damaged_frame = mutate(rng, frame)
+    fast = outcome(lambda: native.lz4(damaged_frame, len(payload)))
+    with patch.object(_jit, "_module", None):
+        assert fast == outcome(lambda: _lz4(damaged_frame, len(payload)))
+
+    path = root / "weights.safetensors"
+    limits = TensorLimits(
+        max_header_bytes=2048,
+        max_tensors=4,
+        max_rank=4,
+        max_materialized_bytes=512,
+        max_chunk_bytes=64,
+        max_file_bytes=4096,
+    )
+    weights = {f"w{i}": rng.randbytes(rng.randrange(120)) for i in range(rng.randrange(1, 5))}
+    specs = {k: TensorData("U8", (len(v),), v) for k, v in weights.items()}
+    write_safetensors(path, specs, limits=limits)
+    with open_safetensors(path, limits=limits) as archive:
+        assert dict(zip(weights, pool.map(archive.read, weights))) == weights
+        for key, value in weights.items():
+            assert b"".join(archive.chunks(key, size=rng.randrange(1, 65))) == value
+    data = path.read_bytes()
+    if rng.randrange(2):
+        path.write_bytes(mutate(rng, data))
+    else:
+        length = int.from_bytes(data[:8], "little")
+        entries = json.loads(data[8 : 8 + length])
+        entry = rng.choice(list(entries.values()))
+        key = rng.choice(["shape", "data_offsets", "dtype"])
+        entry[key] = rng.choice([[], {}, -1, [0, 1 << 63], [1] * 9, "F64", None])
+        header = json.dumps(entries).encode()
+        path.write_bytes(len(header).to_bytes(8, "little") + header + data[8 + length :])
+
+    def read_weights():
+        with open_safetensors(path, limits=limits) as archive:
+            return {k: archive.read(k) for k in archive.tensors}
+
+    fast = outcome(read_weights)
+    with patch.object(_jit, "_module", None):
+        assert fast == outcome(read_weights)
+
+    path = root / "rows.parquet"
+    rows = [
+        {"id": rng.randint(-100, 100), "labels": rng.choice([None, [], [None, "λ"], ["a", ""]])}
+        for _ in range(rng.randrange(1, 15))
+    ]
+    write_parquet(
+        path,
+        rows,
+        schema={"id": "int32", "labels": ["string"]},
+        compression=rng.choice(["none", "gzip"]),
+        row_group_size=rng.randrange(1, 8),
+    )
+    assert read_parquet(path).collect() == rows
+    with patch.object(_jit, "_module", None):
+        assert list(read_parquet(path)) == rows
+
+    # Alter a Parquet payload byte while preserving its index and page structure.
+    from test_parquet import ARROW, PARQUET, ROWS
+
+    encoded = bytearray(base64.b64decode(PARQUET))
+    encoded[28] ^= 1 << rng.randrange(8)
+    path.write_bytes(encoded)
+    fast = outcome(lambda: read_parquet(path).collect())
+    with patch.object(_jit, "_module", None):
+        assert fast == outcome(lambda: read_parquet(path).collect())
+
+    from datashoal import read_arrow_ipc
+
+    arrow = root / "rows.arrow"
+    wire = base64.b64decode(ARROW)
+    arrow.write_bytes(wire)
+    assert read_arrow_ipc(arrow).collect() == ROWS
+    # Vary all file truncation boundaries, including schema and batch frames.
+    arrow.write_bytes(wire[: rng.randrange(len(wire))])
+    ok, prefix = outcome(lambda: read_arrow_ipc(arrow).collect())
+    if ok:
+        assert prefix == ROWS[: len(prefix)]
+
+
+def worker(args):
+    resource.setrlimit(resource.RLIMIT_CPU, (args.timeout, args.timeout))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (8 << 20, 8 << 20))
+    from datashoal._jit import native
+
+    codec = native()
+    if codec is None:
+        raise RuntimeError("Fuzzing requires a working native build")
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as pool:
+        for i in range(args.cases):
+            args.progress.write_text(str(args.seed + i))
+            try:
+                check_case(random.Random(args.seed + i), Path(tmp), codec, pool)
+            except Exception as exc:
+                raise RuntimeError(f"Replay with --seed {args.seed + i} --cases 1") from exc
+
+
+def rss_kib(pid):
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+        except FileNotFoundError:
+            pass
+        return 0
+    result = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+    return int(result.stdout.strip() or 0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--cases", type=int, default=100)
+    parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--memory-mib", type=int, default=384)
+    parser.add_argument("--progress", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if min(args.cases, args.timeout, args.memory_mib) < 1:
+        parser.error("cases, timeout and memory must be positive")
+    if args.worker:
+        worker(args)
+        return
+    seed = args.seed if args.seed is not None else secrets.randbits(48)
+    print(f"Fuzzing {args.cases} cases starting at seed {seed}", flush=True)
+    # Warm the JIT outside the worker's resource budget, using the same interpreter.
+    from datashoal._jit import native
+
+    if native() is None:
+        raise RuntimeError("Fuzzing requires a working native build")
+    with tempfile.TemporaryDirectory() as tmp:
+        progress = Path(tmp) / "seed"
+        progress.write_text(str(seed))
+        cmd = [
+            sys.executable,
+            "-X",
+            "faulthandler",
+            __file__,
+            *sys.argv[1:],
+            "--worker",
+            "--seed",
+            str(seed),
+            "--progress",
+            str(progress),
+        ]
+        with subprocess.Popen(cmd) as child:
+            deadline = time.monotonic() + args.timeout
+            reason = None
+            try:
+                while child.poll() is None:
+                    if time.monotonic() >= deadline or rss_kib(child.pid) > args.memory_mib * 1024:
+                        reason = "exceeded time or RSS budget"
+                        break
+                    time.sleep(0.05)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+            if reason or child.returncode:
+                current = progress.read_text() or seed
+                raise SystemExit(
+                    f"Fuzz worker {reason or f'exited with code {child.returncode}'}. "
+                    f"Replay batch seed {seed}, or --seed {current} --cases 1"
+                )
+
+
+if __name__ == "__main__":
+    main()

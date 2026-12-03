@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
+
+name: Binary codec fuzzing
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '27 4 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14t']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Exercise native and Python codecs with a logged replay seed
+        env:
+          PYTHONPATH: src
+          FUZZ_CASES: ${{ github.event_name == 'schedule' && '5000' || '250' }}
+        run: |
+          if [[ "${{ matrix.python }}" == '3.14t' ]]; then
+            export PYTHON_GIL=0
+            python -c 'import sys; assert not sys._is_gil_enabled()'
+          else
+            export CC='env -u LD_PRELOAD gcc -fsanitize=address,undefined -fno-omit-frame-pointer'
+            export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+            export ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=32:abort_on_error=1
+            export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+          fi
+          python tests/fuzz_codecs.py --cases "$FUZZ_CASES" --timeout 240 --memory-mib 768

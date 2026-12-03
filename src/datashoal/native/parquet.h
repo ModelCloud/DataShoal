@@ -1,9 +1,28 @@
-// SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
+// SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal
+// contributors
 
-// Parquet page primitives. Inputs crossing a GIL release are immutable bytes.
+// Parquet page primitives. GIL-free decoders pin immutable bytes or a read-only file mapping.
 static PyObject *pq_invalid(const char *message) {
     PyErr_SetString(PyExc_ValueError, message);
     return NULL;
+}
+
+// Classify long UTF-8 dictionary entries in parallel before allocating Python strings.
+static int pq_ascii_flags(const uint8_t *p, const uint8_t *end, uint8_t *ascii, Py_ssize_t count) {
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        if (end - p < 4)
+            return 0;
+        uint32_t size = read32(p);
+        p += 4;
+        if ((size_t)(end - p) < size)
+            return 0;
+        uint8_t mask = 0;
+        for (uint32_t j = 0; j < size; ++j)
+            mask |= p[j];
+        ascii[i] = !(mask & 128);
+        p += size;
+    }
+    return p == end;
 }
 
 static PyObject *pq_byte_arrays(PyObject *self, PyObject *args) {
@@ -19,6 +38,17 @@ static PyObject *pq_byte_arrays(PyObject *self, PyObject *args) {
     PyObject *result = PyList_New(count);
     if (!result)
         return NULL;
+    uint8_t *ascii = NULL;
+    if (text && count > 0 && count <= 1048576 && (end - p) / count >= 64 && end - p >= 65536) {
+        ascii = PyMem_Malloc((size_t)count);
+        if (!ascii) {
+            Py_DECREF(result);
+            return PyErr_NoMemory();
+        }
+        int valid;
+        Py_BEGIN_ALLOW_THREADS valid = pq_ascii_flags(p, end, ascii, count);
+        Py_END_ALLOW_THREADS if (!valid) goto invalid;
+    }
     for (Py_ssize_t i = 0; i < count; ++i) {
         if (end - p < 4)
             goto invalid;
@@ -26,18 +56,29 @@ static PyObject *pq_byte_arrays(PyObject *self, PyObject *args) {
         p += 4;
         if ((size_t)(end - p) < n)
             goto invalid;
-        PyObject *value = text ? PyUnicode_DecodeUTF8((const char *)p, n, NULL)
-                               : PyBytes_FromStringAndSize((const char *)p, n);
+        PyObject *value;
+        if (ascii && ascii[i] && n > 1) {
+            value = PyUnicode_New(n, 127);
+            if (value)
+                memcpy(PyUnicode_1BYTE_DATA(value), p, n);
+        } else {
+            value = text ? PyUnicode_DecodeUTF8((const char *)p, n, NULL)
+                         : PyBytes_FromStringAndSize((const char *)p, n);
+        }
         if (!value) {
+            PyMem_Free(ascii);
             Py_DECREF(result);
             return NULL;
         }
         PyList_SET_ITEM(result, i, value);
         p += n;
     }
-    if (p == end)
+    if (p == end) {
+        PyMem_Free(ascii);
         return result;
+    }
 invalid:
+    PyMem_Free(ascii);
     Py_DECREF(result);
     return pq_invalid("Invalid Parquet byte array");
 }
@@ -219,24 +260,97 @@ static int pq_snappy_block(const uint8_t *p, const uint8_t *end, uint8_t *out, s
     return pos == size;
 }
 
-static PyObject *pq_snappy(PyObject *self, PyObject *args) {
-    PyObject *src;
-    Py_ssize_t size;
-    if (!PyArg_ParseTuple(args, "Sn", &src, &size))
-        return NULL;
-    if (size < 0 || size > (256 << 20))
+static PyObject *pq_snappy_range(const uint8_t *p, Py_ssize_t length, Py_ssize_t size) {
+    if (size < 0 || size > (256 << 20) || length <= 0 || (size + 63) / 64 > length)
         return pq_invalid("Invalid Snappy size");
     PyObject *dest = PyBytes_FromStringAndSize(NULL, size);
     if (!dest)
         return NULL;
-    const uint8_t *p = (const uint8_t *)PyBytes_AS_STRING(src);
-    const uint8_t *end = p + PyBytes_GET_SIZE(src);
+    const uint8_t *end = p + length;
     uint8_t *out = (uint8_t *)PyBytes_AS_STRING(dest);
     int ok;
     Py_BEGIN_ALLOW_THREADS ok = pq_snappy_block(p, end, out, (size_t)size);
     Py_END_ALLOW_THREADS if (ok) return dest;
     Py_DECREF(dest);
     return pq_invalid("Invalid Snappy block");
+}
+
+static PyObject *pq_snappy(PyObject *self, PyObject *args) {
+    PyObject *src;
+    Py_ssize_t size;
+    if (!PyArg_ParseTuple(args, "Sn", &src, &size))
+        return NULL;
+    return pq_snappy_range((const uint8_t *)PyBytes_AS_STRING(src), PyBytes_GET_SIZE(src), size);
+}
+
+// Hold the export until the GIL is reacquired. No mapped pointers escape.
+static PyObject *pq_snappy_region(PyObject *self, PyObject *args) {
+    PyObject *source;
+    Py_ssize_t start, length, size;
+    if (!PyArg_ParseTuple(args, "Onnn", &source, &start, &length, &size))
+        return NULL;
+    Py_buffer view;
+    if (PyObject_GetBuffer(source, &view, PyBUF_SIMPLE) < 0)
+        return NULL;
+    PyObject *result;
+    if (!view.readonly || PyMemoryView_Check(source) || start < 0 || length <= 0 || start > view.len ||
+        length > view.len - start)
+        result = pq_invalid("Invalid read-only Snappy region");
+    else
+        result = pq_snappy_range((const uint8_t *)view.buf + start, length, size);
+    PyBuffer_Release(&view);
+    return result;
+}
+
+// Expand one-bit Parquet repetition levels directly into owned bytes.
+static PyObject *pq_binary_levels(PyObject *self, PyObject *args) {
+    PyObject *data;
+    Py_ssize_t count;
+    if (!PyArg_ParseTuple(args, "Sn", &data, &count))
+        return NULL;
+    if (count < 0 || count > (1 << 24))
+        return pq_invalid("Invalid repetition level count");
+    const uint8_t *p = (const uint8_t *)PyBytes_AS_STRING(data), *end = p + PyBytes_GET_SIZE(data);
+    PyObject *result = PyBytes_FromStringAndSize(NULL, count);
+    if (!result)
+        return NULL;
+    uint8_t *out = (uint8_t *)PyBytes_AS_STRING(result);
+    Py_ssize_t pos = 0;
+    while (pos < count) {
+        uint64_t header = 0;
+        for (unsigned shift = 0;; shift += 7) {
+            if (p == end || shift > 28)
+                goto invalid;
+            unsigned b = *p++;
+            header |= (uint64_t)(b & 127) << shift;
+            if (b < 128)
+                break;
+        }
+        uint64_t n = header >> 1;
+        if (n == 0)
+            goto invalid;
+        if (header & 1) {
+            if (n > (uint64_t)(end - p) || n * 8 > (uint64_t)(count - pos) + 7)
+                goto invalid;
+            while (n--) {
+                unsigned bits = *p++;
+                unsigned length = (unsigned)Py_MIN(8, count - pos);
+                for (unsigned j = 0; j < length; ++j)
+                    out[pos + j] = (bits >> j) & 1;
+                pos += length;
+            }
+        } else {
+            if (p == end || *p > 1 || n > (uint64_t)(count - pos))
+                goto invalid;
+            memset(out + pos, *p++, (size_t)n);
+            pos += (Py_ssize_t)n;
+        }
+    }
+    if (p == end)
+        return result;
+invalid:
+    Py_DECREF(result);
+    return pq_invalid("Invalid binary repetition levels");
 }
 
 static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
@@ -317,7 +431,7 @@ static PyObject *pq_records(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "O!O!nn", &PyTuple_Type, &names, &PyTuple_Type, &columns, &start, &count))
         return NULL;
     Py_ssize_t width = PyTuple_GET_SIZE(names);
-    if (start < 0 || count < 0 || count > PY_SSIZE_T_MAX - start || width != PyTuple_GET_SIZE(columns))
+    if (start < 0 || count < 0 || count > (1 << 24) || count > PY_SSIZE_T_MAX - start || width != PyTuple_GET_SIZE(columns))
         return pq_invalid("Invalid column slice");
     for (Py_ssize_t j = 0; j < width; ++j) {
         PyObject *values = PyTuple_GET_ITEM(columns, j);

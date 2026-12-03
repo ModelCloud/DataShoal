@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+import io
 import json
 import random
 from collections.abc import Callable, Iterable, Iterator
@@ -9,6 +10,9 @@ from itertools import islice
 from pathlib import Path
 from threading import RLock
 from typing import Any
+from contextlib import closing, contextmanager
+
+from ._mapped import mapped_file
 
 Row = dict[str, Any]
 
@@ -57,7 +61,8 @@ class Dataset:
         """Read up to count rows from the start of the stream."""
         if count < 0:
             raise ValueError("count must be nonnegative")
-        return list(islice(self, count))
+        with closing(iter(self)) as cursor:
+            return list(islice(cursor, count))
 
     def sample(self, count: int, *, seed: int) -> list[Row]:
         """Uniform sample without replacement in shuffled order, using O(count) rows."""
@@ -132,8 +137,15 @@ def _array_rows(stream, path):
         raise ValueError(f"{path}: unexpected content after JSON array")
 
 
+@contextmanager
+def _mapped_text(path, mode, *, encoding, newline):
+    with mapped_file(path, allow_stream=True) as raw:
+        with io.TextIOWrapper(io.BufferedReader(raw), encoding=encoding, newline=newline) as stream:
+            yield stream
+
+
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
-    opener = open
+    opener = _mapped_text
     if path.suffix.lower() == ".gz":
         opener = gzip.open
     elif path.suffix.lower() == ".zst":
@@ -200,6 +212,10 @@ def read(*paths: str | Path, readers=None) -> Dataset:
         if kind not in {".arrow", ".parquet", ".json", ".jsonl", ".csv", ".txt"} and kind not in readers:
             raise ValueError(f"{path}: expected a supported dataset shard (.arrow, .parquet, .json, .jsonl, .csv or .txt)")
         shards.append((path, kind))
+
+    if len(shards) == 1 and shards[0][1] == ".parquet" and ".parquet" not in readers:
+        from .parquet import read_parquet
+        return read_parquet(shards[0][0])
 
     def rows() -> Iterator[Row]:
         for path, kind in shards:

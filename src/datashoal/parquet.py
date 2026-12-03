@@ -7,19 +7,22 @@ import os
 import sys
 from array import array
 from concurrent.futures import ThreadPoolExecutor, wait
+from collections import deque
+from contextlib import closing
 from functools import lru_cache
 import struct
 import zlib
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import chain, groupby, islice
 from pathlib import Path
 
 from . import _compact as thrift
 from . import _parquet_codec as codec
-from .dataset import Dataset
+from .dataset import Dataset, _Cursor
 from .hub import _atomic
 
 from ._jit import native
+from ._mapped import mapped_file
 
 
 @dataclass
@@ -142,6 +145,9 @@ def _levels(stream, maximum, count, length):
     if width <= 8 and len(data) <= 6 and data and not data[0] & 1:
         if data[:-1] == thrift.varint(count * 2) and data[-1] <= maximum:
             return data[-1:] * count
+    module = native() if maximum == 1 else None
+    if module is not None:
+        return module.binary_levels(data, count)
     levels = codec.hybrid(data, width, count)
     if max(levels, default=0) > maximum:
         raise ValueError("Invalid Parquet level")
@@ -159,21 +165,15 @@ class _HeaderReader:
         return self.file.read(size)
 
 
-def _pages(file, meta, path, footer, *, buffers=False, prefetch=False):
+def _pages(file, meta, path, footer, *, buffers=False):
     maxdef = sum(n.repetition != 0 for n in path)
     maxrep = sum(n.repetition == 2 for n in path)
     pos = meta.get(11, meta[9])
     end = pos + meta[7]
     if pos < 4 or not pos <= end <= footer:
         raise ValueError("Invalid Parquet column extent")
-    if prefetch and end - pos <= 8 << 20:
-        raw = os.pread(file.fileno(), end - pos, pos)
-        if len(raw) != end - pos:
-            raise ValueError("Truncated Parquet column")
-        file = io.BytesIO(raw)
-        end -= pos
-        pos = 0
     remaining = meta[5]
+    decoded_budget = meta[6]
     dictionary = None
     while pos < end:
         file.seek(pos)
@@ -181,27 +181,40 @@ def _pages(file, meta, path, footer, *, buffers=False, prefetch=False):
         if module is None:
             head = thrift.fields(_HeaderReader(file, end))
         else:
-            try:
-                head, used = module.fields(file.read(min(256, end - pos)))
-            except EOFError:
+            # Statistics can make page headers several KiB even for small groups.
+            for budget in (1024, 8192, 65536):
+                file.seek(pos)
+                try:
+                    head, used = module.fields(file.read(min(budget, end - pos)))
+                except EOFError:
+                    continue
+                file.seek(pos + used)
+                break
+            else:
                 file.seek(pos)
                 head = thrift.fields(_HeaderReader(file, end))
-            else:
-                file.seek(pos + used)
         page, size, packed = head[1], head[2], head[3]
-        if not 0 <= packed <= min(256 << 20, end - file.tell()) or not 0 <= size <= 256 << 20:
+        if not 0 <= packed <= min(256 << 20, end - file.tell()) or not 0 <= size <= min(
+            256 << 20, decoded_budget
+        ):
             raise ValueError("Invalid Parquet page extent")
-        data = thrift.exact(file, packed)
+        decoded_budget -= size
+        if page in (0, 2) and meta[4] == 1 and module is not None and 4 not in head:
+            data = file.decode_snappy(packed, size, module)
+        else:
+            data = thrift.exact(file, packed)
+            if 4 in head and zlib.crc32(data) != head[4] & 0xFFFFFFFF:
+                raise ValueError("Parquet page CRC mismatch")
+            if page in (0, 2):
+                data = _decompress(data, meta[4], size)
         pos = file.tell()
-        if 4 in head and zlib.crc32(data) != head[4] & 0xFFFFFFFF:
-            raise ValueError("Parquet page CRC mismatch")
         if page == 1:  # INDEX_PAGE
             continue
         if page == 2:
             count = head[7][1]
             if dictionary is not None or head[7][2] not in (0, 2) or not 0 <= count <= 1 << 24:
                 raise ValueError("Invalid Parquet dictionary")
-            dictionary = tuple(_plain(_decompress(data, meta[4], size), count, path[-1]))
+            dictionary = tuple(_plain(data, count, path[-1]))
             continue
         if page not in (0, 3):
             raise ValueError(f"Unsupported Parquet page {page}")
@@ -211,7 +224,7 @@ def _pages(file, meta, path, footer, *, buffers=False, prefetch=False):
         if not 0 <= count <= min(remaining, 1 << 24):
             raise ValueError("Invalid Parquet page value count")
         remaining -= count
-        stream = io.BytesIO(data if v2 else _decompress(data, meta[4], size))
+        stream = io.BytesIO(data)
         if not v2 and ((maxrep and info[4] != 3) or (maxdef and info[3] != 3)):
             raise ValueError("Unsupported Parquet level encoding")
         reps = _levels(stream, maxrep, count, info[6] if v2 else None)
@@ -288,7 +301,8 @@ def _assemble(selected, leaves, pages, count):
                 values = [next(values) if d == maximum else None for d in defs]
             columns[name] = tuple(values)
         else:
-            if any(pages[i][0] != reps for i in indices[1:]):
+            reps = bytes(reps)
+            if any(bytes(pages[i][0]) != reps for i in indices[1:]):
                 raise ValueError("Inconsistent Parquet list repetition levels")
             members = tuple(leaves[i][-1].name for i in indices) if len(path) == 4 else ()
             outer = int(path[0].repetition == 1)
@@ -381,6 +395,8 @@ def _normalize(node, data):
 
 
 def _metadata(file, columns):
+    # Read the small header and footer directly before starting mapped data cursors.
+    file = file.source.file
     if thrift.exact(file, 4) != b"PAR1":
         raise ValueError("Invalid Parquet magic")
     if file.seek(0, 2) < 12:
@@ -401,14 +417,20 @@ def _metadata(file, columns):
         raise ValueError("Unknown projected Parquet column")
     leaves = list(_paths(root))
     groups = metadata[4]
-    if any(g[3] < 0 or len(g[1]) != len(leaves) or any(c[3][5] < g[3] for c in g[1]) for g in groups):
+    if any(
+        g[3] < 0
+        or len(g[1]) != len(leaves)
+        or any(c[3][5] < g[3] or c[3][6] < 0 for c in g[1])
+        or sum(c[3][6] for c in g[1]) != g[2]
+        for g in groups
+    ):
         raise ValueError("Invalid Parquet row group counts")
     if sum(g[3] for g in groups) != metadata[3]:
         raise ValueError("Parquet row count mismatch")
     return root, selected, leaves, groups, footer
 
 
-def _group_batches(file, group, root, selected, leaves, footer, *, prefetch=False):
+def _group_batches(file, group, root, selected, leaves, footer):
     paths = []
     columns = []
     totals = []
@@ -422,7 +444,7 @@ def _group_batches(file, group, root, selected, leaves, footer, *, prefetch=Fals
         if chunk.get(1) or meta[1] != leaf[-1].physical or meta[3] != [n.name.encode() for n in leaf]:
             raise ValueError("Invalid or external Parquet column")
         paths.append(leaf)
-        columns.append(_pages(file, meta, leaf, footer, prefetch=prefetch))
+        columns.append(_pages(file, meta, leaf, footer))
         totals.append(meta[5])
     if columns and group[3] and native() is not None and all(map(_simple_path, paths)):
         first = [next(column, None) for column in columns]
@@ -433,6 +455,28 @@ def _group_batches(file, group, root, selected, leaves, footer, *, prefetch=Fals
             yield rows
             if any(next(column, None) is not None for column in columns):
                 raise ValueError("Unexpected extra Parquet data page")
+            return
+        if group[2] <= 4 << 20 and sum(totals) <= 1 << 16:
+            # Page boundaries can differ between leaves or split a repeated row.
+            # Assemble by logical row group only when the decoded levels are bounded.
+            for i, (page, column) in enumerate(zip(first, columns)):
+                if len(page[0]) == totals[i]:
+                    if next(column, None) is not None:
+                        raise ValueError("Unexpected extra Parquet data page")
+                    continue
+                reps, defs, values, maximum = page
+                rep_parts, def_parts, value_parts = [bytes(reps)], [bytes(defs)], [tuple(values)]
+                for reps, defs, values, _ in column:
+                    rep_parts.append(bytes(reps))
+                    def_parts.append(bytes(defs))
+                    value_parts.append(tuple(values))
+                first[i] = (
+                    b"".join(rep_parts),
+                    b"".join(def_parts),
+                    tuple(chain.from_iterable(value_parts)),
+                    maximum,
+                )
+            yield _assemble(selected, paths, first, group[3])
             return
         columns = [chain((page,), column) for page, column in zip(first, columns)]
     streams = []
@@ -472,53 +516,81 @@ class _ParquetDataset(Dataset):
         super().__init__(self._stream)
 
     def _stream(self):
-        with self.path.open("rb") as file:
-            root, selected, leaves, groups, footer = _metadata(file, self.columns)
-            for group in groups:
-                for batch in _group_batches(file, group, root, selected, leaves, footer):
-                    yield from batch
+        with closing(self._chunks(streaming=True)) as chunks:
+            yield from chain.from_iterable(chunks)
 
-    def collect(self):
-        with self.path.open("rb") as file:
+    def _chunks(self, *, streaming, batch_size=1):
+        with mapped_file(self.path) as file:
             root, selected, leaves, groups, footer = _metadata(file, self.columns)
             args = root, selected, leaves, footer
 
-            def materialize(handle, group, prefetch=False):
-                batches = iter(_group_batches(handle, group, *args, prefetch=prefetch))
-                rows = next(batches, [])
-                for more in batches:
-                    rows.extend(more)
-                return rows
+            def collect_group(group):
+                with file.fork() as handle:
+                    batches = iter(_group_batches(handle, group, *args))
+                    rows = next(batches, [])
+                    for batch in batches:
+                        rows.extend(batch)
+                    return rows
+
+            def parallel(group):
+                return group[2] <= 4 << 20 and group[3] <= 4096
 
             if len(groups) < 2 or sum(g[2] for g in groups) < 4 << 20:
-                rows = []
                 for group in groups:
-                    rows.extend(materialize(file, group))
-                return rows
-            identity = os.fstat(file.fileno())
-
-            def collect_group(group):
-                if hasattr(os, "pread") and all(chunk[3][7] <= 8 << 20 for chunk in group[1]):
-                    return materialize(file, group, True)
-                with self.path.open("rb") as handle:
-                    if not os.path.samestat(identity, os.fstat(handle.fileno())):
-                        raise OSError("Parquet file replaced during parallel read")
-                    return materialize(handle, group)
-
+                    yield from _group_batches(file, group, *args)
+                return
+            remaining = iter(groups)
+            if streaming and batch_size < groups[0][3]:
+                # A prefix confined to the first group opens no later groups.
+                yield from _group_batches(file, next(remaining), *args)
+            file.release()
             pool = _reader_pool(os.getpid())
-            futures = []
-            try:
-                for group in groups:
-                    futures.append(pool.submit(collect_group, group))
-                rows = []
-                for future in futures:
-                    rows.extend(future.result())
-                return rows
-            finally:
-                # Workers using positional reads share this open descriptor.
-                for future in futures:
-                    future.cancel()
-                wait(futures)
+            for eligible, run in groupby(remaining, parallel):
+                if not eligible:
+                    for group in run:
+                        yield from _group_batches(file, group, *args)
+                    file.release()
+                    continue
+                pending = deque()
+                try:
+                    for group in islice(run, 8 if streaming else 16):
+                        pending.append(pool.submit(collect_group, group))
+                    for group in run:
+                        yield pending.popleft().result()
+                        pending.append(pool.submit(collect_group, group))
+                    while pending:
+                        yield pending.popleft().result()
+                finally:
+                    for future in pending:
+                        future.cancel()
+                    wait(pending)
+
+    def collect(self):
+        rows = []
+        for batch in self._chunks(streaming=False):
+            rows.extend(batch)
+        return rows
+
+    def batches(self, size):
+        if size < 1:
+            raise ValueError("size must be positive")
+
+        def groups():
+            pending = []
+            with closing(self._chunks(streaming=True, batch_size=size)) as chunks:
+                for chunk in chunks:
+                    start = 0
+                    while start < len(chunk):
+                        stop = min(len(chunk), start + size - len(pending))
+                        pending.extend(chunk[start:stop])
+                        start = stop
+                        if len(pending) == size:
+                            yield pending
+                            pending = []
+            if pending:
+                yield pending
+
+        return _Cursor(groups())
 
 
 def read_parquet(path, *, columns=None):
@@ -531,7 +603,7 @@ def read_parquet(path, *, columns=None):
 
 def read_parquet_buffers(path, column):
     """Yield typed, read-only page buffers of one flat numeric column without null values."""
-    with Path(path).open("rb") as file:
+    with mapped_file(path) as file:
         root, _, leaves, groups, footer = _metadata(file, (column,))
         index = next(i for i, leaf in enumerate(leaves) if leaf[0].name == column)
         leaf = leaves[index]

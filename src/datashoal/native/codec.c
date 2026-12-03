@@ -1,4 +1,5 @@
-// SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
+// SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal
+// contributors
 
 // Stateless CPython accelerators for Xet. Only immutable bytes cross a GIL release.
 #define PY_SSIZE_T_CLEAN
@@ -235,9 +236,11 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
 }
 
 #include "parquet.h"
+#include "safetensors.h"
 #include "compact.h"
 
 static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NULL},
+                                {"binary_levels", pq_binary_levels, METH_VARARGS, NULL},
                                 {"encode_levels", pq_encode_levels, METH_VARARGS, NULL},
                                 {"pack_arrays", pq_pack_arrays, METH_VARARGS, NULL},
                                 {"unpack_bits", pq_unpack_bits, METH_VARARGS, NULL},
@@ -248,6 +251,11 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"fields", pq_fields, METH_O, NULL},
                                 {"list_column", pq_list_column, METH_VARARGS, NULL},
                                 {"records", pq_records, METH_VARARGS, NULL},
+                                {"snappy_region", pq_snappy_region, METH_VARARGS, NULL},
+                                {"tensor_header_limits", st_header_limits, METH_VARARGS, NULL},
+#ifndef MS_WINDOWS
+                                {"tensor_read", st_read, METH_VARARGS, NULL},
+#endif
                                 {"snappy", pq_snappy, METH_VARARGS, NULL},
                                 {"keyed", keyed, METH_VARARGS, NULL},
                                 {"boundary", boundary, METH_VARARGS, NULL},

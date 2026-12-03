@@ -17,6 +17,10 @@ Every tracked file carries the project copyright header crediting ModelCloud.ai,
 - Implement current HF-style operations needed by consumers in `datashoal.hf_compat`. Keep legacy aliases, historical-version branches and unused upstream machinery out of the project.
 - Use the existing Hugging Face cache layouts and revision semantics. Pinned reads resolve to one commit. Offline reads perform zero network requests. Validate downloaded content before publishing it. Keep credentials out of cache files and cross-origin redirects.
 
+## Native memory and resource safety
+
+All native extensions and their Python callers must guard against overflow, underflow, out-of-bounds access, use before allocation or initialization, and use after free. Enforce resource limits before encoding, decoding or expanding untrusted sizes. Every change to these paths must follow the [native safety skill](.agents/skills/datashoal-native-safety/SKILL.md). Keep file mappings segmented and release consumed regions as soon as their last cursor moves on. SafeTensors raw I/O must work independently of PyTorch. Detect optional PyTorch integration without importing the framework on the raw path.
+
 ## Free-threaded CPython
 
 Every supported operation must work with the GIL disabled. A change that requires enabling the GIL violates this contract.

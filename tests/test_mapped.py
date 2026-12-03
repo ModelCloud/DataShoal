@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
+
+import mmap
+import os
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from datashoal import load, read, read_parquet_buffers, write_parquet
+from datashoal import _mapped
+
+
+@contextmanager
+def small_windows():
+    size = mmap.ALLOCATIONGRANULARITY
+    mappings = []
+    open_map = mmap.mmap
+
+    def track(fd, length, *, access, offset):
+        assert 0 < length <= size and offset % size == 0
+        region = open_map(fd, length, access=access, offset=offset)
+        mappings.append(region)
+        return region
+
+    with patch.object(_mapped, "_WINDOW", size), patch.object(_mapped.mmap, "mmap", track):
+        yield mappings
+
+
+class MappedTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_cross_window_reads_and_last_cursor_release(self):
+        size = mmap.ALLOCATIONGRANULARITY
+        path = self.root / "data"
+        with path.open("wb") as out:
+            out.seek(size - 2)
+            out.write(b"abcdef")
+        with small_windows() as regions, _mapped.mapped_file(path) as a, a.fork() as b:
+            a.seek(size - 2)
+            b.seek(size - 2)
+            self.assertEqual(a.read(1), b"a")
+            self.assertEqual(b.read(1), b"a")
+            self.assertEqual(len(regions), 1)
+            self.assertEqual(a.read(4), b"bcde")
+            self.assertFalse(regions[0].closed)
+            b.close()
+            self.assertTrue(regions[0].closed)
+            self.assertEqual(a.read(3), b"f")
+            self.assertTrue(all(r.closed for r in regions))
+            self.assertEqual(a.seek(-3, os.SEEK_END), size + 1)
+            self.assertEqual(a.read(), b"def")
+
+    def test_shards_prefix_error_and_explicit_close(self):
+        size = mmap.ALLOCATIONGRANULARITY
+        first = self.root / "a.txt"
+        second = self.root / "b.txt"
+        first.write_text("one\n")
+        second.write_text("two\n" + "x" * size + "\n")
+        with small_windows() as regions:
+            self.assertEqual(read(first, second).take(1), [{"text": "one"}])
+            self.assertTrue(all(r.closed for r in regions))
+            rows = iter(read(first, second))
+            self.assertEqual(next(rows)["text"], "one")
+            self.assertEqual(next(rows)["text"], "two")
+            self.assertTrue(regions[1].closed)
+            rows.close()
+            self.assertTrue(all(r.closed for r in regions))
+        invalid = self.root / "bad.jsonl"
+        invalid.write_text("broken\n" + "x" * size)
+        with small_windows() as regions, self.assertRaises(ValueError):
+            read(invalid).collect()
+        self.assertTrue(all(r.closed for r in regions))
+
+    def test_parquet_output_lives_independently_of_mappings(self):
+        p = self.root / "ids.parquet"
+        n = mmap.ALLOCATIONGRANULARITY // 2
+        write_parquet(p, ({"id": i} for i in range(n)), schema={"id": "int32"}, row_group_size=n // 2)
+        with small_windows() as regions:
+            pages = read_parquet_buffers(p, "id")
+            first = next(pages)
+            pages.close()
+            self.assertTrue(all(r.closed for r in regions))
+            self.assertEqual(list(first), list(range(n // 2)))
+            self.assertEqual(load(p, type="dataset").take(2), [{"id": 0}, {"id": 1}])
+            self.assertTrue(all(r.closed for r in regions))
+
+    def test_parallel_batches_release_all_mappings_on_close(self):
+        path = self.root / "parallel.parquet"
+        # Eight independent groups exceed the parallel threshold together.
+        rows = ({"text": "x" * 8192} for _ in range(1024))
+        write_parquet(path, rows, schema={"text": "string"}, row_group_size=128)
+        with small_windows() as regions:
+            batches = read(path).batches(128)
+            self.assertEqual(len(next(batches)), 128)
+            batches.close()
+            self.assertGreater(len(regions), 1)
+            self.assertTrue(all(region.closed for region in regions))
+
+    def test_empty_text_shard_opens_no_window(self):
+        p = self.root / "empty.txt"
+        p.touch()
+        with small_windows() as regions:
+            self.assertEqual(read(p).collect(), [])
+            self.assertEqual(regions, [])

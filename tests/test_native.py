@@ -45,6 +45,21 @@ class NativeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _native.lz4(frame, 1)
 
+    def test_binary_levels_and_snappy_bounds(self):
+        self.assertEqual(_native.binary_levels(bytes([3, 5]), 3), bytes([1, 0, 1]))
+        self.assertEqual(_native.binary_levels(bytes([4, 1, 2, 0]), 3), bytes([1, 1, 0]))
+        for data, count in [(b"", -1), (b"", 1 << 25), (bytes([2, 3]), 1),
+                            (bytes([7, 0]), 1), (bytes([0]), 2), (bytes([2, 1, 0]), 1)]:
+            with self.assertRaises(ValueError):
+                _native.binary_levels(data, count)
+        for start, length in [(-1, 1), (1, 1), (0, 0), (0, 2)]:
+            with self.assertRaises(ValueError):
+                _native.snappy_region(bytes(1), start, length, 0)
+        with self.assertRaises(ValueError):
+            _native.snappy(bytes(1), 256 << 20)
+        with self.assertRaises(ValueError):
+            _native.records((), (), 0, 1 << 32)
+
     def test_compact_boolean_collection(self):
         import io
         from datashoal import _compact
