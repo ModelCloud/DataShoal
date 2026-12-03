@@ -11,6 +11,10 @@ The published pages live in the separate [DataShoal wiki](https://github.com/Mod
 3. Exercise affected examples against the matching code. Check local wiki links against actual page names and confirm the old instructions no longer appear as current advice.
 4. Publish the wiki changes against the matching main-branch behavior. For an unmerged feature, prepare the edits alongside the code and identify when they should go live. Push the wiki commit to its default branch and verify the remote revision and rendered page. Include the affected page links in the change summary.
 
+## API and ABI coverage
+
+When an interface changes, update the feature section in the Python API reference and its incoming guide link. Audit package exports, compatibility namespaces, returned object methods and fields, and optional PyTorch operations. Document the signature, defaults, result, availability and a usage example. Check the native ABI reference against every entry in the CPython method table, including platform guards. Run local examples against the packaged interface and verify section links after publication.
+
 ## Benchmark presentation
 
 List every measured workload from the repository benchmark scripts in a README Markdown table. Give each operation its own row and each implementation a labeled column. Identify the input size, output type, units and whether lower or higher is better. Group related measurements so comparisons use the same workload and conditions.

@@ -4,7 +4,7 @@
 
 DataShoal is a small Python library for loading datasets and reading, writing and streaming SafeTensors checkpoints. Use it to sample calibration rows for GPT-QModel or read individual weights from a local file or your Hugging Face or ModelScope cache. PyTorch is optional. **By default, `load()` makes zero network requests.**
 
-[Documentation wiki](https://github.com/ModelCloud/DataShoal/wiki) · [Quickstart](https://github.com/ModelCloud/DataShoal/wiki/Installation-and-Quickstart)
+[Documentation wiki](https://github.com/ModelCloud/DataShoal/wiki) · [Python API](https://github.com/ModelCloud/DataShoal/wiki/API-Reference) · [Native ABI](https://github.com/ModelCloud/DataShoal/wiki/Native-Extension-ABI) · [Quickstart](https://github.com/ModelCloud/DataShoal/wiki/Installation-and-Quickstart)
 
 ## Features
 
