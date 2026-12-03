@@ -57,19 +57,36 @@ the source with `PYTHONPATH=src python -m unittest discover -s tests`.
 
 ## Hugging Face datasets
 
-Read a named config and split through the Hugging Face Dataset Viewer. This
-also works for Parquet-backed splits. DataShoal requests pages of up to 100
-rows as iteration advances. Use `take` for a bounded request or `sample` to
-sample across the whole split. The Viewer must serve complete rows at the
-selected commit. Unavailable revisions, partial results and truncated cells
-raise an error.
+Use the `hf_compat` namespace for Hugging Face–style loading and transforms.
+`load_dataset(path, name=None, split=...)` returns an in-memory, indexable
+dataset. Omitting `split` returns a mapping of split names to datasets.
+For large datasets, `streaming=True` reads Viewer pages on demand.
 
 ```python
 from datashoal import hf_compat
 
-reviews = hf_compat("lhoestq/demo1", config="default", split="train")
-calibration = reviews.map(lambda row: {"text": row["review"]}).take(128)
+reviews = hf_compat.load_dataset("lhoestq/demo1", split="train", streaming=True)
+calibration = list(reviews.map(lambda row: {"text": row["review"]}).take(128))
 ```
+
+Indexable datasets support `len(ds)`, `ds[i]`, `ds["column"]`, column-oriented
+slices, `column_names`, `select(indices)`, seeded `shuffle`, `filter`, and
+`map`. A map merges the returned fields into each row. A batched map receives
+and returns dictionaries of columns. Use `remove_columns` when replacing the
+input schema, including when the transform changes the number of rows.
+Transforms run in memory in a single process. Seeded shuffles are reproducible
+within DataShoal and use Python's RNG.
+
+```python
+train = hf_compat.load_dataset("json", data_files={"train": "train.jsonl"}, split="train")
+calibration = train.shuffle(seed=42).select(range(min(128, len(train))))
+```
+
+Local loaders accept JSON Lines (`"json"`), text and CSV shards. For rows
+already in memory use `hf_compat.Dataset.from_list(rows)` or
+`hf_compat.Dataset.from_dict(columns)`. For Hub sources the Viewer must
+serve complete rows at the selected commit. Unavailable revisions, partial
+results and truncated cells raise an error.
 
 For bulk ingestion, download the original shards by filename and read locally.
 `download` accepts any file format and returns its path. The local reader

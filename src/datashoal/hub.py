@@ -143,22 +143,24 @@ def download(repo: str, filename: str, *, revision: str = "main", local_only: bo
     return snapshot
 
 
-def _page(repo, config, split, commit, offset, token, offline):
-    query = urlencode(dict(dataset=repo, config=config, split=split, offset=offset, length=100, revision=commit))
-    url = f"{_VIEWER}/rows?{query}"
+def _viewer(repo, endpoint, params, commit, token, offline, validate):
+    query = urlencode(dict(dataset=repo, **params, revision=commit))
+    url = f"{_VIEWER}/{endpoint}?{query}"
     cache = Path(os.getenv("HF_DATASETS_CACHE", _home() / "datasets")).expanduser()
     directory = Path(os.getenv("HF_DATASETS_DOWNLOADED_DATASETS_PATH", cache / "downloads")).expanduser()
     path = directory / hashlib.sha256(url.encode()).hexdigest()
     if path.is_file():
-        return json.loads(path.read_bytes())
+        result = json.loads(path.read_bytes())
+        validate(result)
+        return result
     if offline:
-        raise FileNotFoundError(f"Missing cached rows for {repo}@{commit} {config}/{split}, offset {offset}")
+        raise FileNotFoundError(f"Missing cached Viewer response for {url}")
     with _open(url, token) as response:
         if response.headers.get("X-Revision") != commit:
             raise ValueError(f"Dataset Viewer cannot serve {repo}@{commit}; download the source file instead")
         raw = response.read()
     page = json.loads(raw)
-    _validate_page(page, offset)
+    validate(page)
     _write(path.with_suffix(".json"), json.dumps({"url": url, "etag": None}).encode())
     _write(path, raw)
     return page
@@ -176,23 +178,34 @@ def _validate_page(page, offset):
             raise ValueError("Invalid Dataset Viewer row")
 
 
-def hf_compat(repo: str, *, split: str, config: str = "default", revision: str = "main",
-              local_only: bool = False, token: str | None = None) -> Dataset:
-    """Stream a named split through the Dataset Viewer, including Parquet-backed datasets."""
+def _resolve_commit(repo, revision, offline, token):
     root = _repo_dir(repo)
     _relative(revision)
-    offline = _offline(local_only)
     if offline or _SHA.fullmatch(revision):
-        commit = _cached_commit(root, revision)
-    else:
-        commit = _info(repo, revision, token)["sha"]
-        _save_ref(root, revision, commit)
+        return _cached_commit(root, revision)
+    commit = _info(repo, revision, token)["sha"]
+    _save_ref(root, revision, commit)
+    return commit
 
+
+def _splits(repo, config, commit, token, offline):
+    def validate(response):
+        if not response["splits"] or any(
+            entry["config"] != config or entry["dataset"] != repo or not entry["split"]
+            for entry in response["splits"]
+        ):
+            raise ValueError(f"Invalid split listing for {repo}/{config}")
+
+    response = _viewer(repo, "splits", {"config": config}, commit, token, offline, validate)
+    return [entry["split"] for entry in response["splits"]]
+
+
+def _split_rows(repo, config, split, commit, token, offline):
     def rows():
         offset = 0
         while True:
-            page = _page(repo, config, split, commit, offset, token, offline)
-            _validate_page(page, offset)
+            params = dict(config=config, split=split, offset=offset, length=100)
+            page = _viewer(repo, "rows", params, commit, token, offline, lambda p: _validate_page(p, offset))
             for item in page["rows"]:
                 yield item["row"]
             offset += len(page["rows"])
