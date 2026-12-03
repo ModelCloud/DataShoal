@@ -1,0 +1,61 @@
+"""Standard-library PEP 517 backend for DataShoal's pure Python package."""
+
+import base64
+import csv
+import hashlib
+import io
+import tarfile
+import tomllib
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+DIST = f"{PROJECT['name']}-{PROJECT['version']}"
+
+
+def _metadata():
+    return (
+        "Metadata-Version: 2.1\n"
+        f"Name: {PROJECT['name']}\nVersion: {PROJECT['version']}\n"
+        f"Summary: {PROJECT['description']}\nRequires-Python: {PROJECT['requires-python']}\n"
+        "Description-Content-Type: text/markdown\n\n"
+        + (ROOT / PROJECT["readme"]).read_text(encoding="utf-8")
+    ).encode("utf-8")
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    filename = f"{DIST}-py3-none-any.whl"
+    info = f"{DIST}.dist-info"
+    files = {
+        path.relative_to(ROOT / "src").as_posix(): path.read_bytes()
+        for path in sorted((ROOT / "src").rglob("*.py"))
+    }
+    files[f"{info}/METADATA"] = _metadata()
+    files[f"{info}/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: datashoal\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    record = io.StringIO(newline="")
+    writer = csv.writer(record)
+    for name, data in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        writer.writerow((name, f"sha256={digest}", len(data)))
+    writer.writerow((f"{info}/RECORD", "", ""))
+    files[f"{info}/RECORD"] = record.getvalue().encode("utf-8")
+    with zipfile.ZipFile(Path(wheel_directory) / filename, "w", zipfile.ZIP_DEFLATED) as wheel:
+        for name, data in files.items():
+            wheel.writestr(name, data)
+    return filename
+
+
+def build_sdist(sdist_directory, config_settings=None):
+    filename = f"{DIST}.tar.gz"
+    paths = [ROOT / name for name in ("pyproject.toml", "README.md", "build_backend.py")]
+    paths.extend(sorted((ROOT / "src").rglob("*.py")))
+    paths.extend(sorted((ROOT / "tests").rglob("*.py")))
+    with tarfile.open(Path(sdist_directory) / filename, "w:gz") as archive:
+        for path in paths:
+            archive.add(path, arcname=f"{DIST}/{path.relative_to(ROOT).as_posix()}")
+        metadata = _metadata()
+        entry = tarfile.TarInfo(f"{DIST}/PKG-INFO")
+        entry.size = len(metadata)
+        archive.addfile(entry, io.BytesIO(metadata))
+    return filename

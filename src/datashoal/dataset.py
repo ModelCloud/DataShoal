@@ -1,0 +1,95 @@
+import gzip
+import json
+import random
+from collections.abc import Callable, Iterable, Iterator
+from itertools import islice
+from pathlib import Path
+from typing import Any
+
+Row = dict[str, Any]
+
+
+class Dataset:
+    """A repeatable row stream. The factory opens a fresh iterable for each pass."""
+
+    def __init__(self, rows: Callable[[], Iterable[Row]]):
+        self._rows = rows
+
+    def __iter__(self) -> Iterator[Row]:
+        return iter(self._rows())
+
+    def map(self, transform: Callable[[Row], Row]) -> "Dataset":
+        """Apply a row transform lazily."""
+        return Dataset(lambda: map(transform, self))
+
+    def filter(self, predicate: Callable[[Row], bool]) -> "Dataset":
+        """Keep matching rows in source order."""
+        return Dataset(lambda: filter(predicate, self))
+
+    def take(self, count: int) -> list[Row]:
+        """Read up to count rows from the start of the stream."""
+        if count < 0:
+            raise ValueError("count must be nonnegative")
+        return list(islice(self, count))
+
+    def sample(self, count: int, *, seed: int) -> list[Row]:
+        """Uniform sample without replacement in shuffled order, using O(count) rows."""
+        if count < 0:
+            raise ValueError("count must be nonnegative")
+        if count == 0:
+            return []
+        rng = random.Random(seed)
+        rows = iter(self)
+        reservoir = list(islice(rows, count))
+        for index, row in enumerate(rows, start=count):
+            slot = rng.randrange(index + 1)
+            if slot < count:
+                reservoir[slot] = row
+        rng.shuffle(reservoir)
+        return reservoir
+
+    def batches(self, size: int) -> Iterator[list[Row]]:
+        """Yield consecutive batches, including the last partial batch."""
+        if size < 1:
+            raise ValueError("size must be positive")
+        rows = iter(self)
+        while batch := list(islice(rows, size)):
+            yield batch
+
+
+def _read_shard(path: Path, kind: str) -> Iterator[Row]:
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as stream:
+        for number, line in enumerate(stream, 1):
+            if kind == ".txt":
+                yield {"text": line.removesuffix("\n")}
+                continue
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path}:{number}: {exc.msg}") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{number}: expected a JSON object")
+            yield row
+
+
+def read(*paths: str | Path) -> Dataset:
+    """Stream UTF-8 .jsonl or .txt shards, optionally gzipped, in argument order."""
+    if not paths:
+        raise ValueError("supply at least one shard path")
+    shards = []
+    for value in paths:
+        path = Path(value)
+        name = path.with_suffix("") if path.suffix.lower() == ".gz" else path
+        kind = name.suffix.lower()
+        if kind not in {".jsonl", ".txt"}:
+            raise ValueError(f"{path}: expected .jsonl, .txt, .jsonl.gz, or .txt.gz")
+        shards.append((path, kind))
+
+    def rows() -> Iterator[Row]:
+        for path, kind in shards:
+            yield from _read_shard(path, kind)
+
+    return Dataset(rows)

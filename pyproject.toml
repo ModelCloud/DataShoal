@@ -1,0 +1,12 @@
+[build-system]
+requires = []
+build-backend = "build_backend"
+backend-path = ["."]
+
+[project]
+name = "datashoal"
+version = "0.1.0"
+description = "Streaming local datasets for model calibration"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []

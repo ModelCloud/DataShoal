@@ -1,0 +1,74 @@
+import gzip
+import json
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+from datashoal import Dataset, read
+
+
+class DatasetTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_ordered_shards_and_independent_passes(self):
+        first = self.root / "tokens.jsonl.gz"
+        second = self.root / "chat.jsonl"
+        rows = [
+            {"input_ids": [7, 5], "attention_mask": [1, 1]},
+            {"messages": [{"role": "user", "content": "🐋"}]},
+        ]
+        with gzip.open(first, "wt", encoding="utf-8") as stream:
+            stream.write(json.dumps(rows[0]) + "\n")
+        second.write_text("\n" + json.dumps(rows[1], ensure_ascii=False), encoding="utf-8")
+        dataset = read(first, second)
+        self.assertEqual(dataset.take(1), rows[:1])
+        self.assertEqual(list(dataset), rows)
+        self.assertEqual(list(dataset), rows)
+
+    def test_text_preserves_empty_lines_and_spaces(self):
+        for path, opener in [(self.root / "a.txt", open), (self.root / "a.txt.gz", gzip.open)]:
+            with opener(path, "wb") as stream:
+                stream.write(b"  first  \r\n\r\nlast")
+            self.assertEqual(list(read(path)), [{"text": "  first  "}, {"text": ""}, {"text": "last"}])
+
+    def test_partial_read_avoids_later_errors(self):
+        path = self.root / "bad.jsonl"
+        path.write_text('{"text":"valid"}\n\n{broken\n', encoding="utf-8")
+        dataset = read(path)
+        self.assertEqual(dataset.take(1), [{"text": "valid"}])
+        with self.assertRaisesRegex(ValueError, r"bad\.jsonl:3:"):
+            list(dataset)
+        path.write_text('["not a row"]', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "expected a JSON object"):
+            list(dataset)
+
+    def test_sampling(self):
+        dataset = Dataset(lambda: ({"id": i} for i in range(100)))
+        global_state = random.getstate()
+        result = dataset.sample(7, seed=42)
+        self.assertEqual(result, dataset.sample(7, seed=42))
+        self.assertEqual(random.getstate(), global_state)
+        self.assertEqual(len({row["id"] for row in result}), 7)
+        self.assertNotEqual(result, dataset.sample(7, seed=123))
+        self.assertCountEqual(dataset.sample(101, seed=42), dataset)
+        # A zero-size sample never opens the missing shard.
+        self.assertEqual(read(self.root / "missing.txt").sample(0, seed=42), [])
+
+    def test_transforms_and_partial_batches(self):
+        ds = Dataset(lambda: ({"id": i} for i in range(6)))
+        texts = ds.filter(lambda row: row["id"] % 2 == 0).map(lambda row: {"text": str(row["id"])})
+        self.assertEqual(list(texts.batches(2)), [[{"text": "0"}, {"text": "2"}], [{"text": "4"}]])
+        self.assertEqual(texts.take(1), [{"text": "0"}])
+
+    def test_empty_and_invalid_inputs(self):
+        ds = Dataset(lambda: ())
+        self.assertEqual(ds.sample(2, seed=1), [])
+        self.assertEqual(list(ds.batches(2)), [])
+        for action in (lambda: ds.take(-1), lambda: ds.sample(-1, seed=0), lambda: list(ds.batches(0)),
+                       lambda: read(), lambda: read("rows.zip")):
+            with self.assertRaises(ValueError):
+                action()
