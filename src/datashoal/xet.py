@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from . import hub
+from ._jit import accelerate
 
 
 def _request(url, *, token=None, body=None, headers=None):
@@ -101,11 +102,7 @@ def _lz4(frame, expected):
     return bytes(output)
 
 
-try:
-    from ._native import lz4 as _lz4
-except ModuleNotFoundError as exc:
-    if exc.name != __package__ + "._native":
-        raise
+_lz4 = accelerate(_lz4, "lz4")
 
 
 def _chunk(reader):

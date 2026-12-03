@@ -235,11 +235,15 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
 }
 
 #include "parquet.h"
+#include "compact.h"
 
 static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NULL},
                                 {"encode_levels", pq_encode_levels, METH_VARARGS, NULL},
                                 {"pack_arrays", pq_pack_arrays, METH_VARARGS, NULL},
                                 {"unpack_bits", pq_unpack_bits, METH_VARARGS, NULL},
+                                {"fields", pq_fields, METH_O, NULL},
+                                {"list_column", pq_list_column, METH_VARARGS, NULL},
+                                {"records", pq_records, METH_VARARGS, NULL},
                                 {"snappy", pq_snappy, METH_VARARGS, NULL},
                                 {"keyed", keyed, METH_VARARGS, NULL},
                                 {"boundary", boundary, METH_VARARGS, NULL},

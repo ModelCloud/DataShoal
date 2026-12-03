@@ -8,6 +8,7 @@ import struct
 
 from ._blake3 import keyed
 from ._gear import TABLE
+from ._jit import accelerate
 
 _DATA = bytes.fromhex("6697f5775b9550de3135cbaca597181c9de421109beb2b58b4d0b04b93adf229")
 _NODE = bytes.fromhex("017ec5c7a5472996fd946666b48a02e65ddd536f37c76dd2f86352e64a53713f")
@@ -65,11 +66,8 @@ def _boundary(data, start):
     return end
 
 
-try:
-    from ._native import boundary as _boundary, keyed
-except ModuleNotFoundError as exc:
-    if exc.name != __package__ + "._native":
-        raise
+_boundary = accelerate(_boundary, "boundary")
+keyed = accelerate(keyed)
 
 
 def _pack_xorb(session, packed, nodes):

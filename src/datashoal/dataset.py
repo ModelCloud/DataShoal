@@ -41,6 +41,10 @@ class Dataset:
     def __iter__(self) -> Iterator[Row]:
         return _Cursor(self._rows())
 
+    def collect(self) -> list[Row]:
+        """Materialize all rows in source order using a private cursor."""
+        return list(self._rows())
+
     def map(self, transform: Callable[[Row], Row]) -> "Dataset":
         """Apply a row transform lazily."""
         return Dataset(lambda: map(transform, self))

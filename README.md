@@ -48,9 +48,8 @@ selects ordinary Git metadata or Xet object storage. DataShoal reconstructs
 Xet chunks directly from signed CAS ranges and checks the resulting SHA-256.
 For writes it encodes content-defined chunks, registers xorbs and verification
 shards, and submits one parent-checked Hub commit. Uploads use uncompressed
-xorbs. Binary wheels accelerate keyed BLAKE3, content-defined chunking and
-LZ4 frame decoding with a GIL-independent CPython extension. Building from
-source requires a C11 compiler and CPython headers. Throughput on multi-GB model
+xorbs. On first codec use DataShoal builds its GIL-independent accelerator locally for
+keyed BLAKE3, content-defined chunking, LZ4 and Parquet. Throughput on multi-GB model
 uploads has not been benchmarked.
 
 ## Download from ModelScope
@@ -264,9 +263,21 @@ pages. Zstandard pages require Python 3.14+ with `compression.zstd`.
 Other encodings and logical types, including decimals and timestamps, can
 raise an unsupported-format error. DataShoal implements the
 [Apache Parquet format](https://parquet.apache.org/docs/file-format/) directly.
-CPython wheels accelerate Snappy, bit packing, and byte-array encoding and
-decoding. Source installs can use the Python fallback when the compiler or
-CPython headers are unavailable.
+Use `read_parquet(path).collect()` for ordered, parallel materialization of an
+entire shard. Iteration and `take(n)` stream a shard. For flat numeric columns
+without null values, `read_parquet_buffers(path, column)` yields read-only
+typed page buffers directly consumable by the Python buffer protocol.
+
+### Local JIT compilation
+
+The universal Python wheel and source distribution include the C sources.
+Installing DataShoal and importing the package leave the compiler idle. The
+first accelerated operation builds the extension using CPython's headers and
+a C11 compiler (MSVC on Windows). Subsequent processes reuse the local build.
+The cache is scoped by source, interpreter, ABI, architecture and compiler
+configuration. Set `CC` to select a compiler or `DATASHOAL_JIT_CACHE` to set
+a private cache directory. If compilation is unavailable, LogBar warns once
+per process and decoding continues with the slower Python implementation.
 
 ## Releases
 

@@ -3,16 +3,22 @@
 """Parquet row streams and atomic writers for calibration records."""
 
 import io
+import os
+import sys
+from array import array
+from concurrent.futures import ThreadPoolExecutor
 import struct
 import zlib
 from dataclasses import dataclass
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 from . import _compact as thrift
 from . import _parquet_codec as codec
 from .dataset import Dataset
 from .hub import _atomic
+
+from ._jit import native
 
 
 @dataclass
@@ -77,6 +83,11 @@ def _paths(node, prefix=()):
 _NUMBERS = {1: "i", 2: "q", 4: "f", 5: "d"}
 
 
+def _number_format(node):
+    fmt = _NUMBERS[node.physical]
+    return fmt.upper() if node.annotation == "unsigned" else fmt
+
+
 def _plain(data, count, node):
     kind = node.physical
     if kind == 6:
@@ -84,9 +95,7 @@ def _plain(data, count, node):
     if kind == 0 and len(data) == (count + 7) // 8:
         return list(map(bool, codec.unpack_bits(data, 1, count)))
     if kind in _NUMBERS:
-        fmt = _NUMBERS[kind]
-        if node.annotation == "unsigned":
-            fmt = fmt.upper()
+        fmt = _number_format(node)
         if len(data) == count * struct.calcsize("<" + fmt):
             return struct.unpack(f"<{count}{fmt}", data)
     if kind == 7 and node.width > 0 and len(data) == count * node.width:
@@ -124,16 +133,21 @@ def _levels(stream, maximum, count, length):
     if not maximum:
         if length:
             raise ValueError("Unexpected Parquet levels")
-        return [0] * count
+        return bytes(count)
     if length is None:
         length = int.from_bytes(thrift.exact(stream, 4), "little")
-    levels = codec.hybrid(thrift.exact(stream, length), maximum.bit_length(), count)
+    data = thrift.exact(stream, length)
+    width = maximum.bit_length()
+    if width <= 8 and len(data) <= 6 and data and not data[0] & 1:
+        if data[:-1] == thrift.varint(count * 2) and data[-1] <= maximum:
+            return data[-1:] * count
+    levels = codec.hybrid(data, width, count)
     if max(levels, default=0) > maximum:
         raise ValueError("Invalid Parquet level")
     return levels
 
 
-def _pages(file, meta, path, footer):
+def _pages(file, meta, path, footer, *, buffers=False):
     maxdef = sum(n.repetition != 0 for n in path)
     maxrep = sum(n.repetition == 2 for n in path)
     pos = meta.get(11, meta[9])
@@ -144,7 +158,17 @@ def _pages(file, meta, path, footer):
     dictionary = None
     while pos < end:
         file.seek(pos)
-        head = thrift.fields(file)
+        module = native()
+        if module is None:
+            head = thrift.fields(file)
+        else:
+            try:
+                head, used = module.fields(file.read(min(256, end - pos)))
+            except EOFError:
+                file.seek(pos)
+                head = thrift.fields(file)
+            else:
+                file.seek(pos + used)
         page, size, packed = head[1], head[2], head[3]
         if not 0 <= packed <= min(256 << 20, end - file.tell()) or not 0 <= size <= 256 << 20:
             raise ValueError("Invalid Parquet page extent")
@@ -179,7 +203,13 @@ def _pages(file, meta, path, footer):
         encoding = info[4 if v2 else 2]
         present = defs.count(maxdef)
         if encoding == 0:
-            values = _plain(payload, present, path[-1])
+            if buffers and sys.byteorder == "little":
+                fmt = _number_format(path[-1])
+                if len(payload) != present * struct.calcsize("<" + fmt):
+                    raise ValueError("Invalid Parquet numeric payload")
+                values = memoryview(payload).cast(fmt)
+            else:
+                values = _plain(payload, present, path[-1])
         elif encoding in (2, 8) and dictionary is not None:
             if not payload and not present:
                 values = ()
@@ -189,18 +219,71 @@ def _pages(file, meta, path, footer):
                 indices = codec.hybrid(payload[1:], payload[0], present)
                 if max(indices, default=-1) >= len(dictionary):
                     raise ValueError("Invalid Parquet dictionary index")
-                values = (dictionary[i] for i in indices)
+                values = map(dictionary.__getitem__, indices)
         elif encoding == 3 and path[-1].physical == 0:
             if len(payload) < 4 or int.from_bytes(payload[:4], "little") != len(payload) - 4:
                 raise ValueError("Invalid RLE boolean payload")
             values = map(bool, codec.hybrid(payload[4:], 1, present))
         else:
             raise ValueError(f"Unsupported Parquet page encoding {encoding}")
-        it = iter(values)
-        for rep, definition in zip(reps, defs):
-            yield rep, definition, next(it) if definition == maxdef else None
+        yield reps, defs, values, maxdef
     if remaining:
         raise ValueError("Incomplete Parquet column")
+
+
+def _events_from_pages(pages):
+    for reps, defs, values, maximum in pages:
+        values = iter(values)
+        for rep, d in zip(reps, defs):
+            yield rep, d, next(values) if d == maximum else None
+
+
+def _simple_path(path):
+    if len(path) == 1:
+        return path[0].repetition != 2
+    if (
+        len(path) not in (3, 4)
+        or path[0].annotation != "list"
+        or len(path[1].children) != 1
+        or path[1].name in ("array", path[0].name + "_tuple")
+        or path[2].repetition == 2
+    ):
+        return False
+    return len(path) == 3 or (not path[2].annotation and path[3].repetition != 2)
+
+
+def _assemble(selected, leaves, pages, count):
+    columns = {}
+    for name in selected:
+        indices = [i for i, path in enumerate(leaves) if path[0].name == name]
+        first = indices[0]
+        path = leaves[first]
+        reps, defs, values, maximum = pages[first]
+        if len(path) == 1:
+            if len(defs) != count:
+                raise ValueError("Invalid flat Parquet column length")
+            if defs.count(maximum) != count:
+                values = iter(values)
+                values = [next(values) if d == maximum else None for d in defs]
+            columns[name] = tuple(values)
+        else:
+            if any(pages[i][0] != reps for i in indices[1:]):
+                raise ValueError("Inconsistent Parquet list repetition levels")
+            members = tuple(leaves[i][-1].name for i in indices) if len(path) == 4 else ()
+            outer = int(path[0].repetition == 1)
+            items = native().list_column(
+                tuple(reps),
+                tuple(tuple(pages[i][1]) for i in indices),
+                tuple(tuple(pages[i][2]) for i in indices),
+                members,
+                tuple(pages[i][3] for i in indices),
+                outer,
+                outer + 1 + (path[2].repetition == 1),
+            )
+            if len(items) != count:
+                raise ValueError("Invalid nested Parquet column length")
+            columns[name] = tuple(items)
+    return codec.records(tuple(selected), tuple(columns[n] for n in selected), 0, count)
 
 
 def _leaf_rows(events):
@@ -272,61 +355,126 @@ def _normalize(node, data):
     return data
 
 
-def _rows(path, columns):
-    with Path(path).open("rb") as file:
-        if thrift.exact(file, 4) != b"PAR1":
-            raise ValueError("Invalid Parquet magic")
-        if file.seek(0, 2) < 12:
-            raise ValueError("Truncated Parquet file")
-        file.seek(-8, 2)
-        size, magic = struct.unpack("<I4s", thrift.exact(file, 8))
-        footer = file.tell() - 8 - size
-        if magic != b"PAR1" or footer < 4 or size > 64 << 20:
-            raise ValueError("Invalid Parquet footer")
-        file.seek(footer)
-        metadata = thrift.fields(io.BytesIO(thrift.exact(file, size)))
-        root = _schema(metadata[2])
-        names = [n.name for n in root.children]
-        selected = names if columns is None else columns
-        if set(selected) - set(names):
-            raise ValueError("Unknown projected Parquet column")
-        leaves = list(_paths(root))
-        groups = metadata[4]
-        if sum(g[3] for g in groups) != metadata[3]:
-            raise ValueError("Parquet row count mismatch")
-        for group in groups:
-            streams = []
-            for leaf, chunk in zip(leaves, group[1], strict=True):
-                if leaf[0].name not in selected:
-                    continue
-                for node in leaf:
-                    if node.annotation.startswith("unsupported:"):
-                        raise ValueError(
-                            f"Unsupported Parquet logical type in {node.name}: {node.annotation[12:]}"
-                        )
-                meta = chunk[3]
-                if chunk.get(1) or meta[1] != leaf[-1].physical or meta[3] != [n.name.encode() for n in leaf]:
-                    raise ValueError("Invalid or external Parquet column")
-                events = _pages(file, meta, leaf, footer)
-                flat = len(leaf) == 1 and leaf[0].repetition != 2
-                streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events)))
-            nested = [n for n in root.children if n.name in selected and n.children]
-            sentinel = object()
-            for _ in range(group[3]):
-                row = {}
-                for leaf, flat, stream in streams:
-                    value = next(stream, sentinel)
-                    if value is sentinel:
-                        raise ValueError("Short Parquet column")
-                    if flat:
-                        row[leaf[0].name] = value
-                    else:
-                        _insert(row, leaf, value)
-                for node in nested:
-                    row[node.name] = _normalize(node, row[node.name])
-                yield {name: row[name] for name in selected}
-            if any(next(stream, sentinel) is not sentinel for _, _, stream in streams):
-                raise ValueError("Long Parquet column")
+def _metadata(file, columns):
+    if thrift.exact(file, 4) != b"PAR1":
+        raise ValueError("Invalid Parquet magic")
+    if file.seek(0, 2) < 12:
+        raise ValueError("Truncated Parquet file")
+    file.seek(-8, 2)
+    size, magic = struct.unpack("<I4s", thrift.exact(file, 8))
+    footer = file.tell() - 8 - size
+    if magic != b"PAR1" or footer < 4 or size > 64 << 20:
+        raise ValueError("Invalid Parquet footer")
+    file.seek(footer)
+    raw = thrift.exact(file, size)
+    module = native()
+    metadata = module.fields(raw)[0] if module is not None else thrift.fields(io.BytesIO(raw))
+    root = _schema(metadata[2])
+    names = [n.name for n in root.children]
+    selected = names if columns is None else columns
+    if set(selected) - set(names):
+        raise ValueError("Unknown projected Parquet column")
+    leaves = list(_paths(root))
+    groups = metadata[4]
+    if sum(g[3] for g in groups) != metadata[3]:
+        raise ValueError("Parquet row count mismatch")
+    return root, selected, leaves, groups, footer
+
+
+def _group_batches(file, group, root, selected, leaves, footer):
+    paths = []
+    columns = []
+    totals = []
+    for leaf, chunk in zip(leaves, group[1], strict=True):
+        if leaf[0].name not in selected:
+            continue
+        for node in leaf:
+            if node.annotation.startswith("unsupported:"):
+                raise ValueError(f"Unsupported Parquet logical type in {node.name}: {node.annotation[12:]}")
+        meta = chunk[3]
+        if chunk.get(1) or meta[1] != leaf[-1].physical or meta[3] != [n.name.encode() for n in leaf]:
+            raise ValueError("Invalid or external Parquet column")
+        paths.append(leaf)
+        columns.append(_pages(file, meta, leaf, footer))
+        totals.append(meta[5])
+    if columns and group[3] and native() is not None and all(map(_simple_path, paths)):
+        first = [next(column, None) for column in columns]
+        if any(page is None for page in first):
+            raise ValueError("Missing Parquet data page")
+        if all(len(page[0]) == total for page, total in zip(first, totals)):
+            rows = _assemble(selected, paths, first, group[3])
+            yield rows
+            if any(next(column, None) is not None for column in columns):
+                raise ValueError("Unexpected extra Parquet data page")
+            return
+        columns = [chain((page,), column) for page, column in zip(first, columns)]
+    streams = []
+    for leaf, column in zip(paths, columns):
+        events = _events_from_pages(column)
+        flat = len(leaf) == 1 and leaf[0].repetition != 2
+        streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events)))
+    nested = [n for n in root.children if n.name in selected and n.children]
+    sentinel = object()
+    for _ in range(group[3]):
+        row = {}
+        for leaf, flat, stream in streams:
+            value = next(stream, sentinel)
+            if value is sentinel:
+                raise ValueError("Short Parquet column")
+            if flat:
+                row[leaf[0].name] = value
+            else:
+                _insert(row, leaf, value)
+        for node in nested:
+            row[node.name] = _normalize(node, row[node.name])
+        yield [{name: row[name] for name in selected}]
+    if any(next(stream, sentinel) is not sentinel for _, _, stream in streams):
+        raise ValueError("Long Parquet column")
+
+
+class _ParquetDataset(Dataset):
+    def __init__(self, path, columns):
+        self.path = Path(path)
+        self.columns = columns
+        super().__init__(self._stream)
+
+    def _stream(self):
+        with self.path.open("rb") as file:
+            root, selected, leaves, groups, footer = _metadata(file, self.columns)
+            for group in groups:
+                for batch in _group_batches(file, group, root, selected, leaves, footer):
+                    yield from batch
+
+    def collect(self):
+        with self.path.open("rb") as file:
+            root, selected, leaves, groups, footer = _metadata(file, self.columns)
+            args = root, selected, leaves, footer
+
+            def materialize(handle, group):
+                batches = iter(_group_batches(handle, group, *args))
+                rows = next(batches, [])
+                for more in batches:
+                    rows.extend(more)
+                return rows
+
+            if len(groups) < 2 or sum(g[2] for g in groups) < 4 << 20:
+                rows = []
+                for group in groups:
+                    rows.extend(materialize(file, group))
+                return rows
+            identity = os.fstat(file.fileno())
+
+            def collect_group(group):
+                with self.path.open("rb") as handle:
+                    if not os.path.samestat(identity, os.fstat(handle.fileno())):
+                        raise OSError("Parquet file replaced during parallel read")
+                    return materialize(handle, group)
+
+            with ThreadPoolExecutor(max_workers=min(8, len(groups), os.cpu_count() or 1)) as pool:
+                rows = []
+                for group_rows in pool.map(collect_group, groups):
+                    rows.extend(group_rows)
+                return rows
 
 
 def read_parquet(path, *, columns=None):
@@ -334,7 +482,39 @@ def read_parquet(path, *, columns=None):
     if isinstance(columns, str):
         raise TypeError("columns must be a sequence of column names")
     selected = tuple(columns) if columns is not None else None
-    return Dataset(lambda: _rows(path, selected))
+    return _ParquetDataset(path, selected)
+
+
+def read_parquet_buffers(path, column):
+    """Yield typed, read-only page buffers of one flat numeric column without null values."""
+    with Path(path).open("rb") as file:
+        root, _, leaves, groups, footer = _metadata(file, (column,))
+        index = next(i for i, leaf in enumerate(leaves) if leaf[0].name == column)
+        leaf = leaves[index]
+        node = leaf[0]
+        if (
+            len(leaf) != 1
+            or node.repetition == 2
+            or node.physical not in _NUMBERS
+            or node.annotation not in ("", "unsigned")
+        ):
+            raise ValueError("Expected a flat numeric Parquet column")
+        for group in groups:
+            chunk = group[1][index]
+            meta = chunk[3]
+            if (
+                chunk.get(1)
+                or meta[1] != node.physical
+                or meta[3] != [column.encode()]
+                or meta[5] != group[3]
+            ):
+                raise ValueError("Invalid numeric Parquet column")
+            for _, defs, values, maximum in _pages(file, meta, leaf, footer, buffers=True):
+                if defs.count(maximum) != len(defs):
+                    raise ValueError("Numeric page buffers require non-null values")
+                if not isinstance(values, memoryview):
+                    values = memoryview(array(_number_format(node), values)).toreadonly()
+                yield values
 
 
 _TYPES = {"bool": 0, "int32": 1, "int64": 2, "float32": 4, "float64": 5, "binary": 6, "string": 6}
@@ -371,40 +551,43 @@ def _schema_entries(node, root=False):
         yield from _schema_entries(child)
 
 
-def _physical(node, value):
-    if value is None or not node.children:
-        return value
-    if node.annotation == "list":
-        if not isinstance(value, (tuple, list)):
-            raise TypeError(f"Expected a list for {node.name}")
-        element = node.children[0].children[0]
-        return {"list": [{"element": _physical(element, item)} for item in value]}
-    if not isinstance(value, dict) or value.keys() - {n.name for n in node.children}:
-        raise ValueError(f"Unexpected fields in {node.name}")
-    return {child.name: _physical(child, value.get(child.name)) for child in node.children}
-
-
-def _events(row, path, pos=0, definition=0, repetition=0, depth=0):
-    node = path[pos]
-    value = row[node.name]
-    repeated = node.repetition == 2
-    if value is None or (repeated and not value):
-        yield repetition, definition, None
+def _shred(node, values, reps, defs, depth):
+    """Walk each logical group once, sharing its repetition levels across its leaves."""
+    if node.physical is not None:
+        present = [value for value in values if value is not None]
+        yield reps, defs, present
         return
-    definition += node.repetition != 0
-    for i, item in enumerate(value if repeated else (value,)):
-        level = depth + 1 if i else repetition
-        if node.children:
-            yield from _events(item, path, pos + 1, definition, level, depth + repeated)
-        else:
-            yield level, definition, item
+    if node.annotation == "list":
+        items, repetitions, definitions = [], [], []
+        for value, rep, level in zip(values, reps, defs):
+            if value is not None and not isinstance(value, (list, tuple)):
+                raise TypeError(f"Expected a list for {node.name}")
+            if value:
+                for index, item in enumerate(value):
+                    items.append(item)
+                    repetitions.append(depth + 1 if index else rep)
+                    definitions.append(level + 1 + (item is not None))
+            else:
+                items.append(None)
+                repetitions.append(rep)
+                definitions.append(level)
+        yield from _shred(node.children[0].children[0], items, repetitions, definitions, depth + 1)
+        return
+    names = {child.name for child in node.children}
+    for value in values:
+        if value is not None and (not isinstance(value, dict) or not value.keys() <= names):
+            raise ValueError(f"Unexpected fields in {node.name}")
+    for child in node.children:
+        column = [row.get(child.name) if row is not None else None for row in values]
+        levels = [d + (v is not None) for d, v in zip(defs, column)]
+        yield from _shred(child, column, reps, levels, depth)
 
 
-def _write_column(file, rows, path, compression):
+def _write_column(file, column, path, compression):
     from ._compact import BINARY, I32, I64, LIST, STRUCT
     import gzip
 
-    reps, defs, values = zip(*(event for row in rows for event in _events(row, path)))
+    reps, defs, present = column
     data = bytearray()
     for levels, maximum in (
         (reps, sum(n.repetition == 2 for n in path)),
@@ -414,7 +597,6 @@ def _write_column(file, rows, path, compression):
             encoded = codec.encode_levels(levels, maximum.bit_length())
             data.extend(struct.pack("<I", len(encoded)))
             data.extend(encoded)
-    present = tuple(v for v in values if v is not None)
     leaf = path[-1]
     if leaf.physical == 6:
         data.extend(codec.pack_arrays(present, leaf.annotation == "string"))
@@ -425,10 +607,10 @@ def _write_column(file, rows, path, compression):
             data.append(sum(v << i for i, v in enumerate(present[start : start + 8])))
     else:
         data.extend(struct.pack(f"<{len(present)}{_NUMBERS[leaf.physical]}", *present))
-    if len(data) > 256 << 20 or len(values) > 16 << 20:
+    if len(data) > 256 << 20 or len(defs) > 16 << 20:
         raise ValueError("Parquet page too large, reduce row_group_size")
     payload = gzip.compress(data, mtime=0) if compression else data
-    page = [(1, I32, len(values)), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
+    page = [(1, I32, len(defs)), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
     header = thrift.encode([(1, I32, 0), (2, I32, len(data)), (3, I32, len(payload)), (5, STRUCT, page)])
     offset = file.tell()
     file.write(header)
@@ -439,7 +621,7 @@ def _write_column(file, rows, path, compression):
         (2, LIST, (I32, [0, 3])),
         (3, LIST, (BINARY, [n.name.encode() for n in path])),
         (4, I32, compression),
-        (5, I64, len(values)),
+        (5, I64, len(defs)),
         (6, I64, size),
         (7, I64, len(header) + len(payload)),
         (9, I64, offset),
@@ -465,9 +647,16 @@ def write_parquet(path, rows, *, schema, row_group_size=1024, compression="none"
     total = 0
     with _atomic(Path(path)) as file:
         file.write(b"PAR1")
-        while batch := [_physical(root, row) for row in islice(iterator, row_group_size)]:
+        while batch := list(islice(iterator, row_group_size)):
+            if any(not isinstance(row, dict) for row in batch):
+                raise ValueError("Expected Parquet rows to be dictionaries")
+            zeros = [0] * len(batch)
+            columns = _shred(root, batch, zeros, zeros, 0)
             chunks, sizes = zip(
-                *(_write_column(file, batch, leaf, 2 if compression == "gzip" else 0) for leaf in leaves)
+                *(
+                    _write_column(file, column, leaf, 2 if compression == "gzip" else 0)
+                    for leaf, column in zip(leaves, columns, strict=True)
+                )
             )
             groups.append([(1, LIST, (STRUCT, chunks)), (2, I64, sum(sizes)), (3, I64, len(batch))])
             total += len(batch)

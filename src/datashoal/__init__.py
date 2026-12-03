@@ -7,6 +7,6 @@ from .api import DownloadConfig, load, upload
 from .arrow import read_arrow_ipc
 from .dataset import Dataset, read
 from .hub import download
-from .parquet import read_parquet, write_parquet
+from .parquet import read_parquet, read_parquet_buffers, write_parquet
 
-__all__ = ["DownloadConfig", "load", "upload", "Dataset", "download", "read", "hf_compat", "read_parquet", "write_parquet", "read_arrow_ipc"]
+__all__ = ["DownloadConfig", "load", "upload", "Dataset", "download", "read", "hf_compat", "read_parquet", "read_parquet_buffers", "write_parquet", "read_arrow_ipc"]

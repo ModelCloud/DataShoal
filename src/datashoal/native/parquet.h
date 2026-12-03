@@ -145,6 +145,25 @@ static int pq_snappy_block(const uint8_t *p, const uint8_t *end, uint8_t *out, s
     while (p < end) {
         unsigned tag = *p++, kind = tag & 3;
         size_t n = tag >> 2, offset = 0;
+        // Short tags dominate dictionary pages. Fixed-width copies let the
+        // compiler emit unaligned loads/stores without a variable-size memcpy.
+        if ((size_t)(end - p) >= 16 && size - pos >= 16) {
+            if (!kind && n < 16) {
+                memcpy(out + pos, p, 16);
+                pos += n + 1;
+                p += n + 1;
+                continue;
+            }
+            if (kind == 1 || (kind == 2 && n < 16)) {
+                size_t distance = kind == 1 ? ((n & 56) << 5) + p[0] : p[0] + ((unsigned)p[1] << 8);
+                if (distance >= 16 && distance <= pos) {
+                    memcpy(out + pos, out + pos - distance, 16);
+                    pos += kind == 1 ? (n & 7) + 4 : n + 1;
+                    p += kind;
+                    continue;
+                }
+            }
+        }
         if (!kind) {
             if (n >= 60) {
                 unsigned bytes = (unsigned)n - 59;
@@ -258,4 +277,116 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
     }
     Py_DECREF(items);
     return result;
+}
+
+// Assemble projected columns in one pass while keeping the names shared.
+// All inputs are snapshots owned by the decoder.
+static PyObject *pq_records(PyObject *self, PyObject *args) {
+    PyObject *names, *columns;
+    Py_ssize_t start, count;
+    if (!PyArg_ParseTuple(args, "O!O!nn", &PyTuple_Type, &names, &PyTuple_Type, &columns, &start, &count))
+        return NULL;
+    Py_ssize_t width = PyTuple_GET_SIZE(names);
+    if (start < 0 || count < 0 || width != PyTuple_GET_SIZE(columns))
+        return pq_invalid("Invalid column slice");
+    for (Py_ssize_t j = 0; j < width; ++j) {
+        PyObject *values = PyTuple_GET_ITEM(columns, j);
+        if (!PyTuple_CheckExact(values) || start > PyTuple_GET_SIZE(values) ||
+            count > PyTuple_GET_SIZE(values) - start)
+            return pq_invalid("Invalid column length");
+    }
+    PyObject *rows = PyList_New(count);
+    if (!rows)
+        return NULL;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        PyObject *row = PyDict_New();
+        if (!row) {
+            Py_DECREF(rows);
+            return NULL;
+        }
+        PyList_SET_ITEM(rows, i, row);
+        for (Py_ssize_t j = 0; j < width; ++j) {
+            PyObject *column = PyTuple_GET_ITEM(columns, j);
+            if (PyDict_SetItem(row, PyTuple_GET_ITEM(names, j), PyTuple_GET_ITEM(column, start + i)) < 0) {
+                Py_DECREF(rows);
+                return NULL;
+            }
+        }
+    }
+    return rows;
+}
+
+static PyObject *pq_list_column(PyObject *self, PyObject *args) {
+    PyObject *reps, *defs, *values, *names, *maxima;
+    int list_level, item_level;
+    if (!PyArg_ParseTuple(args, "O!O!O!O!O!ii", &PyTuple_Type, &reps, &PyTuple_Type, &defs, &PyTuple_Type,
+                          &values, &PyTuple_Type, &names, &PyTuple_Type, &maxima, &list_level, &item_level))
+        return NULL;
+    Py_ssize_t n = PyTuple_GET_SIZE(reps), width = PyTuple_GET_SIZE(defs);
+    int group = PyTuple_GET_SIZE(names) != 0;
+    if (!width || PyTuple_GET_SIZE(values) != width || PyTuple_GET_SIZE(maxima) != width ||
+        (group ? PyTuple_GET_SIZE(names) != width : width != 1))
+        return pq_invalid("Invalid list fields");
+    Py_ssize_t *consumed = PyMem_Calloc(width, sizeof(*consumed));
+    if (!consumed)
+        return PyErr_NoMemory();
+    PyObject *rows = PyList_New(0), *items = NULL, *item = NULL;
+    if (!rows)
+        goto fail;
+    for (Py_ssize_t j = 0; j < width; j++) {
+        PyObject *d = PyTuple_GET_ITEM(defs, j), *v = PyTuple_GET_ITEM(values, j);
+        if (!PyTuple_CheckExact(d) || PyTuple_GET_SIZE(d) != n || !PyTuple_CheckExact(v))
+            goto invalid;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        long rep = PyLong_AsLong(PyTuple_GET_ITEM(reps, i));
+        long level = PyLong_AsLong(PyTuple_GET_ITEM(PyTuple_GET_ITEM(defs, 0), i));
+        if (PyErr_Occurred())
+            goto fail;
+        if (!rep) {
+            Py_CLEAR(items);
+            if (level >= list_level && !(items = PyList_New(0)))
+                goto fail;
+            if (PyList_Append(rows, items ? items : Py_None) < 0)
+                goto fail;
+        } else if (rep != 1 || !items || level <= list_level)
+            goto invalid;
+        if (group && level >= item_level && !(item = PyDict_New()))
+            goto fail;
+        for (Py_ssize_t j = 0; j < width; j++) {
+            long d = PyLong_AsLong(PyTuple_GET_ITEM(PyTuple_GET_ITEM(defs, j), i));
+            long maximum = PyLong_AsLong(PyTuple_GET_ITEM(maxima, j));
+            if (PyErr_Occurred())
+                goto fail;
+            if (Py_MIN(d, item_level) != Py_MIN(level, item_level))
+                goto invalid;
+            PyObject *column = PyTuple_GET_ITEM(values, j), *value = Py_None;
+            if (d == maximum) {
+                if (consumed[j] >= PyTuple_GET_SIZE(column))
+                    goto invalid;
+                value = PyTuple_GET_ITEM(column, consumed[j]++);
+            }
+            if (item && PyDict_SetItem(item, PyTuple_GET_ITEM(names, j), value) < 0)
+                goto fail;
+            if (!group && level > list_level && PyList_Append(items, value) < 0)
+                goto fail;
+        }
+        if (group && level > list_level && PyList_Append(items, item ? item : Py_None) < 0)
+            goto fail;
+        Py_CLEAR(item);
+    }
+    for (Py_ssize_t j = 0; j < width; j++)
+        if (consumed[j] != PyTuple_GET_SIZE(PyTuple_GET_ITEM(values, j)))
+            goto invalid;
+    Py_XDECREF(items);
+    PyMem_Free(consumed);
+    return rows;
+invalid:
+    PyErr_SetString(PyExc_ValueError, "Inconsistent Parquet LIST levels");
+fail:
+    Py_XDECREF(item);
+    Py_XDECREF(items);
+    Py_XDECREF(rows);
+    PyMem_Free(consumed);
+    return NULL;
 }

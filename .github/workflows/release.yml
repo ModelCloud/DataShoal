@@ -17,10 +17,36 @@ permissions:
   contents: read
 
 jobs:
-  wheels:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install build
+      - run: python -m build
+      - name: Verify source-only distributions
+        shell: python
+        run: |
+          from pathlib import Path
+          import tarfile, zipfile
+          wheel, = Path("dist").glob("*-py3-none-any.whl")
+          archive, = Path("dist").glob("*.tar.gz")
+          with zipfile.ZipFile(wheel) as w, tarfile.open(archive) as s:
+              for names in (w.namelist(), s.getnames()):
+                  assert any(name.endswith("/native/codec.c") for name in names)
+                  assert not any(name.endswith((".so", ".pyd", ".dll", ".dylib", ".a", ".o")) for name in names)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/*
+
+  test:
+    needs: build
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -29,34 +55,17 @@ jobs:
           python-version: '3.13'
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
-      - run: python -m pip install cibuildwheel==4.3.5
-      - run: python -m cibuildwheel --output-dir dist
-        env:
-          CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
-          CIBW_SKIP: "*-win32 *-win_arm64 *-musllinux*"
-          CIBW_ARCHS: native
-          CIBW_TEST_COMMAND: python -I -c "import datashoal._native" && python -I -m unittest discover -s "{project}/tests"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
-          path: dist/*.whl
-
-  source:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - run: python -m pip install build
-      - run: python -m build --sdist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: source
-          path: dist/*.tar.gz
+          name: distributions
+          path: dist
+      - run: python -m pip install --find-links dist --no-index --no-deps datashoal
+      - run: python -m pip install "logbar>=0.4.16"
+      - run: python -I -c "from datashoal._jit import native; assert native() is not None"
+      - run: python -I -m unittest discover -s tests
 
   publish:
-    needs: [wheels, source]
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

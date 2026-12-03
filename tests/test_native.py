@@ -7,11 +7,9 @@ import unittest
 
 from datashoal import _blake3
 from datashoal._gear import TABLE
-try:
-    from datashoal import _native
-except ImportError:
-    _native = None
+from datashoal._jit import native
 
+_native = native()
 
 @unittest.skipIf(_native is None, "source checkout without compiled accelerator")
 class NativeTests(unittest.TestCase):

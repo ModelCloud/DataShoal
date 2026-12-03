@@ -71,3 +71,16 @@ class ParquetTests(unittest.TestCase):
         self.path.write_bytes(data)
         with self.assertRaisesRegex(ValueError, "CRC"):
             list(read(self.path))
+
+    def test_parallel_collection_and_numeric_buffers(self):
+        from datashoal import read_parquet_buffers
+
+        rows = [{"id": i, "words": [str(i), None]} for i in range(33)]
+        write_parquet(self.path, rows, schema={"id": "int32", "words": ["string"]}, row_group_size=8)
+        self.assertEqual(read_parquet(self.path).collect(), rows)
+        pages = list(read_parquet_buffers(self.path, "id"))
+        self.assertTrue(all(page.readonly and page.format == "i" for page in pages))
+        self.assertEqual([v for page in pages for v in page], list(range(33)))
+        write_parquet(self.path, [{"id": None}], schema={"id": "int32"})
+        with self.assertRaisesRegex(ValueError, "non-null"):
+            list(read_parquet_buffers(self.path, "id"))

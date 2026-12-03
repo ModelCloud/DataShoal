@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
 
-"""Portable page codecs. The CPython wheel accelerates the byte loops."""
+"""Portable page codecs. The JIT accelerator accelerates the byte loops."""
 
 import io
 import struct
 
+from ._jit import accelerate
 from ._compact import exact, uint, varint
 
 
@@ -122,7 +123,13 @@ def encode_levels(values, width):
     return varint(groups * 2 + 1) + out
 
 
-try:
-    from ._native import byte_arrays, encode_levels, pack_arrays, snappy, unpack_bits
-except ImportError:
-    pass
+def records(names, columns, start, count):
+    return [{name: column[i] for name, column in zip(names, columns)} for i in range(start, start+count)]
+
+
+byte_arrays = accelerate(byte_arrays)
+encode_levels = accelerate(encode_levels)
+pack_arrays = accelerate(pack_arrays)
+records = accelerate(records)
+snappy = accelerate(snappy)
+unpack_bits = accelerate(unpack_bits)
