@@ -37,9 +37,9 @@ class SafeTensorsTests(unittest.TestCase):
             ),
         ):
             with st.load("org/model", file=path.name) as archive:
-                self.assertEqual(archive.load("scale"), b"x")
+                self.assertEqual(archive.read("scale"), b"x")
             with load("org/model", type="safetensors", file=path.name) as archive:
-                self.assertEqual(archive.load("scale"), b"x")
+                self.assertEqual(archive.read("scale"), b"x")
             self.assertEqual(load("org/model", type="model", file=path.name), path)
             with self.assertRaises(ValueError):
                 st.load("org/model", download=True)
@@ -52,7 +52,7 @@ class SafeTensorsTests(unittest.TestCase):
         st.save(self.path, tensors, metadata={"format": "pt"})
         self.assertEqual(data, self.path.read_bytes())
         with st.loads(data) as archive:
-            self.assertEqual(archive.load("ids"), b"abc")
+            self.assertEqual(archive.read("ids"), b"abc")
             self.assertEqual(dict(archive.wire.metadata), {"format": "pt"})
         with self.assertRaises(ValueError):
             st.dumps(tensors, limits=st.TensorLimits(max_materialized_bytes=16))
@@ -85,7 +85,7 @@ class SafeTensorsTests(unittest.TestCase):
         subset = layout.select("x", rows=(1, 3))
         with st.loads(st.dumps({"y": subset})) as archive:
             self.assertEqual(archive.wire.tensors["y"].shape, (2, 2))
-            self.assertEqual(archive.load("y"), b"cdef")
+            self.assertEqual(archive.read("y"), b"cdef")
         st.save(self.path, {"x": st.wire.TensorData("U8", (3, 2), b"123456")})
         with self.assertRaises(ValueError):
             st.dumps({"y": subset})
@@ -184,7 +184,7 @@ class SafeTensorsTests(unittest.TestCase):
             self.assertEqual(archive.wire.metadata, {"trainer": "Δ"})
             self.assertEqual(archive.wire.tensors["empty"].shape, (0, 2))
             for name, tensor in tensors.items():
-                self.assertEqual(archive.load(name), tensor.data)
+                self.assertEqual(archive.read(name), tensor.data)
                 self.assertEqual(b"".join(archive.chunks(name, size=2)), tensor.data)
                 target = bytearray(len(tensor.data))
                 self.assertEqual(archive.readinto(name, target), len(tensor.data))
@@ -235,14 +235,14 @@ class SafeTensorsTests(unittest.TestCase):
         data = b"abcde" * 1_750_000
         st.save(self.path, {"w": st.wire.TensorData("U8", (len(data),), data)})
         with st.load(self.path) as archive:
-            self.assertEqual(archive.load("w"), data)
+            self.assertEqual(archive.read("w"), data)
             start, end = archive.chunks("w")
             self.assertEqual(start + end, data)
             with patch.object(implementation, "native", return_value=None):
-                self.assertEqual(archive.load("w"), data)
+                self.assertEqual(archive.read("w"), data)
             os.truncate(self.path, self.path.stat().st_size - 1)
             with self.assertRaises((ValueError, OSError)):
-                archive.load("w")
+                archive.read("w")
 
     def test_native_bounds(self):
         module = implementation.native()
@@ -281,13 +281,13 @@ class SafeTensorsTests(unittest.TestCase):
                 archive.close()
                 try:
                     with self.assertRaises(ValueError):
-                        archive.load("w")
+                        archive.read("w")
                 finally:
                     finish.set()
                 self.assertEqual(future.result(5), 3)
             self.assertEqual(target, b"old")
         with st.load(self.path) as archive:
-            self.assertEqual(archive.load("w"), b"new")
+            self.assertEqual(archive.read("w"), b"new")
 
     def test_failed_write_preserves_destination(self):
         self.path.write_bytes(b"original")
@@ -339,7 +339,7 @@ class SafeTensorsTests(unittest.TestCase):
         with st.load(self.path, limits=limits) as archive:
             with patch.object(archive, "_bytes", side_effect=AssertionError("allocated oversized tensor")):
                 with self.assertRaises(ValueError):
-                    archive.load("large")
+                    archive.read("large")
                 if hasattr(archive, "torch"):
                     with self.assertRaises(ValueError):
                         archive.torch("large")
@@ -371,7 +371,7 @@ class SafeTensorsTests(unittest.TestCase):
             target = bytearray(80)
             self.assertEqual(archive.readinto("a", target), 80)
         with st.load(self.path, limits=st.TensorLimits(max_materialized_bytes=80)) as archive:
-            self.assertEqual(archive.load("a"), bytes(80))
+            self.assertEqual(archive.read("a"), bytes(80))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch adapter requires optional torch install")
     def test_torch_owned_writable_and_noncontiguous(self):

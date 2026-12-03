@@ -116,7 +116,7 @@ def check_case(rng, root, native, pool):
     specs = {k: st.wire.TensorData("U8", (len(v),), v) for k, v in weights.items()}
     st.save(path, specs, limits=limits)
     with st.load(path, limits=limits) as archive:
-        assert dict(zip(weights, pool.map(archive.load, weights))) == weights
+        assert dict(zip(weights, pool.map(archive.read, weights))) == weights
         for key, value in weights.items():
             assert b"".join(archive.chunks(key, size=rng.randrange(1, 65))) == value
     layout = st.wire.layout(path, limits=limits)
@@ -126,7 +126,7 @@ def check_case(rng, root, native, pool):
     with st.loads(
         st.dumps({"part": layout.select(key, rows=(left, right))}, limits=limits), limits=limits
     ) as archive:
-        assert archive.load("part") == weights[key][left:right]
+        assert archive.read("part") == weights[key][left:right]
     data = path.read_bytes()
     if rng.randrange(2):
         path.write_bytes(mutate(rng, data))
@@ -141,7 +141,7 @@ def check_case(rng, root, native, pool):
 
     def read_weights():
         with st.load(path, limits=limits) as archive:
-            return {k: archive.load(k) for k in archive.wire.tensors}
+            return {k: archive.read(k) for k in archive.wire.tensors}
 
     fast = outcome(read_weights)
     with patch.object(_jit, "_module", None):
