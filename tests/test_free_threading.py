@@ -1,0 +1,117 @@
+import hashlib
+import io
+import json
+import os
+import tempfile
+import sys
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event
+from unittest.mock import patch
+
+from datashoal import Dataset, download, hf_compat, read
+
+
+class FreeThreadingTests(unittest.TestCase):
+    def test_shared_cursor(self):
+        started, release = Event(), Event()
+
+        def rows():
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("test worker did not release source")
+            yield from ({"i": i} for i in range(40))
+
+        for cursor in (iter(Dataset(rows)), Dataset(rows).batches(2)):
+            started.clear()
+            release.clear()
+            with ThreadPoolExecutor(4) as pool:
+                first = pool.submit(next, cursor)
+                self.assertTrue(started.wait(10))
+                followers = [pool.submit(list, cursor) for _ in range(3)]
+                release.set()
+                items = [first.result()] + [item for f in followers for item in f.result()]
+            if isinstance(items[0], list):
+                self.assertTrue(all(len(batch) == 2 for batch in items))
+                items = [row for batch in items for row in batch]
+            self.assertEqual(sorted(row["i"] for row in items), list(range(40)))
+
+    def test_independent_passes_can_run_callbacks_in_parallel(self):
+        gate = Barrier(4, timeout=10)
+        def transform(row):
+            gate.wait()
+            return row
+
+        with tempfile.TemporaryDirectory() as folder:
+            shard = Path(folder) / "data.txt"
+            shard.write_text("a\nb\nc\n")
+            data = read(shard).map(transform)
+            with ThreadPoolExecutor(4) as pool:
+                samples = list(pool.map(lambda _: data.sample(2, seed=12), range(4)))
+        self.assertTrue(all(sample == samples[0] for sample in samples))
+
+    def test_materialized_rows_own_their_nested_values(self):
+        original = [{"input_ids": [1, 2]}]
+        ds = hf_compat.Dataset.from_list(original)
+        original[0]["input_ids"].clear()
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _: ds[0]["input_ids"].append(3), range(32)))
+        self.assertEqual(ds["input_ids"], [[1, 2]])
+
+    def test_callbacks_can_edit_source_split_mapping(self):
+        ds = hf_compat.Dataset.from_list([{"x": 1}])
+        splits = hf_compat.DatasetDict(a=ds, b=ds)
+        def visit(row):
+            splits.pop("b", None)
+            return row
+        self.assertEqual(list(splits.map(visit)), ["a", "b"])
+
+    def test_racing_downloads_publish_one_valid_snapshot(self):
+        workers = 6
+        gate = Barrier(workers, timeout=10)
+        data = b"calibration\n"
+        digest = hashlib.sha256(data).hexdigest()
+        commit = "a" * 40
+        info = {"sha": commit, "siblings": [{"rfilename": "text.txt", "size": len(data), "lfs": {"sha256": digest}}]}
+
+        def open_response(url, token):
+            if "/api/" in url:
+                return io.BytesIO(json.dumps(info).encode())
+            return io.BytesIO(data)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HF_HOME": folder}, clear=True):
+            def fetch(_):
+                gate.wait()
+                return download("demo/fish", "text.txt")
+
+            with patch("datashoal.hub._open", open_response), ThreadPoolExecutor(workers) as pool:
+                paths = list(pool.map(fetch, range(workers)))
+            cached = download("demo/fish", "text.txt", local_only=True)
+            self.assertEqual(paths, [cached] * workers)
+            self.assertEqual(cached.read_bytes(), data)
+            root = Path(folder) / "hub/datasets--demo--fish"
+            self.assertEqual([p.name for p in (root / "blobs").iterdir()], [digest])
+            self.assertEqual((root / "refs/main").read_text(), commit)
+
+
+    @unittest.skipUnless(sys.version_info >= (3, 14), "stdlib zstd requires Python 3.14")
+    def test_concurrent_zstd_reads(self):
+        from compression import zstd
+
+        with tempfile.TemporaryDirectory() as folder:
+            shard = Path(folder) / "tokens.jsonl.zst"
+            shard.write_bytes(zstd.compress(b'{"input_ids":[1,2]}\n' * 8))
+            ds = read(shard)
+            with ThreadPoolExecutor(4) as pool:
+                for rows in pool.map(lambda _: list(ds), range(12)):
+                    self.assertEqual(rows, [{"input_ids": [1, 2]}] * 8)
+
+    def test_streaming_transform_captures_options_at_construction(self):
+        ds = hf_compat.IterableDataset(lambda: [{"x": 1, "label": 2}])
+        columns = ["label"]
+        options = {"n": 3}
+        mapped = ds.map(lambda row, n: {"x": row["x"] * n}, remove_columns=columns, fn_kwargs=options)
+        columns.clear()
+        options.clear()
+        self.assertEqual(list(mapped), [{"x": 3}])

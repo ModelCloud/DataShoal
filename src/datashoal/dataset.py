@@ -5,9 +5,29 @@ import random
 from collections.abc import Callable, Iterable, Iterator
 from itertools import islice
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 Row = dict[str, Any]
+
+
+class _Cursor(Iterator):
+    """Serialize advances on this pass, even when the source releases the GIL."""
+
+    def __init__(self, rows):
+        self._iterator = iter(rows)
+        self._lock = RLock()
+
+    def __next__(self):
+        with self._lock:
+            return next(self._iterator)
+
+    def close(self):
+        with self._lock:
+            close = getattr(self._iterator, "close", None)
+            if close is not None:
+                close()
+            self._iterator = iter(())
 
 
 class Dataset:
@@ -17,7 +37,7 @@ class Dataset:
         self._rows = rows
 
     def __iter__(self) -> Iterator[Row]:
-        return iter(self._rows())
+        return _Cursor(self._rows())
 
     def map(self, transform: Callable[[Row], Row]) -> "Dataset":
         """Apply a row transform lazily."""
@@ -53,9 +73,12 @@ class Dataset:
         """Yield consecutive batches, including the last partial batch."""
         if size < 1:
             raise ValueError("size must be positive")
-        rows = iter(self)
-        while batch := list(islice(rows, size)):
-            yield batch
+        def groups():
+            rows = iter(self)
+            while batch := list(islice(rows, size)):
+                yield batch
+
+        return _Cursor(groups())
 
 
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:

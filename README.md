@@ -127,3 +127,12 @@ path = download("lhoestq/demo1", "data/train.csv", local_only=True)
 Publishing a GitHub Release builds, tests and uploads the wheel and source
 distribution to PyPI. Set the Actions secret `PYPI_KEY` to the PyPI API token.
 Manual workflow runs build artifacts by default and can opt into publishing.
+
+## Free-threaded Python
+
+DataShoal supports free-threaded CPython with `-X gil=0`. Separate passes
+can run concurrently. Sharing one row or batch cursor distributes entries
+across its consumers. Custom factories should provide a fresh iterable per
+pass, and callbacks that share mutable state must synchronize it.
+See the [project contract](AGENTS.md) and run
+`python3.14t -X gil=0 -S tests/run_free_threaded.py` to verify a checkout.

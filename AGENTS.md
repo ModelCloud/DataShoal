@@ -1,0 +1,24 @@
+# DataShoal project contract
+
+DataShoal is a clean-room Python library for loading and sampling GPT-QModel calibration rows. Preserve text, chat, token IDs, attention masks, and input shard order. GPT-QModel owns tokenization, padding, packing, tensor creation, and quantization.
+
+## Scope and dependencies
+
+- Keep the runtime and package build backend standard-library only. Do not add NumPy, Arrow, pandas, PyTorch, Hugging Face client libraries, or mandatory native toolchains. A developer may use those packages separately to test interoperability.
+- Keep the native API small and streaming. A prefix read stops early. Seeded sampling uses a private RNG and memory proportional to the requested sample. Document operations that materialize a split.
+- Implement current HF-style operations needed by consumers in `datashoal.hf_compat`. Keep legacy aliases, historical-version branches and unused upstream machinery out of the project.
+- Use the existing Hugging Face cache layouts and revision semantics. Pinned reads resolve to one commit. Offline reads perform zero network requests. Validate downloaded content before publishing it. Keep credentials out of cache files and cross-origin redirects.
+
+## Free-threaded CPython
+
+Every supported operation must work with the GIL disabled. A change that requires enabling the GIL violates this contract.
+
+- Datasets can be read concurrently. Independent passes have independent cursors. Consumers sharing a DataShoal row or batch cursor divide the entries between them exactly once as they advance it. Scheduling determines which consumer receives each entry.
+- Materialized datasets own their nested input values and return detached rows. A split-wide transform takes a snapshot of its split membership before invoking callbacks.
+- Keep iteration, decoding, and sampling state local to the operation. Synchronize compound updates to shared mutable state explicitly. Scope synchronization to the cursor or resource involved. Independent pipelines must be able to progress in parallel.
+- Cache files may be shared by threads, processes, and other HF clients. Publish complete, validated data atomically. A thread lock alone cannot protect the on-disk cache across processes.
+- A custom source factory supplies a fresh iterable per pass. Callers synchronize mutable state in their own callbacks and factories, and coordinate writes to caller-owned arguments during a call. Treat returned ordinary Python collections according to their Python concurrency semantics.
+
+## Verification
+
+Follow the [concurrency skill](.agents/skills/datashoal-concurrency/SKILL.md) when changing dataset execution, storage, caching, or CI. Test new contracts at the public API. Run the regular suite and the free-threaded suite. Record the interpreter and any unverified paths when reporting results.

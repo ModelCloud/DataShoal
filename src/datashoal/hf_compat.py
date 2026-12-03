@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import hub
 from .dataset import Dataset as RowStream
-from .dataset import read
+from .dataset import _Cursor, read
 
 __all__ = ["Dataset", "DatasetDict", "IterableDataset", "IterableDatasetDict", "load_dataset"]
 
@@ -52,7 +52,7 @@ class Dataset(Sequence):
     """An in-memory dataset with row, slice, and column access."""
 
     def __init__(self, rows):
-        self._rows = [dict(row) for row in rows]
+        self._rows = [deepcopy(dict(row)) for row in rows]
         self._names = list(dict.fromkeys(k for row in self._rows for k in row))
 
     @classmethod
@@ -71,6 +71,12 @@ class Dataset(Sequence):
 
     def __len__(self):
         return len(self._rows)
+
+    def __iter__(self):
+        return _Cursor(super().__iter__())
+
+    def __reversed__(self):
+        return _Cursor(super().__reversed__())
 
     def __getitem__(self, key):
         if isinstance(key, str):
@@ -111,7 +117,9 @@ class IterableDataset(RowStream):
         return IterableDataset(lambda: islice(self, count))
 
     def map(self, function, *, batched=False, batch_size=1000, remove_columns=None, fn_kwargs=None):
-        return IterableDataset(lambda: _map_rows(self, function, batched, batch_size, remove_columns, fn_kwargs))
+        columns = (remove_columns,) if isinstance(remove_columns, str) else tuple(remove_columns or ())
+        kwargs = dict(fn_kwargs or {})
+        return IterableDataset(lambda: _map_rows(self, function, batched, batch_size, columns, kwargs))
 
     def filter(self, function):
         return IterableDataset(lambda: filter(function, self))
@@ -119,10 +127,10 @@ class IterableDataset(RowStream):
 
 class _SplitMap(dict):
     def map(self, function, **kwargs):
-        return type(self)((key, ds.map(function, **kwargs)) for key, ds in self.items())
+        return type(self)((key, ds.map(function, **kwargs)) for key, ds in self.copy().items())
 
     def filter(self, function):
-        return type(self)((key, ds.filter(function)) for key, ds in self.items())
+        return type(self)((key, ds.filter(function)) for key, ds in self.copy().items())
 
 
 class DatasetDict(_SplitMap):
