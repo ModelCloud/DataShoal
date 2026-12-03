@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors -->
+<!-- SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors -->
 
 <h1 align="center"><img src="https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/datashoal.png" width="520" alt="DataShoal"></h1>
 
@@ -32,6 +32,28 @@ Hub's `trees/<commit>.json` inventory and every listed file at its expected
 size. In older caches without an inventory, individual completed files can
 still be loaded by name. Specify a commit to select a different revision
 from the cached branch ref.
+
+## Parquet benchmarks
+
+DataShoal read 10,000 nested chat records into Python dictionaries in **7.61 ms**. PyArrow took **8.09 ms** and Hugging Face Datasets took **13.76 ms** streaming the same Parquet shard. Reopening a prepared Datasets cache took **7.40 ms**, the fastest result for that workload.
+
+| Workload | DataShoal | PyArrow | HF Datasets streaming | HF Datasets cached |
+| --- | ---: | ---: | ---: | ---: |
+| Read 10,000 nested chat rows | 7.61 ms | 8.09 ms | 13.76 ms | **7.40 ms** |
+| Read only the text column from those rows | **3.03 ms** | 3.33 ms | 9.22 ms | 3.52 ms |
+| Read 250,000 int32 IDs into Python rows | **8.54 ms** | 10.62 ms | 12.39 ms | 12.03 ms |
+| Read those IDs into a contiguous NumPy array | **0.47 ms** | 0.87 ms | 2.04 ms | 2.05 ms |
+| Write 10,000 chat rows to uncompressed Parquet | **7.22 ms** | 7.72 ms | — | — |
+
+Times are medians of 51 runs in randomized order on an Apple M5 Ultra with CPython 3.12.14, DataShoal 0.1.0, PyArrow 26.0.1, Datasets 5.2.0 and NumPy 2.5.5. The JIT and local filesystem cache were warm. Each read includes opening the source and producing the indicated output. Datasets streaming reads Parquet in Arrow batches. Datasets cached reopens a prepared local Arrow cache, with initial cache preparation outside the timer. The benchmark checks output equality before timing. The write comparison uses identical Python rows, 1,000-row groups and uncompressed output for both writers.
+
+To reproduce from a DataShoal checkout, run the following in a fresh CPython 3.12 environment. The comparison libraries are benchmark-only dependencies.
+
+```sh
+python -m pip install . 'pyarrow==26.0.1' 'datasets==5.2.0' 'numpy==2.5.5'
+curl -fL https://huggingface.co/datasets/neuralmagic/calibration/resolve/fb6bc2f8c66543876fb31613f5872b9030220e15/llm.parquet -o llm.parquet
+HF_HUB_OFFLINE=1 python benchmarks/parquet.py llm.parquet --runs 51
+```
 
 ## Transfer model or dataset artifacts
 
@@ -301,15 +323,14 @@ Hugging Face Hub. Please credit Hugging Face’s Xet team when citing the protoc
 
 | Work | Authors / project | Reference |
 | --- | --- | --- |
-| DataShoal | ModelCloud and contributors | [Project](https://github.com/ModelCloud/DataShoal) |
+| DataShoal | ModelCloud.ai, [@qubitiium](https://x.com/qubitium), and DataShoal contributors | [Project](https://github.com/ModelCloud/DataShoal) |
 | Xet | Hugging Face’s Xet team and contributors | [Protocol specification](https://huggingface.co/docs/xet/en/index) · [Reference implementation](https://github.com/huggingface/xet-core) |
 
-<details>
-<summary>Cite DataShoal and the Xet protocol (BibTeX)</summary>
+### Cite DataShoal and the Xet protocol (BibTeX)
 
 ```bibtex
 @misc{modelcloud_datashoal,
-  author = {{ModelCloud and contributors}},
+  author = {{ModelCloud.ai} and {@qubitiium} and {DataShoal contributors}},
   title  = {{DataShoal}},
   url    = {https://github.com/ModelCloud/DataShoal}
 }
@@ -320,5 +341,3 @@ Hugging Face Hub. Please credit Hugging Face’s Xet team when citing the protoc
   url    = {https://huggingface.co/docs/xet/en/index}
 }
 ```
-
-</details>

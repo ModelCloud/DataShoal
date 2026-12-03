@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 """Compare warm calibration workloads. Run with the neuralmagic/calibration llm.parquet path."""
 
@@ -11,6 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import datasets as hf
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -28,8 +29,9 @@ def main():
         parser.error("--runs must be positive")
     if native() is None:
         parser.error("native codec unavailable")
+    hf.disable_progress_bars()
     print(
-        f"{platform.machine()} CPython {platform.python_version()}, PyArrow {pa.__version__}, NumPy {np.__version__}"
+        f"{platform.machine()} CPython {platform.python_version()}, PyArrow {pa.__version__}, NumPy {np.__version__}, Datasets {hf.__version__}"
     )
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
@@ -55,15 +57,45 @@ def main():
             def arrow(file=file, columns=columns):
                 return pq.read_table(file, columns=columns).to_pylist()
 
-            assert shoal() == arrow()
+            def streaming(file=file, columns=columns):
+                source = hf.IterableDataset.from_parquet(str(file), columns=columns).with_format("arrow")
+                rows = []
+                for batch in source.iter(batch_size=8192):
+                    rows.extend(batch.to_pylist())
+                return rows
+
+            def cached(file=file, columns=columns):
+                return hf.Dataset.from_parquet(
+                    str(file), columns=columns, cache_dir=str(path / "hf-cache")
+                ).to_list()
+
+            assert shoal() == arrow() == streaming() == cached()
             cases[label + "/DataShoal"] = shoal
             cases[label + "/PyArrow"] = arrow
+            cases[label + "/Datasets streaming"] = streaming
+            cases[label + "/Datasets cached"] = cached
 
         cases["array/DataShoal+NumPy"] = lambda: np.frombuffer(
             b"".join(read_parquet_buffers(numeric, "id")), dtype=np.int32
         )
         cases["array/PyArrow+NumPy"] = lambda: pq.read_table(numeric)["id"].combine_chunks().to_numpy()
-        for name in ("array/DataShoal+NumPy", "array/PyArrow+NumPy"):
+
+        def hf_cached_array():
+            dataset = hf.Dataset.from_parquet(str(numeric), columns=["id"], cache_dir=str(path / "hf-cache"))
+            return dataset.with_format("arrow")[:]["id"].combine_chunks().to_numpy()
+
+        def hf_streaming_array():
+            source = hf.IterableDataset.from_parquet(str(numeric), columns=["id"]).with_format("arrow")
+            return pa.concat_tables(list(source.iter(batch_size=8192)))["id"].combine_chunks().to_numpy()
+
+        cases["array/Datasets streaming"] = hf_streaming_array
+        cases["array/Datasets cached"] = hf_cached_array
+        for name in (
+            "array/DataShoal+NumPy",
+            "array/PyArrow+NumPy",
+            "array/Datasets cached",
+            "array/Datasets streaming",
+        ):
             np.testing.assert_array_equal(cases[name](), ids)
 
         cases["write/DataShoal"] = lambda: write_parquet(

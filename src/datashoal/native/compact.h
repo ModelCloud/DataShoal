@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+// SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 // Decode the compact-protocol subset used by Parquet. EOF lets callers retry
 // a page header that exceeds the initial prefix using the streaming decoder.

@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: 2026 ModelCloud.ai, qubitium@modelcloud.ai, and DataShoal contributors
+# SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 name: datashoal-concurrency
 description: Implement or review DataShoal dataset and cache operations under free-threaded CPython, and verify them with the GIL disabled.
 ---
