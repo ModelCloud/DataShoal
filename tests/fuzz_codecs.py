@@ -46,7 +46,7 @@ def check_case(rng, root, native, pool):
     from datashoal import (
         TensorData,
         TensorLimits,
-        open_safetensors,
+        load,
         read_parquet,
         write_parquet,
         write_safetensors,
@@ -106,7 +106,7 @@ def check_case(rng, root, native, pool):
     weights = {f"w{i}": rng.randbytes(rng.randrange(120)) for i in range(rng.randrange(1, 5))}
     specs = {k: TensorData("U8", (len(v),), v) for k, v in weights.items()}
     write_safetensors(path, specs, limits=limits)
-    with open_safetensors(path, limits=limits) as archive:
+    with load(path, type="safetensors", limits=limits) as archive:
         assert dict(zip(weights, pool.map(archive.read, weights))) == weights
         for key, value in weights.items():
             assert b"".join(archive.chunks(key, size=rng.randrange(1, 65))) == value
@@ -123,7 +123,7 @@ def check_case(rng, root, native, pool):
         path.write_bytes(len(header).to_bytes(8, "little") + header + data[8 + length :])
 
     def read_weights():
-        with open_safetensors(path, limits=limits) as archive:
+        with load(path, type="safetensors", limits=limits) as archive:
             return {k: archive.read(k) for k in archive.tensors}
 
     fast = outcome(read_weights)

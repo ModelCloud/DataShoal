@@ -355,7 +355,7 @@ class _Archive:
 
 
 @contextmanager
-def open_safetensors(path, *, limits=_DEFAULT_LIMITS):
+def _load_archive(path, *, limits=_DEFAULT_LIMITS):
     """Open a local archive and validate its complete tensor index before exposing payloads."""
     if not isinstance(limits, TensorLimits):
         raise TypeError("limits must be a TensorLimits instance")

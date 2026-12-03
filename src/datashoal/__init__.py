@@ -9,6 +9,6 @@ from .dataset import Dataset, read
 from .hub import download
 from .parquet import read_parquet, read_parquet_buffers, write_parquet
 
-from .safetensors import TensorData, TensorLimits, open_safetensors, write_safetensors
+from .safetensors import TensorData, TensorLimits, write_safetensors
 
-__all__ = ["DownloadConfig", "load", "upload", "Dataset", "download", "read", "hf_compat", "read_parquet", "read_parquet_buffers", "write_parquet", "read_arrow_ipc", "TensorData", "TensorLimits", "open_safetensors", "write_safetensors"]
+__all__ = ["DownloadConfig", "load", "upload", "Dataset", "download", "read", "hf_compat", "read_parquet", "read_parquet_buffers", "write_parquet", "read_arrow_ipc", "TensorData", "TensorLimits", "write_safetensors"]

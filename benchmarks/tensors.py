@@ -15,7 +15,7 @@ import numpy as np
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
-from datashoal import TensorData, open_safetensors, write_safetensors
+from datashoal import TensorData, load, write_safetensors
 
 
 def main():
@@ -42,7 +42,7 @@ def main():
             save_file(arrays, root / "rust")
 
         def ds_read():
-            with open_safetensors(source) as archive:
+            with load(source, type="safetensors") as archive:
                 return archive.read("w")
 
         def rust_read():
@@ -50,7 +50,7 @@ def main():
                 return archive.get_tensor("w").tobytes()
 
         def ds_chunks():
-            with open_safetensors(source) as archive:
+            with load(source, type="safetensors") as archive:
                 yield from archive.chunks("w", size=chunk)
 
         def rust_chunks():

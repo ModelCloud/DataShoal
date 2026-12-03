@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import hub
 from .dataset import read
+from .safetensors import TensorLimits, _DEFAULT_LIMITS, _load_archive
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -59,19 +60,25 @@ def _cached_split(repo, split, config, commit, token, force):
     return None
 
 
-def load(source, *, type, file=None, split=None, config="default", revision=None, download: bool | DownloadConfig = False, token=None, provider="hf"):
+def load(source, *, type, file=None, split=None, config="default", revision=None, download: bool | DownloadConfig = False, token=None, provider="hf", limits: TensorLimits | None = None):
     """Open a local path, a cached repository, an individual file, or a dataset split.
 
     Whole repositories and model files return paths. Dataset files and named
-    splits return repeatable row streams. Pass True or a DownloadConfig to permit network access.
+    splits return repeatable row streams. SafeTensors files return an archive context manager. Pass True or a DownloadConfig to permit network access.
     """
     if not isinstance(download, (bool, DownloadConfig)):
         raise TypeError("download must be a boolean or DownloadConfig")
     force = isinstance(download, DownloadConfig) and download.force
     allow_download = download is not False
     offline = hub._offline(not allow_download)
-    if type not in ("model", "dataset"):
-        raise ValueError("type must be model or dataset")
+    if type not in ("model", "dataset", "safetensors"):
+        raise ValueError("type must be model, dataset or safetensors")
+    if limits is not None:
+        if type != "safetensors":
+            raise ValueError("limits applies to SafeTensors archives")
+        if not isinstance(limits, TensorLimits):
+            raise TypeError("limits must be a TensorLimits instance")
+    repo_type = "model" if type == "safetensors" else type
     if split is not None and (file is not None or type != "dataset"):
         raise ValueError("split applies to a dataset and cannot be combined with file")
     if provider not in ("hf", "modelscope"):
@@ -85,19 +92,25 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
         path = local / hub._relative(file) if file is not None else local
         if not path.exists():
             raise FileNotFoundError(path)
+        if type == "safetensors" and path.is_dir():
+            raise ValueError("Select a SafeTensors shard by filename")
+    elif type == "safetensors" and file is None:
+        raise ValueError("Select a SafeTensors repository shard with file=")
     elif force and offline:
         raise PermissionError("HF_HUB_OFFLINE disables forced downloads")
     elif provider == "modelscope":
         from . import modelscope
         if split is not None:
             raise ValueError("Select a ModelScope dataset shard by filename")
-        path = modelscope._artifact(source, type, file, revision, token, not offline, force=force)
+        path = modelscope._artifact(source, repo_type, file, revision, token, not offline, force=force)
     elif split is not None:
         commit = hub._resolve_commit(source, revision, offline, token, force=force)
         cached = _cached_split(source, split, config, commit, token, force)
         return cached if cached is not None else hub._split_rows(source, config, split, commit, token, offline, force=force)
     else:
-        path = hub._artifact(source, type, file, revision, token, allow_download, force=force)
+        path = hub._artifact(source, repo_type, file, revision, token, allow_download, force=force)
+    if type == "safetensors":
+        return _load_archive(path, limits=_DEFAULT_LIMITS if limits is None else limits)
     return read(path) if type == "dataset" and path.is_file() else path
 
 

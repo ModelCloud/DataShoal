@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import TensorData, TensorLimits, open_safetensors, write_safetensors
+from datashoal import TensorData, TensorLimits, load, write_safetensors
 from datashoal import safetensors as st
 
 
@@ -22,6 +22,24 @@ class SafeTensorsTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "weights.safetensors"
 
+    def test_load_from_model_cache_without_network(self):
+        revision = "a" * 40
+        root = self.path.parent / "hub/models--org--model"
+        path = root / "snapshots" / revision / self.path.name
+        write_safetensors(path, {"scale": TensorData("U8", (), b"x")})
+        (root / "refs").mkdir()
+        (root / "refs/main").write_text(revision)
+        with patch.dict(os.environ, {"HF_HOME": self.temp.name}, clear=True), patch(
+            "urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected network call")
+        ):
+            with load("org/model", type="safetensors", file=path.name) as archive:
+                self.assertEqual(archive.read("scale"), b"x")
+            self.assertEqual(load("org/model", type="model", file=path.name), path)
+            with self.assertRaises(ValueError):
+                load("org/model", type="safetensors", download=True)
+            with self.assertRaises(ValueError):
+                load(root, type="safetensors")
+
     def fixture(self, header, data=b""):
         raw = header if isinstance(header, bytes) else json.dumps(header).encode()
         self.path.write_bytes(len(raw).to_bytes(8, "little") + raw + data)
@@ -29,7 +47,7 @@ class SafeTensorsTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX named pipe")
     def test_named_pipe_is_rejected_without_waiting_for_a_writer(self):
         os.mkfifo(self.path)
-        with self.assertRaises(ValueError), open_safetensors(self.path):
+        with self.assertRaises(ValueError), load(self.path, type="safetensors"):
             pass
 
     def test_raw_wire_scalars_empty_packed_and_streams(self):
@@ -40,7 +58,7 @@ class SafeTensorsTests(unittest.TestCase):
             "packed": TensorData("F6_E2M3", (4,), bytes([1, 2, 3])),
         }
         write_safetensors(self.path, tensors, metadata={"trainer": "Δ"})
-        with open_safetensors(self.path) as archive:
+        with load(self.path, type="safetensors") as archive:
             self.assertEqual(archive.metadata, {"trainer": "Δ"})
             self.assertEqual(archive.tensors["empty"].shape, (0, 2))
             for name, tensor in tensors.items():
@@ -85,16 +103,16 @@ class SafeTensorsTests(unittest.TestCase):
         for header, payload in examples:
             with self.subTest(header=header, size=len(payload)):
                 self.fixture(header, payload)
-                with self.assertRaises(ValueError), open_safetensors(self.path):
+                with self.assertRaises(ValueError), load(self.path, type="safetensors"):
                     self.fail("accepted invalid header")
         self.path.write_bytes((100_000_001).to_bytes(8, "little"))
-        with self.assertRaises(ValueError), open_safetensors(self.path):
+        with self.assertRaises(ValueError), load(self.path, type="safetensors"):
             self.fail("accepted excessive header size")
 
     def test_native_multichunk_and_fallback(self):
         data = b"abcde" * 1_750_000
         write_safetensors(self.path, {"w": TensorData("U8", (len(data),), data)})
-        with open_safetensors(self.path) as archive:
+        with load(self.path, type="safetensors") as archive:
             self.assertEqual(archive.read("w"), data)
             start, end = archive.chunks("w")
             self.assertEqual(start + end, data)
@@ -124,7 +142,7 @@ class SafeTensorsTests(unittest.TestCase):
     def test_reader_keeps_original_file_and_close_during_read(self):
         write_safetensors(self.path, {"w": TensorData("U8", (3,), b"old")})
         entered, finish = threading.Event(), threading.Event()
-        with open_safetensors(self.path) as archive, ThreadPoolExecutor(max_workers=1) as workers:
+        with load(self.path, type="safetensors") as archive, ThreadPoolExecutor(max_workers=1) as workers:
             # New opens get the replacement, existing readers retain the original inode.
             write_safetensors(self.path, {"w": TensorData("U8", (3,), b"new")})
             original = archive._fill
@@ -146,7 +164,7 @@ class SafeTensorsTests(unittest.TestCase):
                     finish.set()
                 self.assertEqual(future.result(5), 3)
             self.assertEqual(target, b"old")
-        with open_safetensors(self.path) as archive:
+        with load(self.path, type="safetensors") as archive:
             self.assertEqual(archive.read("w"), b"new")
 
     def test_failed_write_preserves_destination(self):
@@ -179,7 +197,7 @@ class SafeTensorsTests(unittest.TestCase):
                             st.json, "JSONDecoder", side_effect=AssertionError("parsed excessive header")
                         ),
                     ):
-                        with self.assertRaises(ValueError), open_safetensors(self.path, limits=limits):
+                        with self.assertRaises(ValueError), load(self.path, type="safetensors", limits=limits):
                             pass
 
         # A sparse, multi-gigabyte tensor costs only header space in this test.
@@ -188,11 +206,11 @@ class SafeTensorsTests(unittest.TestCase):
         os.truncate(self.path, self.path.stat().st_size + count)
         with (
             self.assertRaises(ValueError),
-            open_safetensors(self.path, limits=TensorLimits(max_file_bytes=1024)),
+            load(self.path, type="safetensors", limits=TensorLimits(max_file_bytes=1024)),
         ):
             pass
         limits = TensorLimits(max_materialized_bytes=16, max_chunk_bytes=7)
-        with open_safetensors(self.path, limits=limits) as archive:
+        with load(self.path, type="safetensors", limits=limits) as archive:
             with patch.object(archive, "_bytes", side_effect=AssertionError("allocated oversized tensor")):
                 with self.assertRaises(ValueError):
                     archive.read("large")
@@ -220,15 +238,15 @@ class SafeTensorsTests(unittest.TestCase):
                 self.path, {}, metadata={"k": "x" * 1000}, limits=TensorLimits(max_header_bytes=128)
             )
         write_safetensors(self.path, tensors)
-        with open_safetensors(
-            self.path, limits=TensorLimits(max_materialized_bytes=1, max_chunk_bytes=3)
+        with load(
+            self.path, type="safetensors", limits=TensorLimits(max_materialized_bytes=1, max_chunk_bytes=3)
         ) as archive:
             with patch.object(st, "find_spec", return_value=None):
                 self.assertFalse(hasattr(archive, "torch"))
                 self.assertNotIn("torch", dir(archive))
             target = bytearray(80)
             self.assertEqual(archive.readinto("a", target), 80)
-        with open_safetensors(self.path, limits=TensorLimits(max_materialized_bytes=80)) as archive:
+        with load(self.path, type="safetensors", limits=TensorLimits(max_materialized_bytes=80)) as archive:
             self.assertEqual(archive.read("a"), bytes(80))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch adapter requires optional torch install")
@@ -243,7 +261,7 @@ class SafeTensorsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             write_safetensors(self.path, tensors, limits=TensorLimits(max_materialized_bytes=1))
         write_safetensors(self.path, tensors)
-        with open_safetensors(self.path) as archive:
+        with load(self.path, type="safetensors") as archive:
             self.assertIn("torch", dir(archive))
             loaded = {key: archive.torch(key) for key in tensors}
             loaded["matrix"][0, 0] = -99
