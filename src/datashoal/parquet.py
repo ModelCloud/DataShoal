@@ -185,7 +185,7 @@ def _pages(file, meta, path, footer, *, buffers=False):
             for budget in (1024, 8192, 65536):
                 file.seek(pos)
                 try:
-                    head, used = module.fields(file.read(min(budget, end - pos)))
+                    head, used = module.compact_fields(file.read(min(budget, end - pos)))
                 except EOFError:
                     continue
                 file.seek(pos + used)
@@ -409,7 +409,7 @@ def _metadata(file, columns):
     file.seek(footer)
     raw = thrift.exact(file, size)
     module = native()
-    metadata = module.fields(raw)[0] if module is not None else thrift.fields(io.BytesIO(raw))
+    metadata = module.compact_fields(raw)[0] if module is not None else thrift.fields(io.BytesIO(raw))
     root = _schema(metadata[2])
     names = [n.name for n in root.children]
     selected = names if columns is None else columns

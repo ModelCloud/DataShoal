@@ -37,8 +37,6 @@ __all__ = [
 DEFAULT_WINDOW_BYTES = 256 * 1024 * 1024
 _PAGE = mmap.ALLOCATIONGRANULARITY
 
-# safetensors dtype -> (torch dtype, logical elements per stored element)
-_TORCH_DTYPES = {name: (dtype, 2 if name == "F4" else 1) for name, dtype in _DTYPES.items()}
 _FLOATING = frozenset(
     {
         "F16",
@@ -61,8 +59,8 @@ class TensorRef:
 
     name: str
     path: str
-    dtype: str
-    shape: Tuple[int, ...]
+    wire_dtype: str
+    wire_shape: Tuple[int, ...]
     begin: int
     end: int
     identity: tuple
@@ -78,25 +76,27 @@ class TensorRef:
 
     @property
     def is_floating(self) -> bool:
-        return self.dtype in _FLOATING
+        return self.wire_dtype in _FLOATING
 
-    def torch_dtype(self) -> torch.dtype:
-        dtype, _ = _TORCH_DTYPES.get(self.dtype, (None, 1))
+    @property
+    def dtype(self) -> torch.dtype:
+        dtype = _DTYPES.get(self.wire_dtype)
         if dtype is None:
             raise UnsafeCheckpointError(
-                f"{self.path}: tensor {self.name!r} dtype {self.dtype} has no torch dtype."
+                f"{self.path}: tensor {self.name!r} dtype {self.wire_dtype} has no torch dtype."
             )
         return dtype
 
-    def torch_shape(self) -> Tuple[int, ...]:
-        _, per_element = _TORCH_DTYPES[self.dtype]
-        if per_element == 1 or not self.shape:
-            return self.shape
-        if self.shape[-1] % per_element:
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        per_element = 2 if self.wire_dtype == "F4" else 1
+        if per_element == 1 or not self.wire_shape:
+            return self.wire_shape
+        if self.wire_shape[-1] % per_element:
             raise UnsafeCheckpointError(
-                f"{self.path}: packed tensor {self.name!r} has odd last dim {self.shape}."
+                f"{self.path}: packed tensor {self.name!r} has odd last dim {self.wire_shape}."
             )
-        return (*self.shape[:-1], self.shape[-1] // per_element)
+        return (*self.wire_shape[:-1], self.wire_shape[-1] // per_element)
 
 
 class CheckpointIndex:
@@ -161,8 +161,8 @@ def _materialize(view: torch.Tensor, device: torch.device, dtype: Optional[torch
 
 
 def _view(buffer, ref: TensorRef, offset: int) -> torch.Tensor:
-    dtype = ref.torch_dtype()
-    shape = ref.torch_shape()
+    dtype = ref.dtype
+    shape = ref.shape
     if ref.nbytes == 0:
         return torch.empty(shape, dtype=dtype)
     raw = torch.frombuffer(buffer, dtype=torch.uint8, count=ref.nbytes, offset=offset)
@@ -204,7 +204,7 @@ def _stream_large(fd: int, ref: TensorRef, device: torch.device, dtype, window_b
         finally:
             del mapping
         position = stop
-    value = target.view(ref.torch_dtype()).view(ref.torch_shape())
+    value = target.view(ref.dtype).view(ref.shape)
     if dtype is not None and value.dtype != dtype:
         value = value.to(dtype)
     return value
@@ -260,7 +260,7 @@ def read_tensors(
     for count, ref in enumerate(refs):
         if count >= limits.max_tensors:
             raise ValueError("Too many tensor references in one read")
-        if not 0 <= ref.begin <= ref.end or _extent(ref.dtype, ref.shape, limits) != ref.nbytes:
+        if not 0 <= ref.begin <= ref.end or _extent(ref.wire_dtype, ref.wire_shape, limits) != ref.nbytes:
             raise UnsafeCheckpointError("Invalid tensor range or shape")
         groups.setdefault((group_for(ref), ref.path), []).append(ref)
 
@@ -273,8 +273,8 @@ def read_tensors(
             keeps_view = (
                 zero_copy
                 and target.type == "cpu"
-                and (cast is None or cast == ref.torch_dtype())
-                and ref.begin % ref.torch_dtype().itemsize == 0
+                and (cast is None or cast == ref.dtype)
+                and ref.begin % ref.dtype.itemsize == 0
                 and ref.nbytes > 0
             )
             (mapped if keeps_view else copied).append((ref, target, cast))
@@ -288,7 +288,7 @@ def read_tensors(
                 raise UnsafeCheckpointError(f"{path}: shard was replaced")
             for ref in members:
                 entry = indexed.tensors.get(ref.name)
-                if entry is None or entry[0] != ref.dtype or not entry[2] <= ref.begin <= ref.end <= entry[3]:
+                if entry is None or entry[0] != ref.wire_dtype or not entry[2] <= ref.begin <= ref.end <= entry[3]:
                     raise UnsafeCheckpointError("Tensor range outside indexed payload")
             # Split distant tensors and bound every window; oversized tensors use streamed copies.
             placements = {ref: (target, cast) for ref, target, cast in mapped}
@@ -314,7 +314,7 @@ def read_tensors(
             for ref, _, cast in copied:
                 budget = min(limits.max_materialized_bytes, ref.limits.max_materialized_bytes)
                 if ref.nbytes > budget or (
-                    cast is not None and torch.Size(ref.torch_shape()).numel() * cast.itemsize > budget
+                    cast is not None and torch.Size(ref.shape).numel() * cast.itemsize > budget
                 ):
                     raise ValueError("Tensor copy exceeds max_materialized_bytes")
             accelerator_copies = any(target.type != "cpu" for _ref, target, _cast in copied)
@@ -329,7 +329,7 @@ def read_tensors(
                     for ref in chunk:
                         target, cast = wanted[ref]
                         if ref.nbytes == 0:
-                            empty = torch.empty(ref.torch_shape(), dtype=ref.torch_dtype())
+                            empty = torch.empty(ref.shape, dtype=ref.dtype)
                             yield ref, _materialize(empty, target, cast)
                         else:
                             yield ref, _stream_large(fd, ref, target, cast, window_bytes)
@@ -384,15 +384,18 @@ def read_one(
 
     if rows is not None:
         start, stop = rows
-        shape = ref.torch_shape()
+        shape = ref.shape
         if not shape or type(start) is not int or type(stop) is not int or not 0 <= start <= stop <= shape[0]:
             raise ValueError("Invalid leading-dimension tensor range")
         row_bytes = ref.nbytes // shape[0] if shape and shape[0] else 0
+        logical_rows = stop - start
+        if len(shape) == 1 and ref.wire_dtype == "F4":
+            logical_rows *= 2
         ref = TensorRef(
             ref.name,
             ref.path,
-            ref.dtype,
-            (stop - start, *ref.shape[1:]),
+            ref.wire_dtype,
+            (logical_rows, *ref.wire_shape[1:]),
             ref.begin + start * row_bytes,
             ref.begin + stop * row_bytes,
             ref.identity,
@@ -423,15 +426,15 @@ class _SafetensorsSlice:
         self._device = device
 
     def get_shape(self) -> List[int]:
-        return list(self._ref.shape)
+        return list(self._ref.wire_shape)
 
     def get_dtype(self) -> str:
-        return self._ref.dtype
+        return self._ref.wire_dtype
 
     def __getitem__(self, index) -> torch.Tensor:
         leading = index[0] if isinstance(index, tuple) and index else index
         rest = index[1:] if isinstance(index, tuple) else ()
-        shape = self._ref.torch_shape()
+        shape = self._ref.shape
         if (
             shape
             and isinstance(leading, slice)

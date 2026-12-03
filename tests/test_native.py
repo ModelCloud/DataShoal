@@ -101,11 +101,11 @@ class NativeTests(unittest.TestCase):
         start = threading.Barrier(4)
         def hash_it(_):
             start.wait(timeout=5)
-            return _native.keyed(data, key)
+            return _native.blake3_keyed(data, key)
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             self.assertEqual(list(pool.map(hash_it, range(4))), [expected]*4)
         with self.assertRaises(TypeError):
-            _native.keyed(bytearray(data), key)
+            _native.blake3_keyed(bytearray(data), key)
 
     def test_chunk_boundaries(self):
         data = random.Random(42).randbytes(300000)
@@ -117,7 +117,7 @@ class NativeTests(unittest.TestCase):
                 if i+1 >= start+8192 and state >> 48 == 0:
                     end = i+1
                     break
-            self.assertEqual(_native.boundary(data, start), end)
+            self.assertEqual(_native.chunk_boundary(data, start), end)
 
     def test_lz4_rejects_invalid_extents(self):
         hdr = bytes.fromhex("04224d18604082")
@@ -165,7 +165,7 @@ class NativeTests(unittest.TestCase):
         data = random.Random(5).randbytes(70000)
         key = bytes(range(32))
         for size in (0, 1, 64, 1023, 1024, 1025, 2048, 4095, 4096, 4097, 8191, 8192, 8193, 12288, 16384, 69999):
-            self.assertEqual(_native.keyed(data[:size], key), _blake3.keyed(data[:size], key), size)
+            self.assertEqual(_native.blake3_keyed(data[:size], key), _blake3.keyed(data[:size], key), size)
 
     def test_chunk_scan_lengths(self):
         rng = random.Random(8)
@@ -179,7 +179,7 @@ class NativeTests(unittest.TestCase):
                     if i + 1 >= start + 8192 and state >> 48 == 0:
                         end = i + 1
                         break
-                self.assertEqual(_native.boundary(data, start), end)
+                self.assertEqual(_native.chunk_boundary(data, start), end)
 
     def test_pack_arrays_leaves_strings_unchanged(self):
         import sys
@@ -234,5 +234,5 @@ class NativeTests(unittest.TestCase):
 
         # A list<bool> stores one compact boolean marker per element.
         data = bytes([0x19, 0x31, 1, 2, 1, 0])
-        self.assertEqual(_native.fields(data), ({1: [True, False, True]}, len(data)))
+        self.assertEqual(_native.compact_fields(data), ({1: [True, False, True]}, len(data)))
         self.assertEqual(_compact.fields(io.BytesIO(data)), {1: [True, False, True]})

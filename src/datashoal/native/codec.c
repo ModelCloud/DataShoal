@@ -211,7 +211,7 @@ static void subtree(uint32_t result[8], const uint32_t key[8], const uint8_t *p,
 
 static PyObject *keyed(PyObject *self, PyObject *args) {
     PyObject *data, *key;
-    if (!PyArg_ParseTuple(args, "SS:keyed", &data, &key))
+    if (!PyArg_ParseTuple(args, "SS:blake3_keyed", &data, &key))
         return NULL;
     if (PyBytes_GET_SIZE(key) != 32) {
         PyErr_SetString(PyExc_ValueError, "BLAKE3 key must contain 32 bytes");
@@ -252,7 +252,7 @@ static Py_ssize_t gear_cut(const uint8_t *p, Py_ssize_t n) {
 static PyObject *boundary(PyObject *self, PyObject *args) {
     PyObject *data;
     Py_ssize_t start;
-    if (!PyArg_ParseTuple(args, "Sn:boundary", &data, &start))
+    if (!PyArg_ParseTuple(args, "Sn:chunk_boundary", &data, &start))
         return NULL;
     Py_ssize_t total = PyBytes_GET_SIZE(data);
     if (start < 0 || start > total) {
@@ -411,7 +411,7 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"dense_lists", pq_dense_lists, METH_VARARGS, NULL},
                                 {"split_list", pq_split_list, METH_VARARGS, NULL},
                                 {"split_struct", pq_split_struct, METH_VARARGS, NULL},
-                                {"fields", pq_fields, METH_O, NULL},
+                                {"compact_fields", pq_fields, METH_O, NULL},
                                 {"list_column", pq_list_column, METH_VARARGS, NULL},
                                 {"records", pq_records, METH_VARARGS, NULL},
                                 {"snappy_region", pq_snappy_region, METH_VARARGS, NULL},
@@ -420,8 +420,8 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"tensor_read", st_read, METH_VARARGS, NULL},
 #endif
                                 {"snappy", pq_snappy, METH_VARARGS, NULL},
-                                {"keyed", keyed, METH_VARARGS, NULL},
-                                {"boundary", boundary, METH_VARARGS, NULL},
+                                {"blake3_keyed", keyed, METH_VARARGS, NULL},
+                                {"chunk_boundary", boundary, METH_VARARGS, NULL},
                                 {"lz4", lz4, METH_VARARGS, NULL},
                                 {NULL, NULL, 0, NULL}};
 static PyModuleDef_Slot slots[] = {

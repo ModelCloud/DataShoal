@@ -79,6 +79,8 @@ class SafeTensorsTests(unittest.TestCase):
         st.save(self.path, {"x": data})
         index = st.index([self.path])
         ref = index["x"]
+        self.assertEqual((ref.wire_dtype, ref.wire_shape), ("I32", tuple(data.shape)))
+        self.assertEqual((ref.dtype, ref.shape), (data.dtype, data.shape))
         self.assertTrue(torch.equal(ref.read(rows=(1, 9)), data[1:9]))
         _, mapped = next(st.read_tensors([ref]))
         mapped.fill_(4)
@@ -96,6 +98,21 @@ class SafeTensorsTests(unittest.TestCase):
         st.save(self.path, {"x": data + 1})
         with self.assertRaises(ValueError):
             ref.read()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_packed_ref_metadata_matches_reads(self):
+        import torch
+
+        if not hasattr(torch, "float4_e2m1fn_x2"):
+            self.skipTest("PyTorch lacks packed FP4")
+        for shape in ((8,), (2, 4)):
+            st.save(self.path, {"x": st.TensorData("F4", shape, bytes(range(4)))})
+            ref = st.index(self.path)["x"]
+            self.assertEqual((ref.wire_dtype, ref.wire_shape), ("F4", shape))
+            value = ref.read()
+            self.assertEqual((ref.dtype, ref.shape), (value.dtype, value.shape))
+            self.assertEqual(ref.shape, (*shape[:-1], shape[-1] // 2))
+            self.assertTrue(torch.equal(ref.read(rows=(1, 2)).view(torch.uint8), value.view(torch.uint8)[1:2]))
 
     def fixture(self, header, data=b""):
         raw = header if isinstance(header, bytes) else json.dumps(header).encode()

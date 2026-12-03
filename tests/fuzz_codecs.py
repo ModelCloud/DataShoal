@@ -63,7 +63,7 @@ def check_case(rng, root, native, pool):
         stream = io.BytesIO(raw)
         return _compact.fields(stream), stream.tell()
 
-    assert outcome(lambda: native.fields(raw)) == outcome(portable_fields)
+    assert outcome(lambda: native.compact_fields(raw)) == outcome(portable_fields)
 
     # A complete literal gives both Snappy implementations a valid starting point.
     payload = rng.randbytes(rng.randrange(1, 60))

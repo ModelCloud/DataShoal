@@ -66,8 +66,8 @@ def _boundary(data, start):
     return end
 
 
-_boundary = accelerate(_boundary, "boundary")
-keyed = accelerate(keyed)
+_boundary = accelerate(_boundary, "chunk_boundary")
+keyed = accelerate(keyed, "blake3_keyed")
 
 
 def _pack_xorb(session, packed, nodes):

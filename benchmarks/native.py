@@ -107,7 +107,7 @@ def fixtures(rng, root, native):
         finally:
             _jit._module = native
         shape = shapes[label]
-        log["keyed"] = [(noise[: shape["keyed"]], bytes(range(32)))]
+        log["blake3_keyed"] = [(noise[: shape["keyed"]], bytes(range(32)))]
         raw = blob[: shape["lz4"]]
         log["lz4"] = [(lz4.frame.compress(raw, block_size=lz4.frame.BLOCKSIZE_MAX64KB, content_checksum=False,
                                           block_linked=True, store_size=False), len(raw))]
@@ -175,27 +175,29 @@ def main():
         data = fixtures(random.Random(1234), root, candidate)
         for label, log in data.items():
             cases = {}
-            for name in ("fields", "snappy", "snappy_text", "dictionary_values", "byte_arrays", "binary_levels",
+            for name in ("compact_fields", "snappy", "snappy_text", "dictionary_values", "byte_arrays", "binary_levels",
                          "unpack_bits", "list_column", "dense_lists", "records", "split_struct", "split_list",
-                         "encode_levels", "keyed", "lz4", "tensor_header_limits"):
+                         "encode_levels", "blake3_keyed", "lz4", "tensor_header_limits"):
                 calls = log.get(name)
                 if not calls:
                     continue
                 target = "snappy" if name == "snappy_text" else name
+                baseline_target = target if hasattr(baseline, target) else {"compact_fields": "fields", "blake3_keyed": "keyed"}[target]
                 valid = []
                 for call in calls:
                     try:
-                        getattr(baseline, target)(*call)
+                        getattr(baseline, baseline_target)(*call)
                         valid.append(call)
                     except (ValueError, EOFError):
                         pass  # Short page-header prefixes retry with a larger read.
-                cases[name] = (runner(baseline, target, valid), runner(candidate, target, valid))
+                cases[name] = (runner(baseline, baseline_target, valid), runner(candidate, target, valid))
 
             def chunker(module, data=log["chunk"]):
+                boundary = module.chunk_boundary if hasattr(module, "chunk_boundary") else module.boundary
                 def run():
                     start, begin = 0, time.perf_counter()
                     while start < len(data):
-                        start = module.boundary(data, start)
+                        start = boundary(data, start)
                     return time.perf_counter() - begin
                 return run
 
