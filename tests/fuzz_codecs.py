@@ -44,7 +44,7 @@ def outcome(fn):
 
 def check_case(rng, root, native, pool):
     from datashoal import SafeTensors as st
-    from datashoal import read_parquet, write_parquet
+    from datashoal import Parquet
     from datashoal import _compact, _jit, _parquet_codec
 
     count = rng.randrange(1, 129)
@@ -116,7 +116,7 @@ def check_case(rng, root, native, pool):
     specs = {k: st.wire.TensorData("U8", (len(v),), v) for k, v in weights.items()}
     st.save(path, specs, limits=limits)
     with st.load(path, limits=limits) as archive:
-        assert dict(zip(weights, pool.map(archive.read, weights))) == weights
+        assert dict(zip(weights, pool.map(archive.load, weights))) == weights
         for key, value in weights.items():
             assert b"".join(archive.chunks(key, size=rng.randrange(1, 65))) == value
     layout = st.wire.layout(path, limits=limits)
@@ -126,7 +126,7 @@ def check_case(rng, root, native, pool):
     with st.loads(
         st.dumps({"part": layout.select(key, rows=(left, right))}, limits=limits), limits=limits
     ) as archive:
-        assert archive.read("part") == weights[key][left:right]
+        assert archive.load("part") == weights[key][left:right]
     data = path.read_bytes()
     if rng.randrange(2):
         path.write_bytes(mutate(rng, data))
@@ -141,7 +141,7 @@ def check_case(rng, root, native, pool):
 
     def read_weights():
         with st.load(path, limits=limits) as archive:
-            return {k: archive.read(k) for k in archive.wire.tensors}
+            return {k: archive.load(k) for k in archive.wire.tensors}
 
     fast = outcome(read_weights)
     with patch.object(_jit, "_module", None):
@@ -152,16 +152,16 @@ def check_case(rng, root, native, pool):
         {"id": rng.randint(-100, 100), "labels": rng.choice([None, [], [None, "λ"], ["a", ""]])}
         for _ in range(rng.randrange(1, 15))
     ]
-    write_parquet(
+    Parquet.save(
         path,
         rows,
         schema={"id": "int32", "labels": ["string"]},
         compression=rng.choice(["none", "gzip"]),
         row_group_size=rng.randrange(1, 8),
     )
-    assert read_parquet(path).collect() == rows
+    assert Parquet.load(path).collect() == rows
     with patch.object(_jit, "_module", None):
-        assert list(read_parquet(path)) == rows
+        assert list(Parquet.load(path)) == rows
 
     # Alter a Parquet payload byte while preserving its index and page structure.
     from test_parquet import ARROW, PARQUET, ROWS
@@ -169,19 +169,19 @@ def check_case(rng, root, native, pool):
     encoded = bytearray(base64.b64decode(PARQUET))
     encoded[28] ^= 1 << rng.randrange(8)
     path.write_bytes(encoded)
-    fast = outcome(lambda: read_parquet(path).collect())
+    fast = outcome(lambda: Parquet.load(path).collect())
     with patch.object(_jit, "_module", None):
-        assert fast == outcome(lambda: read_parquet(path).collect())
+        assert fast == outcome(lambda: Parquet.load(path).collect())
 
-    from datashoal import read_arrow_ipc
+    from datashoal import ArrowIPC
 
     arrow = root / "rows.arrow"
     wire = base64.b64decode(ARROW)
     arrow.write_bytes(wire)
-    assert read_arrow_ipc(arrow).collect() == ROWS
+    assert ArrowIPC.load(arrow).collect() == ROWS
     # Vary all file truncation boundaries, including schema and batch frames.
     arrow.write_bytes(wire[: rng.randrange(len(wire))])
-    ok, prefix = outcome(lambda: read_arrow_ipc(arrow).collect())
+    ok, prefix = outcome(lambda: ArrowIPC.load(arrow).collect())
     if ok:
         assert prefix == ROWS[: len(prefix)]
 

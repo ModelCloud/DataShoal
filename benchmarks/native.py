@@ -31,7 +31,7 @@ import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from datashoal import _jit, read_parquet, write_parquet  # noqa: E402
+from datashoal import Parquet, _jit  # noqa: E402
 
 SIZES = {"small": 64, "medium": 8_000, "large": 200_000}
 WORDS = ["the", "model", "quantize", "token", "layer", "attention", "weight", "calibration",
@@ -100,9 +100,9 @@ def fixtures(rng, root, native):
             for dictionary in (True, False):
                 path = root / f"{label}-{int(dictionary)}.parquet"
                 pq.write_table(table, path, compression="snappy", use_dictionary=dictionary, row_group_size=n)
-                rows = read_parquet(path).collect()
+                rows = Parquet.load(path).collect()
             rows = [{"text": r["text"], "messages": r["messages"]} for r in rows[:50_000]]
-            write_parquet(root / f"{label}-w.parquet", rows, row_group_size=len(rows),
+            Parquet.save(root / f"{label}-w.parquet", rows, row_group_size=len(rows),
                           schema={"text": "string", "messages": [{"content": "string", "role": "string"}]})
         finally:
             _jit._module = native

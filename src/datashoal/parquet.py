@@ -593,7 +593,7 @@ class _ParquetDataset(Dataset):
         return _Cursor(groups())
 
 
-def read_parquet(path, *, columns=None):
+def _load(path, *, columns=None):
     """Return a repeatable row stream, optionally projecting top-level columns."""
     if isinstance(columns, str):
         raise TypeError("columns must be a sequence of column names")
@@ -601,7 +601,7 @@ def read_parquet(path, *, columns=None):
     return _ParquetDataset(path, selected)
 
 
-def read_parquet_buffers(path, column):
+def _load_buffers(path, column):
     """Yield typed, read-only page buffers of one flat numeric column without null values."""
     with mapped_file(path) as file:
         root, _, leaves, groups, footer = _metadata(file, (column,))
@@ -770,7 +770,7 @@ def _write_column(file, column, path, compression):
     return [(2, I64, offset), (3, STRUCT, meta)], size
 
 
-def write_parquet(path, rows, *, schema, row_group_size=1024, compression="none"):
+def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     """Atomically write row groups using an explicit mapping of names to types."""
     from ._compact import BINARY, I32, I64, LIST, STRUCT
 

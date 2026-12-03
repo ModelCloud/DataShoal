@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import load, read, read_parquet_buffers, write_parquet
+from datashoal import Parquet, load
 from datashoal import _mapped
 
 
@@ -62,9 +62,9 @@ class MappedTests(unittest.TestCase):
         first.write_text("one\n")
         second.write_text("two\n" + "x" * size + "\n")
         with small_windows() as regions:
-            self.assertEqual(read(first, second).take(1), [{"text": "one"}])
+            self.assertEqual(load([first, second], type="dataset").take(1), [{"text": "one"}])
             self.assertTrue(all(r.closed for r in regions))
-            rows = iter(read(first, second))
+            rows = iter(load([first, second], type="dataset"))
             self.assertEqual(next(rows)["text"], "one")
             self.assertEqual(next(rows)["text"], "two")
             self.assertTrue(regions[1].closed)
@@ -73,15 +73,15 @@ class MappedTests(unittest.TestCase):
         invalid = self.root / "bad.jsonl"
         invalid.write_text("broken\n" + "x" * size)
         with small_windows() as regions, self.assertRaises(ValueError):
-            read(invalid).collect()
+            load(invalid, type="dataset").collect()
         self.assertTrue(all(r.closed for r in regions))
 
     def test_parquet_output_lives_independently_of_mappings(self):
         p = self.root / "ids.parquet"
         n = mmap.ALLOCATIONGRANULARITY // 2
-        write_parquet(p, ({"id": i} for i in range(n)), schema={"id": "int32"}, row_group_size=n // 2)
+        Parquet.save(p, ({"id": i} for i in range(n)), schema={"id": "int32"}, row_group_size=n // 2)
         with small_windows() as regions:
-            pages = read_parquet_buffers(p, "id")
+            pages = Parquet.load_buffers(p, "id")
             first = next(pages)
             pages.close()
             self.assertTrue(all(r.closed for r in regions))
@@ -93,9 +93,9 @@ class MappedTests(unittest.TestCase):
         path = self.root / "parallel.parquet"
         # Eight independent groups exceed the parallel threshold together.
         rows = ({"text": "x" * 8192} for _ in range(1024))
-        write_parquet(path, rows, schema={"text": "string"}, row_group_size=128)
+        Parquet.save(path, rows, schema={"text": "string"}, row_group_size=128)
         with small_windows() as regions:
-            batches = read(path).batches(128)
+            batches = load(path, type="dataset").batches(128)
             self.assertEqual(len(next(batches)), 128)
             batches.close()
             self.assertGreater(len(regions), 1)
@@ -105,5 +105,5 @@ class MappedTests(unittest.TestCase):
         p = self.root / "empty.txt"
         p.touch()
         with small_windows() as regions:
-            self.assertEqual(read(p).collect(), [])
+            self.assertEqual(load(p, type="dataset").collect(), [])
             self.assertEqual(regions, [])

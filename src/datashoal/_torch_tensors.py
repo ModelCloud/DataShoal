@@ -114,7 +114,7 @@ def load_tensor(archive, name, device):
         raise ValueError("The PyTorch adapter requires a little-endian host")
     info = archive.wire.tensors[name]
     if info.dtype not in _DTYPES:
-        raise ValueError(f"PyTorch adapter does not support {info.dtype}. Use archive.read() for raw bytes.")
+        raise ValueError(f"PyTorch adapter does not support {info.dtype}. Use archive.load() for raw bytes.")
     dtype = _DTYPES[info.dtype]
     shape = info.shape
     if info.dtype == "F4":

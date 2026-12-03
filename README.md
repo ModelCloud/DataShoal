@@ -48,7 +48,7 @@ st.save("example.safetensors", {"scale": scale})
 
 with st.load("example.safetensors") as archive:
     assert archive.wire.tensors["scale"].shape == (2,)
-    assert unpack("<2f", archive.read("scale")) == (1.25, 2.5)
+    assert unpack("<2f", archive.load("scale")) == (1.25, 2.5)
 ```
 
 For large weights, iterate over `archive.chunks("scale")`. With PyTorch installed, `archive.torch("scale")` returns a writable tensor. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
@@ -59,10 +59,10 @@ Read your training files in a stable order. Filter out blank text, then select u
 
 ```python
 from pathlib import Path
-from datashoal import read
+from datashoal import load
 
 shards = sorted(Path("calibration").glob("train-*.jsonl.gz"))
-train = read(*shards).filter(lambda row: row["text"].strip())
+train = load(shards, type="dataset").filter(lambda row: row["text"].strip())
 calibration_rows = train.sample(128, seed=42)
 ```
 

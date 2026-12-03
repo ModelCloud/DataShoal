@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import hub
-from .dataset import read
+from .dataset import _read
 from . import wire
 from .safetensors import TensorLimits, _DEFAULT_LIMITS, _load_archive, _save_archive
 
@@ -58,21 +58,52 @@ def _cached_split(repo, split, config, commit, token, force):
                 for path in paths:
                     name = path.relative_to(root / "snapshots" / commit).as_posix()
                     hub._snapshot_file(repo, "dataset", root, commit, name, listing["files"][name], token, force=True)
-            return read(*paths)
+            return _read(*paths)
     return None
+
+
+def _permission(download):
+    if not isinstance(download, (bool, DownloadConfig)):
+        raise TypeError("download must be a boolean or DownloadConfig")
+    force = isinstance(download, DownloadConfig) and download.force
+    allow = download is not False
+    offline = hub._offline(not allow)
+    return force, allow, offline
+
+
+def _forced_offline(force, offline):
+    if force and offline:
+        raise PermissionError("HF_HUB_OFFLINE disables forced downloads")
+
+
+def _locate(source, repo_type, file, revision, download, token, provider):
+    """Resolve a local path or a cached (optionally downloaded) repository artifact."""
+    force, allow, offline = _permission(download)
+    if provider not in ("hf", "modelscope"):
+        raise ValueError("provider must be hf or modelscope")
+    if revision is None:
+        revision = "master" if provider == "modelscope" else "main"
+    local = Path(source).expanduser()
+    if local.exists() or isinstance(source, Path):
+        path = local / hub._relative(file) if file is not None else local
+        if not path.exists():
+            raise FileNotFoundError(path)
+        return path
+    _forced_offline(force, offline)
+    if provider == "modelscope":
+        from . import modelscope
+        return modelscope._artifact(source, repo_type, file, revision, token, not offline, force=force)
+    return hub._artifact(source, repo_type, file, revision, token, allow, force=force)
 
 
 def load(source, *, type, file=None, split=None, config="default", revision=None, download: bool | DownloadConfig = False, token=None, provider="hf", limits: TensorLimits | None = None):
     """Open a local path, a cached repository, an individual file, or a dataset split.
 
-    Whole repositories and model files return paths. Dataset files and named
-    splits return repeatable row streams. SafeTensors files return an archive context manager. Pass True or a DownloadConfig to permit network access.
+    Whole repositories and model files return paths. Dataset files, ordered lists of
+    local dataset shards and named splits return repeatable row streams. SafeTensors
+    files return an archive context manager. Pass True or a DownloadConfig to permit
+    network access.
     """
-    if not isinstance(download, (bool, DownloadConfig)):
-        raise TypeError("download must be a boolean or DownloadConfig")
-    force = isinstance(download, DownloadConfig) and download.force
-    allow_download = download is not False
-    offline = hub._offline(not allow_download)
     if type not in ("model", "dataset", "safetensors"):
         raise ValueError("type must be model, dataset or safetensors")
     if limits is not None:
@@ -80,40 +111,74 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
             raise ValueError("limits applies to SafeTensors archives")
         if not isinstance(limits, TensorLimits):
             raise TypeError("limits must be a TensorLimits instance")
-    repo_type = "model" if type == "safetensors" else type
     if split is not None and (file is not None or type != "dataset"):
         raise ValueError("split applies to a dataset and cannot be combined with file")
-    if provider not in ("hf", "modelscope"):
-        raise ValueError("provider must be hf or modelscope")
-    if revision is None:
-        revision = "master" if provider == "modelscope" else "main"
-    local = Path(source).expanduser()
-    if local.exists() or isinstance(source, Path):
-        if split is not None:
+    if isinstance(source, (list, tuple)):
+        if type != "dataset" or file is not None or split is not None:
+            raise ValueError("a list of local shards applies to datasets without file or split")
+        return _read(*source)
+    repo_type = "model" if type == "safetensors" else type
+    if split is not None:
+        force, _, offline = _permission(download)
+        if Path(source).expanduser().exists() or isinstance(source, Path):
             raise ValueError("choose a local split by supplying its shard path")
-        path = local / hub._relative(file) if file is not None else local
-        if not path.exists():
-            raise FileNotFoundError(path)
-        if type == "safetensors" and path.is_dir():
-            raise ValueError("Select a SafeTensors shard by filename")
-    elif type == "safetensors" and file is None:
-        raise ValueError("Select a SafeTensors repository shard with file=")
-    elif force and offline:
-        raise PermissionError("HF_HUB_OFFLINE disables forced downloads")
-    elif provider == "modelscope":
-        from . import modelscope
-        if split is not None:
+        if provider == "modelscope":
             raise ValueError("Select a ModelScope dataset shard by filename")
-        path = modelscope._artifact(source, repo_type, file, revision, token, not offline, force=force)
-    elif split is not None:
-        commit = hub._resolve_commit(source, revision, offline, token, force=force)
+        if provider != "hf":
+            raise ValueError("provider must be hf or modelscope")
+        _forced_offline(force, offline)
+        commit = hub._resolve_commit(source, revision or "main", offline, token, force=force)
         cached = _cached_split(source, split, config, commit, token, force)
         return cached if cached is not None else hub._split_rows(source, config, split, commit, token, offline, force=force)
-    else:
-        path = hub._artifact(source, repo_type, file, revision, token, allow_download, force=force)
+    if type == "safetensors" and file is None and not (Path(source).expanduser().exists() or isinstance(source, Path)):
+        raise ValueError("Select a SafeTensors repository shard with file=")
+    path = _locate(source, repo_type, file, revision, download, token, provider)
     if type == "safetensors":
+        if path.is_dir():
+            raise ValueError("Select a SafeTensors shard by filename")
         return _load_archive(path, limits=_DEFAULT_LIMITS if limits is None else limits)
-    return read(path) if type == "dataset" and path.is_file() else path
+    return _read(path) if type == "dataset" and path.is_file() else path
+
+
+class Parquet:
+    """Load and save Parquet shards."""
+
+    @staticmethod
+    def load(source, *, file=None, columns=None, revision=None, download: bool | DownloadConfig = False,
+             token=None, provider="hf"):
+        """Return a repeatable row stream, optionally projecting top-level columns."""
+        from .parquet import _load
+        return _load(_locate(source, "dataset", file, revision, download, token, provider), columns=columns)
+
+    @staticmethod
+    def load_buffers(source, column, *, file=None, revision=None, download: bool | DownloadConfig = False,
+                     token=None, provider="hf"):
+        """Yield typed, read-only page buffers of one flat numeric column without null values."""
+        from .parquet import _load_buffers
+        return _load_buffers(_locate(source, "dataset", file, revision, download, token, provider), column)
+
+    @staticmethod
+    def save(path, rows, *, schema, row_group_size=1024, compression="none"):
+        """Atomically write row groups using an explicit mapping of names to types."""
+        from .parquet import _save
+        return _save(path, rows, schema=schema, row_group_size=row_group_size, compression=compression)
+
+
+class ArrowIPC:
+    """Load uncompressed Arrow IPC streams such as saved Hugging Face shards."""
+
+    @staticmethod
+    def load(source, *, file=None, columns=None, revision=None, download: bool | DownloadConfig = False,
+             token=None, provider="hf"):
+        """Return a repeatable row stream of text, binary, integer and list columns."""
+        from .arrow import _load
+        return _load(_locate(source, "dataset", file, revision, download, token, provider), columns=columns)
+
+    @staticmethod
+    def sample(paths, count, *, rng, columns=None):
+        """Sample rows across ordered local shards in RNG order, decoding only selected batches."""
+        from .arrow import _sample
+        return _sample(paths, count, rng=rng, columns=columns)
 
 
 class _TorchRangeOperation:
@@ -143,7 +208,6 @@ class SafeTensors:
                     token=token, provider=provider, limits=limits)
 
     index = _TorchRangeOperation("CheckpointIndex")
-    read_tensors = _TorchRangeOperation("read_tensors")
 
     @staticmethod
     def save(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durable=False):
@@ -163,7 +227,7 @@ class SafeTensors:
         return _load_archive(data, limits=limits)
 
 
-def upload(source, repo, *, type, file=None, revision="main", message="Upload with DataShoal", token=None):
+def upload(source, repo, *, type, file=None, revision=None, message="Upload with DataShoal", token=None):
     """Upload a file or directory into an existing repository in one Hub commit."""
     import base64
     import os
@@ -171,6 +235,8 @@ def upload(source, repo, *, type, file=None, revision="main", message="Upload wi
 
     from ._xet_upload import store
     from .xet import _request, _Session
+
+    revision = "main" if revision is None else revision
 
     hub._repo_dir(repo, type)
     hub._relative(revision)

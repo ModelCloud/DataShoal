@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import DownloadConfig, load, modelscope
+from datashoal import DownloadConfig, load, modelscope, modelscope_compat
 
 
 class ModelScopeTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class ModelScopeTests(unittest.TestCase):
 
     def test_public_entry_points(self):
         for kind in ("model", "dataset"):
-            fetch = getattr(modelscope, kind + "_file_download")
+            fetch = getattr(modelscope_compat, kind + "_file_download")
             with patch.object(modelscope, "_get", side_effect=AssertionError), self.assertRaises(FileNotFoundError):
                 load("demo/shoal", type=kind, provider="modelscope")
             with patch.object(modelscope, "_get", side_effect=self.response) as calls:
@@ -64,9 +64,9 @@ class ModelScopeTests(unittest.TestCase):
     def test_never_publish_invalid_payload(self):
         replies = [self.response("listing", None), io.BytesIO(b"?" * len(self.body))]
         with patch.object(modelscope, "_get", side_effect=replies), self.assertRaisesRegex(ValueError, "Invalid"):
-            modelscope.snapshot_download("demo/shoal", local_files_only=False)
+            modelscope_compat.snapshot_download("demo/shoal", local_files_only=False)
         with self.assertRaises(FileNotFoundError):
-            modelscope.model_file_download("demo/shoal", "train.jsonl")
+            modelscope_compat.model_file_download("demo/shoal", "train.jsonl")
 
     def test_concurrent_cache_fill(self):
         overlap = threading.Barrier(2)
@@ -75,14 +75,14 @@ class ModelScopeTests(unittest.TestCase):
                 overlap.wait(timeout=5)
             return self.response(url, token)
         def fetch(_):
-            return modelscope.model_file_download("demo/shoal", "train.jsonl", local_files_only=False)
+            return modelscope_compat.model_file_download("demo/shoal", "train.jsonl", local_files_only=False)
         with patch.object(modelscope, "_get", side_effect=respond), ThreadPoolExecutor(2) as pool:
             paths = list(pool.map(fetch, range(2)))
         self.assertEqual(paths[0], paths[1])
         self.assertEqual(Path(paths[0]).read_bytes(), self.body)
         with patch.object(modelscope, "_get", side_effect=AssertionError):
-            self.assertEqual(modelscope.snapshot_download("demo/shoal"), str(Path(paths[0]).parent))
+            self.assertEqual(modelscope_compat.snapshot_download("demo/shoal"), str(Path(paths[0]).parent))
 
     def test_duplicate_page_rejected(self):
         with patch.object(modelscope, "_entries", return_value=[self.entry, self.entry]), self.assertRaises(ValueError):
-            modelscope.dataset_snapshot_download("demo/shoal", local_files_only=False)
+            modelscope_compat.dataset_snapshot_download("demo/shoal", local_files_only=False)

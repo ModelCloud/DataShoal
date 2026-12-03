@@ -43,7 +43,7 @@ def main():
 
         def ds_read():
             with st.load(source) as archive:
-                return archive.read("w")
+                return archive.load("w")
 
         def rust_read():
             with safe_open(source, framework="numpy") as archive:
