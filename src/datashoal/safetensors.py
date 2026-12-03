@@ -402,7 +402,7 @@ class _HeaderWriter:
         return self.buffer.getvalue()
 
 
-def write_safetensors(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
+def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
     """Atomically write named TensorData buffers or PyTorch tensors to a local file."""
     if not isinstance(limits, TensorLimits):
         raise TypeError("limits must be a TensorLimits instance")

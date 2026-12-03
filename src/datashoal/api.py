@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import hub
 from .dataset import read
-from .safetensors import TensorLimits, _DEFAULT_LIMITS, _load_archive
+from .safetensors import TensorData, TensorLimits, _DEFAULT_LIMITS, _load_archive, _save_archive
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -112,6 +112,25 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
     if type == "safetensors":
         return _load_archive(path, limits=_DEFAULT_LIMITS if limits is None else limits)
     return read(path) if type == "dataset" and path.is_file() else path
+
+
+class SafeTensors:
+    """Load and save tensor archives using DataShoal's cache and resource policies."""
+
+    TensorData = TensorData
+    TensorLimits = TensorLimits
+
+    @staticmethod
+    def load(source, *, file=None, revision=None, download: bool | DownloadConfig = False,
+             token=None, provider="hf", limits: TensorLimits | None = None):
+        """Return a context manager for one local or repository checkpoint shard."""
+        return load(source, type="safetensors", file=file, revision=revision, download=download,
+                    token=token, provider=provider, limits=limits)
+
+    @staticmethod
+    def save(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
+        """Atomically write named raw buffers or PyTorch tensors to a local archive."""
+        return _save_archive(path, tensors, metadata=metadata, limits=limits)
 
 
 def upload(source, repo, *, type, file=None, revision="main", message="Upload with DataShoal", token=None):

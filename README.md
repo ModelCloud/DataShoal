@@ -41,12 +41,12 @@ Save two weights from a Python buffer, then read them back. PyTorch is optional.
 
 ```python
 from struct import pack, unpack
-from datashoal import TensorData, load, write_safetensors
+from datashoal import SafeTensors as st
 
-scale = TensorData("F32", (2,), pack("<2f", 1.25, 2.5))
-write_safetensors("example.safetensors", {"scale": scale})
+scale = st.TensorData("F32", (2,), pack("<2f", 1.25, 2.5))
+st.save("example.safetensors", {"scale": scale})
 
-with load("example.safetensors", type="safetensors") as archive:
+with st.load("example.safetensors") as archive:
     assert archive.tensors["scale"].shape == (2,)
     assert unpack("<2f", archive.read("scale")) == (1.25, 2.5)
 ```

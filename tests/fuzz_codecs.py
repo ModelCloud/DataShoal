@@ -43,14 +43,8 @@ def outcome(fn):
 
 
 def check_case(rng, root, native, pool):
-    from datashoal import (
-        TensorData,
-        TensorLimits,
-        load,
-        read_parquet,
-        write_parquet,
-        write_safetensors,
-    )
+    from datashoal import SafeTensors as st
+    from datashoal import read_parquet, write_parquet
     from datashoal import _compact, _jit, _parquet_codec
 
     count = rng.randrange(1, 129)
@@ -95,7 +89,7 @@ def check_case(rng, root, native, pool):
         assert fast == outcome(lambda: _lz4(damaged_frame, len(payload)))
 
     path = root / "weights.safetensors"
-    limits = TensorLimits(
+    limits = st.TensorLimits(
         max_header_bytes=2048,
         max_tensors=4,
         max_rank=4,
@@ -104,9 +98,9 @@ def check_case(rng, root, native, pool):
         max_file_bytes=4096,
     )
     weights = {f"w{i}": rng.randbytes(rng.randrange(120)) for i in range(rng.randrange(1, 5))}
-    specs = {k: TensorData("U8", (len(v),), v) for k, v in weights.items()}
-    write_safetensors(path, specs, limits=limits)
-    with load(path, type="safetensors", limits=limits) as archive:
+    specs = {k: st.TensorData("U8", (len(v),), v) for k, v in weights.items()}
+    st.save(path, specs, limits=limits)
+    with st.load(path, limits=limits) as archive:
         assert dict(zip(weights, pool.map(archive.read, weights))) == weights
         for key, value in weights.items():
             assert b"".join(archive.chunks(key, size=rng.randrange(1, 65))) == value
@@ -123,7 +117,7 @@ def check_case(rng, root, native, pool):
         path.write_bytes(len(header).to_bytes(8, "little") + header + data[8 + length :])
 
     def read_weights():
-        with load(path, type="safetensors", limits=limits) as archive:
+        with st.load(path, limits=limits) as archive:
             return {k: archive.read(k) for k in archive.tensors}
 
     fast = outcome(read_weights)

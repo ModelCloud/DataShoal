@@ -15,7 +15,7 @@ import numpy as np
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
-from datashoal import TensorData, load, write_safetensors
+from datashoal import SafeTensors as st
 
 
 def main():
@@ -27,7 +27,7 @@ def main():
         parser.error("mib and runs must be positive")
     data = np.arange(args.mib * (1 << 18), dtype=np.int32)
     expected = hashlib.sha256(memoryview(data)).digest()
-    raw = {"w": TensorData("I32", data.shape, data)}
+    raw = {"w": st.TensorData("I32", data.shape, data)}
     arrays = {"w": data}
     chunk = 1 << 20
     with tempfile.TemporaryDirectory() as tmp:
@@ -36,13 +36,13 @@ def main():
         save_file(arrays, source)
 
         def ds_write():
-            write_safetensors(root / "ds", raw)
+            st.save(root / "ds", raw)
 
         def rust_write():
             save_file(arrays, root / "rust")
 
         def ds_read():
-            with load(source, type="safetensors") as archive:
+            with st.load(source) as archive:
                 return archive.read("w")
 
         def rust_read():
@@ -50,7 +50,7 @@ def main():
                 return archive.get_tensor("w").tobytes()
 
         def ds_chunks():
-            with load(source, type="safetensors") as archive:
+            with st.load(source) as archive:
                 yield from archive.chunks("w", size=chunk)
 
         def rust_chunks():
