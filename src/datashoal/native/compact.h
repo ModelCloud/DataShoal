@@ -114,6 +114,7 @@ static PyObject *compact_value(CompactReader *r, int type, int depth) {
         if (!fields)
             return NULL;
         int last = 0;
+        uint64_t seen = 0; // Field ids 0..63 are tracked without a dict probe.
         while ((p = compact_take(r, 1))) {
             int head = *p;
             if (!head)
@@ -141,7 +142,13 @@ static PyObject *compact_value(CompactReader *r, int type, int depth) {
             PyObject *key = PyLong_FromLong(last);
             if (!key)
                 break;
-            if (PyDict_Contains(fields, key) != 0) {
+            int duplicate;
+            if (last >= 0 && last < 64) {
+                duplicate = (seen >> last) & 1;
+                seen |= UINT64_C(1) << last;
+            } else
+                duplicate = PyDict_Contains(fields, key);
+            if (duplicate != 0) {
                 Py_DECREF(key);
                 pq_invalid("Duplicate compact field");
                 break;

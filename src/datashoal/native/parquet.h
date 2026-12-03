@@ -83,15 +83,27 @@ invalid:
     return pq_invalid("Invalid Parquet byte array");
 }
 
-static const char *pq_payload(PyObject *obj, int text, Py_ssize_t *size) {
-    if (text && PyUnicode_Check(obj))
-        return PyUnicode_AsUTF8AndSize(obj, size);
+// Size one value. Text is measured from its code points so CPython never
+// attaches a cached UTF-8 copy to caller strings.
+static int pq_payload_size(PyObject *obj, int text, Py_ssize_t *size) {
+    if (text && PyUnicode_Check(obj)) {
+        *size = ds_utf8_size(obj);
+        if (*size >= 0)
+            return 1;
+        // Let CPython raise its canonical UnicodeEncodeError for surrogates.
+        PyObject *encoded = PyUnicode_AsUTF8String(obj);
+        Py_XDECREF(encoded);
+        if (!encoded)
+            return 0;
+        PyErr_SetString(PyExc_ValueError, "Invalid Parquet text value");
+        return 0;
+    }
     if (!text && PyBytes_Check(obj)) {
         *size = PyBytes_GET_SIZE(obj);
-        return PyBytes_AS_STRING(obj);
+        return 1;
     }
     PyErr_SetString(PyExc_TypeError, "Invalid Parquet byte-array value");
-    return NULL;
+    return 0;
 }
 
 static PyObject *pq_pack_arrays(PyObject *self, PyObject *args) {
@@ -99,13 +111,14 @@ static PyObject *pq_pack_arrays(PyObject *self, PyObject *args) {
     int text;
     if (!PyArg_ParseTuple(args, "Op", &seq, &text))
         return NULL;
+    // Snapshot the values; str and bytes are immutable once referenced.
     PyObject *items = PySequence_Tuple(seq);
     if (!items)
         return NULL;
     Py_ssize_t count = PyTuple_GET_SIZE(items), total = 0;
     for (Py_ssize_t i = 0; i < count; ++i) {
         Py_ssize_t size;
-        if (!pq_payload(PyTuple_GET_ITEM(items, i), text, &size)) {
+        if (!pq_payload_size(PyTuple_GET_ITEM(items, i), text, &size)) {
             Py_DECREF(items);
             return NULL;
         }
@@ -119,17 +132,17 @@ static PyObject *pq_pack_arrays(PyObject *self, PyObject *args) {
     if (dest) {
         uint8_t *p = (uint8_t *)PyBytes_AS_STRING(dest);
         for (Py_ssize_t i = 0; i < count; ++i) {
-            Py_ssize_t size;
-            const char *value = pq_payload(PyTuple_GET_ITEM(items, i), text, &size);
-            if (!value) {
-                Py_DECREF(items);
-                Py_DECREF(dest);
-                return NULL;
+            PyObject *value = PyTuple_GET_ITEM(items, i);
+            uint8_t *start = p + 4;
+            if (text)
+                p = ds_utf8_encode(value, start);
+            else {
+                memcpy(start, PyBytes_AS_STRING(value), (size_t)PyBytes_GET_SIZE(value));
+                p = start + PyBytes_GET_SIZE(value);
             }
+            uint32_t size = (uint32_t)(p - start);
             for (int j = 0; j < 4; ++j)
-                *p++ = (uint8_t)((uint32_t)size >> (8 * j));
-            memcpy(p, value, size);
-            p += size;
+                start[j - 4] = (uint8_t)(size >> (8 * j));
         }
     }
     Py_DECREF(items);
@@ -151,6 +164,30 @@ static PyObject *pq_unpack_bits(PyObject *self, PyObject *args) {
     PyObject *result = PyList_New(count);
     if (!result)
         return NULL;
+    if (width <= 2 && count > 256) {
+        // Booleans and levels repeat at most four ints; resolve them once.
+        PyObject *values[4] = {NULL, NULL, NULL, NULL};
+        for (int j = 0; j <= (int)mask; ++j)
+            if (!(values[j] = PyLong_FromLong(j)))
+                goto fail;
+        for (Py_ssize_t i = 0; i < count; ++i) {
+            while (bits < width) {
+                acc |= (uint64_t)*p++ << bits;
+                bits += 8;
+            }
+            PyList_SET_ITEM(result, i, Py_NewRef(values[acc & mask]));
+            acc >>= width;
+            bits -= width;
+        }
+        for (int j = 0; j < 4; ++j)
+            Py_XDECREF(values[j]);
+        return result;
+    fail:
+        for (int j = 0; j < 4; ++j)
+            Py_XDECREF(values[j]);
+        Py_DECREF(result);
+        return NULL;
+    }
     for (Py_ssize_t i = 0; i < count; ++i) {
         while (bits < width) {
             acc |= (uint64_t)*p++ << bits;
@@ -184,27 +221,67 @@ static int pq_snappy_block(const uint8_t *p, const uint8_t *end, uint8_t *out, s
         return 0;
     size_t pos = 0;
     while (p < end) {
-        unsigned tag = *p++, kind = tag & 3;
-        size_t n = tag >> 2, offset = 0;
-        // Short tags dominate dictionary pages. Fixed-width copies let the
-        // compiler emit unaligned loads/stores without a variable-size memcpy.
-        if ((size_t)(end - p) >= 16 && size - pos >= 16) {
-            if (!kind && n < 16) {
-                memcpy(out + pos, p, 16);
-                pos += n + 1;
-                p += n + 1;
-                continue;
-            }
-            if (kind == 1 || (kind == 2 && n < 16)) {
-                size_t distance = kind == 1 ? ((n & 56) << 5) + p[0] : p[0] + ((unsigned)p[1] << 8);
-                if (distance >= 16 && distance <= pos) {
-                    memcpy(out + pos, out + pos - distance, 16);
-                    pos += kind == 1 ? (n & 7) + 4 : n + 1;
-                    p += kind;
+        // Fast zone: at least 20 input bytes (tag, offset, one 16-byte literal
+        // lane) and 80 output bytes (a 64-byte copy plus an 8-byte overshoot)
+        // remain. Every length and offset is still validated; lanes may only
+        // overshoot into output that later tags overwrite before success.
+        while ((size_t)(end - p) >= 20 && size - pos >= 80) {
+            unsigned tag = *p, kind = tag & 3;
+            uint8_t *dest = out + pos;
+            if (!kind) {
+                size_t n = (tag >> 2) + 1;
+                if (n <= 16) {
+                    memcpy(dest, p + 1, 16);
+                    p += 1 + n;
+                    pos += n;
                     continue;
                 }
+                if (n <= 60 && n < (size_t)(end - p)) {
+                    memcpy(dest, p + 1, n);
+                    p += 1 + n;
+                    pos += n;
+                    continue;
+                }
+                break; // Long literal: use the checked path below.
             }
+            size_t n, offset;
+            uint32_t word = read32(p + 1);
+            if (kind == 1) {
+                offset = ((size_t)(tag & 0xe0) << 3) | (word & 0xff);
+                n = ((tag >> 2) & 7) + 4;
+                p += 2;
+            } else {
+                offset = kind == 2 ? (word & 0xffff) : word;
+                n = (tag >> 2) + 1;
+                p += kind == 2 ? 3 : 5;
+            }
+            if (!offset || offset > pos)
+                return 0;
+            const uint8_t *src = dest - offset;
+            if (offset >= 16) {
+                memcpy(dest, src, 16);
+                for (size_t k = 16; k < n; k += 16)
+                    memcpy(dest + k, src + k, 16);
+            } else if (offset >= 8) {
+                for (size_t k = 0; k < n; k += 8)
+                    memcpy(dest + k, src + k, 8);
+            } else {
+                // Extend a short period byte by byte, then copy 8-byte lanes
+                // from a whole number of periods back.
+                for (size_t k = 0; k < 8; ++k)
+                    dest[k] = src[k];
+                size_t period = offset;
+                while (period < 8)
+                    period += offset;
+                for (size_t k = 8; k < n; k += 8)
+                    memcpy(dest + k, dest + k - period, 8);
+            }
+            pos += n;
         }
+        if (p == end)
+            break;
+        unsigned tag = *p++, kind = tag & 3;
+        size_t n = tag >> 2, offset = 0;
         if (!kind) {
             if (n >= 60) {
                 unsigned bytes = (unsigned)n - 59;
@@ -269,8 +346,11 @@ static PyObject *pq_snappy_range(const uint8_t *p, Py_ssize_t length, Py_ssize_t
     const uint8_t *end = p + length;
     uint8_t *out = (uint8_t *)PyBytes_AS_STRING(dest);
     int ok;
-    Py_BEGIN_ALLOW_THREADS ok = pq_snappy_block(p, end, out, (size_t)size);
-    Py_END_ALLOW_THREADS if (ok) return dest;
+    DS_NOGIL_BEGIN(size)
+    ok = pq_snappy_block(p, end, out, (size_t)size);
+    DS_NOGIL_END
+    if (ok)
+        return dest;
     Py_DECREF(dest);
     return pq_invalid("Invalid Snappy block");
 }
@@ -334,7 +414,17 @@ static PyObject *pq_binary_levels(PyObject *self, PyObject *args) {
                 goto invalid;
             while (n--) {
                 unsigned bits = *p++;
-                unsigned length = (unsigned)Py_MIN(8, count - pos);
+                if (count - pos >= 8) {
+                    // Spread bit j into byte j as 0 or 1 in one multiply.
+                    uint64_t v = ((uint64_t)bits * UINT64_C(0x0101010101010101)) &
+                                 UINT64_C(0x8040201008040201);
+                    v = ((v + UINT64_C(0x7F7F7F7F7F7F7F7F)) >> 7) & UINT64_C(0x0101010101010101);
+                    for (unsigned j = 0; j < 8; ++j)
+                        out[pos + j] = (uint8_t)(v >> (8 * j));
+                    pos += 8;
+                    continue;
+                }
+                unsigned length = (unsigned)(count - pos);
                 for (unsigned j = 0; j < length; ++j)
                     out[pos + j] = (bits >> j) & 1;
                 pos += length;
@@ -388,8 +478,20 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
     uint64_t acc = 0;
     int bits = 0;
     for (Py_ssize_t i = 0; i < groups * 8; ++i) {
-        unsigned long value = i < count ? PyLong_AsUnsignedLong(PyTuple_GET_ITEM(items, i)) : 0;
-        if (PyErr_Occurred() || value >= (UINT64_C(1) << width)) {
+        unsigned long value = 0;
+        if (i < count) {
+            PyObject *item = PyTuple_GET_ITEM(items, i);
+#if PY_VERSION_HEX >= 0x030C0000
+            // Small exact ints skip the generic conversion; others keep its errors.
+            Py_ssize_t small;
+            if (PyLong_CheckExact(item) && PyUnstable_Long_IsCompact((PyLongObject *)item) &&
+                (small = PyUnstable_Long_CompactValue((PyLongObject *)item)) >= 0)
+                value = (unsigned long)small;
+            else
+#endif
+                value = PyLong_AsUnsignedLong(item);
+        }
+        if ((value == (unsigned long)-1 && PyErr_Occurred()) || value >= (UINT64_C(1) << width)) {
             Py_DECREF(result);
             Py_DECREF(items);
             if (PyErr_Occurred())
@@ -464,9 +566,19 @@ static PyObject *pq_list_column(PyObject *self, PyObject *args) {
     if (!width || PyTuple_GET_SIZE(values) != width || PyTuple_GET_SIZE(maxima) != width ||
         (group ? PyTuple_GET_SIZE(names) != width : width != 1))
         return pq_invalid("Invalid list fields");
-    Py_ssize_t *consumed = PyMem_Calloc(width, sizeof(*consumed));
+    // One allocation holds per-field cursors and the hoisted maximum levels.
+    Py_ssize_t *consumed = PyMem_Calloc((size_t)width, 2 * sizeof(*consumed));
     if (!consumed)
         return PyErr_NoMemory();
+    Py_ssize_t *maximum_of = consumed + width;
+    for (Py_ssize_t j = 0; j < width; j++) {
+        long value = PyLong_AsLong(PyTuple_GET_ITEM(maxima, j));
+        if (value == -1 && PyErr_Occurred()) {
+            PyMem_Free(consumed);
+            return NULL;
+        }
+        maximum_of[j] = value;
+    }
     PyObject *rows = PyList_New(0), *items = NULL, *item = NULL;
     if (!rows)
         goto fail;
@@ -491,9 +603,9 @@ static PyObject *pq_list_column(PyObject *self, PyObject *args) {
         if (group && level >= item_level && !(item = PyDict_New()))
             goto fail;
         for (Py_ssize_t j = 0; j < width; j++) {
-            long d = PyLong_AsLong(PyTuple_GET_ITEM(PyTuple_GET_ITEM(defs, j), i));
-            long maximum = PyLong_AsLong(PyTuple_GET_ITEM(maxima, j));
-            if (PyErr_Occurred())
+            long d = j ? PyLong_AsLong(PyTuple_GET_ITEM(PyTuple_GET_ITEM(defs, j), i)) : level;
+            long maximum = (long)maximum_of[j];
+            if (d == -1 && PyErr_Occurred())
                 goto fail;
             if (Py_MIN(d, item_level) != Py_MIN(level, item_level))
                 goto invalid;

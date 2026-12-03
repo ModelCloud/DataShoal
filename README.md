@@ -130,6 +130,23 @@ Median elapsed time for one 64 MiB integer tensor on an Apple M5 Ultra. Lower is
 
 DataShoal publishes writes atomically. [Benchmark details and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#safetensors-file-io)
 
+## Native accelerator benchmarks
+
+Speedup of the current JIT accelerator over the previous release on identical inputs. Each cell is the median ratio of 15 alternating rounds with both builds loaded in one process.
+
+| Entry point | Used by | Small | Medium | Large |
+| --- | --- | ---: | ---: | ---: |
+| LZ4 frame decode | Xet downloads | **2.00x** | **3.49x** | **4.12x** |
+| Keyed BLAKE3 (64 B / 4 KiB / 64 KiB) | Xet hashing | 1.26x | **1.94x** | **3.23x** |
+| Content-defined chunking | Xet uploads | **1.48x** | **1.98x** | **2.10x** |
+| Positional tensor read (1 / 64 / 256 MiB) | SafeTensors | 1.00x | **1.51x** | **2.56x** |
+| Level encoding | Parquet writes | **1.59x** | **1.79x** | **1.71x** |
+| Repetition levels | Parquet reads | **1.54x** | **1.66x** | **1.41x** |
+| Snappy page decode | Parquet reads | **1.32x** | 1.18x | 1.17x |
+| Page and footer metadata | Parquet reads | 1.18x | 1.18x | 1.19x |
+
+String, dictionary and record assembly spend their time creating Python objects and stay within 5% of the previous release. Text packing no longer attaches a cached UTF-8 copy to every non-ASCII input string. That copy previously kept 15.3 MiB alive after writing a 15.7 MiB file. Measured on x86-64 with CPython 3.14.4. [Reproduce with `benchmarks/native.py`](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#native-accelerator)
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
