@@ -83,7 +83,7 @@ def _inventory(base, kind, revision, token):
 
 
 def _identity(stat):
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    return list(hub._file_identity(stat))
 
 
 def _matches(path, entry, checks):

@@ -64,6 +64,16 @@ def _open(url, token):
     return urlopen(request, timeout=60)
 
 
+def _file_identity(stat):
+    """Identify a filesystem object across stat() and fstat().
+
+    Windows reports metadata change time, which can move when access time is
+    refreshed during a read. The file ID and write time already identify content.
+    """
+    identity = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    return identity if os.name == "nt" else identity + (stat.st_ctime_ns,)
+
+
 _REPLACE_ATTEMPTS = 20
 
 

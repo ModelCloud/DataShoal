@@ -7,6 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from threading import Lock
 
+from .hub import _file_identity as file_identity
 from .safetensors import WireHeader, WireTensor, _load_archive, _DEFAULT_LIMITS
 
 
@@ -48,13 +49,6 @@ class StoredTensor:
     name: str
     wire: WireTensor
     identity: tuple
-
-
-def file_identity(stat):
-    # Windows reports metadata change time, which can move when access time is
-    # refreshed during a read. The file ID and write time already identify content.
-    identity = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
-    return identity if os.name == "nt" else identity + (stat.st_ctime_ns,)
 
 
 _cache = OrderedDict()
