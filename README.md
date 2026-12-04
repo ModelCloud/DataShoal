@@ -16,13 +16,33 @@ DataShoal is a small Python library for loading datasets and reading, writing an
 - **Use threads with the GIL disabled.** Independent readers can run concurrently on free-threaded CPython. Threads sharing one iterator divide its rows between them.
 - **Work with model hubs.** Download files or snapshots from Hugging Face and ModelScope, upload to Hugging Face using native Xet support, or opt into HF-compatible imports for supported downstream consumers.
 
-## Usage
+## Install
 
-Install from GitHub with Python 3.11 or newer:
+DataShoal needs Python 3.11 or newer. Wheels ship C sources, not binaries: the native extension builds on first use when a C11 compiler and CPython headers are available, and a Python fallback runs otherwise.
+
+With pip from PyPI:
 
 ```sh
-python -m pip install git+https://github.com/ModelCloud/DataShoal.git
+pip install datashoal
 ```
+
+With uv from PyPI:
+
+```sh
+uv pip install datashoal
+# or add it to a uv project
+uv add datashoal
+```
+
+From source:
+
+```sh
+git clone https://github.com/ModelCloud/DataShoal.git
+cd DataShoal
+pip install .        # or: uv pip install .
+```
+
+## Usage
 
 ### 1. Preview a local dataset
 
