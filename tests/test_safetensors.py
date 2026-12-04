@@ -261,6 +261,7 @@ class SafeTensorsTests(unittest.TestCase):
             self.assertEqual(module.wire_read_bytes(fd, 3, 0, True), bytearray())
             self.assertEqual(module.wire_read_bytes(fd, 1, 2, False), b"bc")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows cannot replace a file held open by a reader")
     def test_reader_keeps_original_file_and_close_during_read(self):
         st.save(self.path, {"w": st.wire.TensorData("U8", (3,), b"old")})
         entered, finish = threading.Event(), threading.Event()

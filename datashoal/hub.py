@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -24,7 +25,7 @@ def _home():
     return Path(os.getenv("HF_HOME", default)).expanduser()
 
 
-def _repo_dir(repo, kind="dataset"):
+def _repo_key(repo, kind="dataset"):
     if kind not in ("model", "dataset"):
         raise ValueError("type must be model or dataset")
     parts = repo.split("/")
@@ -33,7 +34,13 @@ def _repo_dir(repo, kind="dataset"):
         for part in parts
     ):
         raise ValueError(f"Invalid dataset repo ID: {repo!r}")
-    return Path(os.getenv("HF_HUB_CACHE", _home() / "hub")).expanduser() / (kind + "s--" + "--".join(parts))
+    return kind + "s--" + "--".join(parts)
+
+
+def _repo_dir(repo, kind="dataset"):
+    key = _repo_key(repo, kind)
+    cache = os.getenv("HF_HUB_CACHE")
+    return (Path(cache).expanduser() if cache else _home() / "hub") / key
 
 
 def _relative(name):
@@ -57,6 +64,25 @@ def _open(url, token):
     return urlopen(request, timeout=60)
 
 
+_REPLACE_ATTEMPTS = 20
+
+
+def _replace(temporary, path):
+    """Publish a finished temporary file, retrying transient Windows sharing errors.
+
+    Windows refuses to replace a file while another thread has it open, so concurrent
+    cache readers can briefly block publication even though every write is complete.
+    """
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(min(0.005 * 2**attempt, 0.1))
+
+
 @contextmanager
 def _atomic(path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -65,7 +91,7 @@ def _atomic(path):
         try:
             yield tmp
             tmp.close()
-            os.replace(temporary, path)
+            _replace(temporary, path)
         finally:
             tmp.close()
             temporary.unlink(missing_ok=True)
@@ -202,7 +228,8 @@ def _artifact(repo, kind, filename, revision, token, allow_download, *, force=Fa
 def _viewer(repo, endpoint, params, commit, token, offline, validate, *, force=False):
     query = urlencode(dict(dataset=repo, **params, revision=commit))
     url = f"{_VIEWER}/{endpoint}?{query}"
-    cache = Path(os.getenv("HF_DATASETS_CACHE", _home() / "datasets")).expanduser()
+    cache = os.getenv("HF_DATASETS_CACHE")
+    cache = Path(cache).expanduser() if cache else _home() / "datasets"
     directory = Path(os.getenv("HF_DATASETS_DOWNLOADED_DATASETS_PATH", cache / "downloads")).expanduser()
     path = directory / hashlib.sha256(url.encode()).hexdigest()
     if not force and path.is_file():

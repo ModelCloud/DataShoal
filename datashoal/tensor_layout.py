@@ -51,7 +51,10 @@ class StoredTensor:
 
 
 def file_identity(stat):
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    # Windows reports metadata change time, which can move when access time is
+    # refreshed during a read. The file ID and write time already identify content.
+    identity = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    return identity if os.name == "nt" else identity + (stat.st_ctime_ns,)
 
 
 _cache = OrderedDict()

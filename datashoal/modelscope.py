@@ -114,7 +114,7 @@ def _matches(path, entry, checks):
 
 
 def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, endpoint=None, *, force=False):
-    hub._repo_dir(repo, kind)
+    hub._repo_key(repo, kind)
     if repo.count("/") != 1:
         raise ValueError("ModelScope requires an owner/repository ID")
     hub._relative(revision)

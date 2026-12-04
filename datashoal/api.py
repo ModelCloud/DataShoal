@@ -238,7 +238,7 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
 
     revision = "main" if revision is None else revision
 
-    hub._repo_dir(repo, type)
+    hub._repo_key(repo, type)
     hub._relative(revision)
     if hub._offline(False):
         raise PermissionError("HF_HUB_OFFLINE disables uploads")
