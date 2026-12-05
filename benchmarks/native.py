@@ -202,25 +202,28 @@ def main():
                 return run
 
             cases["boundary"] = (chunker(baseline), chunker(candidate))
-            if hasattr(candidate, "wire_read_bytes"):
+            if hasattr(candidate, "wire_read"):
                 path, size = log["tensor"]
                 fd = os.open(path, os.O_RDONLY)
 
-                def reader(module, fd=fd, size=size):
-                    read_bytes = module.wire_read_bytes if hasattr(module, "wire_read_bytes") else module.tensor_read
+                def reader(read, fd=fd, size=size):
                     def run():
                         start = time.perf_counter()
-                        read_bytes(fd, 0, size, False)
+                        read(fd, 0, size, False)
                         return time.perf_counter() - start
                     return run
 
-                cases["wire_read_bytes"] = (reader(baseline), reader(candidate))
+                # Older benchmark checkouts used these two names for the same reader.
+                baseline_read = getattr(baseline, "wire_read", None) or getattr(baseline, "wire_read_bytes", None)
+                if baseline_read is None:
+                    baseline_read = baseline.tensor_read
+                cases["wire_read"] = (reader(baseline_read), reader(candidate.wire_read))
             for name, (old, new) in cases.items():
                 a, b, ratio = compare(old, new, args.rounds)
                 results[f"{name}/{label}"] = {"baseline": a, "candidate": b, "speedup": ratio}
                 print(f"{name:22s} {label:6s} baseline {a * 1e6:12.1f} us  candidate {b * 1e6:12.1f} us  "
                       f"{ratio:5.2f}x", flush=True)
-            if "tensor" in log and hasattr(candidate, "wire_read_bytes"):
+            if "tensor" in log and hasattr(candidate, "wire_read"):
                 os.close(fd)
     if args.json:
         args.json.write_text(json.dumps(results, indent=1))

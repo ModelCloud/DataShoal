@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import concurrent.futures
+import os
 import random
 import threading
 import unittest
@@ -206,9 +207,8 @@ class NativeTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             _native.pack_arrays([b"x"], True)
 
-    @unittest.skipUnless(hasattr(_native, "wire_read_bytes"), "positional reads unavailable")
-    def test_wire_read_bytes_parallel_and_truncated(self):
-        import os
+    @unittest.skipIf(os.name == "nt", "POSIX reader unavailable")
+    def test_wire_read_parallel_and_truncated(self):
         import tempfile
 
         data = random.Random(4).randbytes(1 << 20) * 40  # Crosses the parallel threshold.
@@ -219,12 +219,12 @@ class NativeTests(unittest.TestCase):
             fd = os.open(path, os.O_RDONLY)
             try:
                 for start, size in ((0, len(data)), (12345, len(data) - 12345 - 7), (1, 33 << 20)):
-                    self.assertEqual(_native.wire_read_bytes(fd, start, size, False), data[start : start + size])
-                    copy = _native.wire_read_bytes(fd, start, size, True, 1 << 20)
+                    self.assertEqual(_native.wire_read(fd, start, size, False), data[start : start + size])
+                    copy = _native.wire_read(fd, start, size, True, 1 << 20)
                     self.assertIsInstance(copy, bytearray)
                     self.assertEqual(copy, data[start : start + size])
                 with self.assertRaises(ValueError):
-                    _native.wire_read_bytes(fd, 1, len(data), False)
+                    _native.wire_read(fd, 1, len(data), False)
             finally:
                 os.close(fd)
 

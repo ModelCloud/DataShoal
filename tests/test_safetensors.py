@@ -235,7 +235,13 @@ class SafeTensorsTests(unittest.TestCase):
         data = b"abcde" * 1_750_000
         st.save(self.path, {"w": st.wire.TensorData("U8", (len(data),), data)})
         with st.load(self.path) as archive:
-            self.assertEqual(archive.read("w"), data)
+            module = implementation.native()
+            if module is not None and os.name != "nt":
+                with patch.object(module, "wire_read", wraps=module.wire_read) as read:
+                    self.assertEqual(archive.read("w"), data)
+                    read.assert_called_once()
+            else:
+                self.assertEqual(archive.read("w"), data)
             start, end = archive.chunks("w")
             self.assertEqual(start + end, data)
             with patch.object(implementation, "native", return_value=None):
@@ -246,20 +252,20 @@ class SafeTensorsTests(unittest.TestCase):
 
     def test_native_bounds(self):
         module = implementation.native()
-        if not hasattr(module, "wire_read_bytes"):
+        if module is None or os.name == "nt":
             self.skipTest("POSIX native reader unavailable")
         self.path.write_bytes(b"abc")
         with self.path.open("rb") as file:
             fd = file.fileno()
             for pos, size in [(-1, 0), (0, -1), (1, 3), (3, 1), (sys.maxsize, 1)]:
                 with self.assertRaises(ValueError):
-                    module.wire_read_bytes(fd, pos, size, False)
+                    module.wire_read(fd, pos, size, False)
             with self.assertRaises(ValueError):
-                module.wire_read_bytes(fd, 0, 3, False, 1, 2)
+                module.wire_read(fd, 0, 3, False, 1, 2)
             with self.assertRaises(ValueError):
-                module.wire_read_bytes(fd, 0, 3, False, 0)
-            self.assertEqual(module.wire_read_bytes(fd, 3, 0, True), bytearray())
-            self.assertEqual(module.wire_read_bytes(fd, 1, 2, False), b"bc")
+                module.wire_read(fd, 0, 3, False, 0)
+            self.assertEqual(module.wire_read(fd, 3, 0, True), bytearray())
+            self.assertEqual(module.wire_read(fd, 1, 2, False), b"bc")
 
     @unittest.skipIf(sys.platform == "win32", "Windows cannot replace a file held open by a reader")
     def test_reader_keeps_original_file_and_close_during_read(self):

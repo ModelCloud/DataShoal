@@ -197,7 +197,7 @@ static PyObject *st_read(PyObject *self, PyObject *args) {
     int fd, writable;
     long long start;
     Py_ssize_t size, chunk = 8 * 1024 * 1024, limit = 1 << 30;
-    if (!PyArg_ParseTuple(args, "iLnp|nn", &fd, &start, &size, &writable, &chunk, &limit))
+    if (!PyArg_ParseTuple(args, "iLnp|nn:wire_read", &fd, &start, &size, &writable, &chunk, &limit))
         return NULL;
     if (limit < 0 || size > limit) {
         PyErr_SetString(PyExc_ValueError, "SafeTensors read exceeds materialization limit");
