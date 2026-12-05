@@ -401,6 +401,7 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
 #include "parquet.h"
 #include "safetensors.h"
 #include "compact.h"
+#include "template.h"
 
 static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NULL},
                                 {"binary_levels", pq_binary_levels, METH_VARARGS, NULL},
@@ -423,6 +424,8 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"blake3_keyed", keyed, METH_VARARGS, NULL},
                                 {"chunk_boundary", boundary, METH_VARARGS, NULL},
                                 {"lz4", lz4, METH_VARARGS, NULL},
+                                {"template_compile", tpl_compile, METH_O, NULL},
+                                {"template_render", tpl_render, METH_VARARGS, NULL},
                                 {NULL, NULL, 0, NULL}};
 static PyModuleDef_Slot slots[] = {
 #if PY_VERSION_HEX >= 0x030d0000

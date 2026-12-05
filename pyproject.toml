@@ -7,8 +7,8 @@ backend-path = ["."]
 
 [project]
 name = "datashoal"
-version = "0.1.0"
-description = "Cache-first datasets and model artifacts with native Xet transfers"
+version = "0.1.1"
+description = "Low-level data ingestion and processing for LLM modeling and quantization"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["logbar>=0.4.16"]

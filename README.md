@@ -2,23 +2,25 @@
 
 <h1 align="center"><img src="https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/datashoal.png" width="520" alt="DataShoal"></h1>
 
-DataShoal is a small Python library for loading datasets and reading, writing and streaming SafeTensors checkpoints. Use it to sample calibration rows for GPT-QModel or read individual weights from a local file or your Hugging Face or ModelScope cache. PyTorch is optional. **By default, `load()` makes zero network requests.**
+DataShoal is a fast, lightweight data ingestion and processing library for LLM modeling and quantization. It provides reusable building blocks for streaming calibration data, reading and writing checkpoint weights, moving model artifacts, and generating source from templates. Its only Python dependency is LogBar, a logging library with zero dependencies of its own. Local and cached reads work offline by default. [LogBar](https://github.com/ModelCloud/LogBar)
 
 [Documentation wiki](https://github.com/ModelCloud/DataShoal/wiki) · [Python API](https://github.com/ModelCloud/DataShoal/wiki/API-Reference) · [Native ABI](https://github.com/ModelCloud/DataShoal/wiki/Native-Extension-ABI) · [Quickstart](https://github.com/ModelCloud/DataShoal/wiki/Installation-and-Quickstart)
 
-## Features
+## Supported data and formats
 
-- **Stream and sample.** Read JSON, JSONL, CSV, text, Parquet and supported Arrow streams. Filter, transform, batch or sample rows while keeping nested chat messages and token IDs intact.
-- **Stay offline by default.** Reuse completed files from your existing cache. Pass `download=True` to allow a fetch. DataShoal verifies new artifact downloads before publishing them to the cache.
-- **Keep the install small.** LogBar is the only required package. DataShoal handles calibration and artifact transfers without installing NumPy, pandas, PyArrow, HF Datasets or the Hub SDK.
-- **Read and write Parquet directly.** Select just the columns you need. Frequently used codecs compile locally on first use; a Python fallback runs when a compiler is unavailable.
-- **Read and write SafeTensors.** Inspect shards, stream weights, or copy selected rows into a new checkpoint. With PyTorch installed, index several shards and load just the weights or rows your model needs. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
-- **Use threads with the GIL disabled.** Independent readers can run concurrently on free-threaded CPython. Threads sharing one iterator divide its rows between them.
-- **Work with model hubs.** Download files or snapshots from Hugging Face and ModelScope, upload to Hugging Face using native Xet support, or opt into HF-compatible imports for supported downstream consumers.
+| Data | Inputs and formats | What you can do |
+| --- | --- | --- |
+| Text and structured records | Plain text, JSON, JSONL, CSV, Python row iterables, or ordered shards. Text formats also support gzip and, on Python 3.14+, Zstandard. | Stream, sample, filter, transform, and batch rows. Preserve nested chat messages, token IDs, and attention masks. |
+| Columnar datasets | Parquet and supported uncompressed Arrow IPC streams, including compatible Hugging Face dataset shards. Parquet supports booleans, integers, floats, strings, binary values, lists, and structs. | Project columns, stream Python rows, sample Arrow rows, read flat numeric Parquet buffers, and write Parquet. |
+| Model weights | SafeTensors files, in-memory archives, and sharded checkpoint indexes. | Validate metadata, read selected weights or byte ranges, stream tensor data, and write archives. PyTorch tensor and shard-index operations are optional. |
+| Model and dataset artifacts | Local paths, Hugging Face and ModelScope caches and repositories. | Resolve cached files and snapshots, opt in to downloads, or upload to Hugging Face through native Xet support. |
+| Source and plain-text templates | A Jinja2-compatible subset and plain Python dictionaries, lists, tuples, and scalar values. | Compile once and render repeatedly with the C11 engine. See [native templates](#native-templates). |
+
+DataShoal supports free-threaded CPython. Independent readers and renders can run concurrently with the GIL disabled.
 
 ## Install
 
-DataShoal needs Python 3.11 or newer. Wheels ship C sources, not binaries: the native extension builds on first use when a C11 compiler and CPython headers are available, and a Python fallback runs otherwise.
+DataShoal needs Python 3.11 or newer. Wheels ship C source. The native extension builds locally on first use with a C11 compiler and matching CPython headers. Codec operations have Python fallbacks. The template engine requires the native extension.
 
 With pip from PyPI:
 
@@ -86,7 +88,7 @@ train = load(shards, type="dataset").filter(lambda row: row["text"].strip())
 calibration_rows = train.sample(128, seed=42)
 ```
 
-### 4. Fetch once and calibrate offline
+### 4. Fetch once and process offline
 
 Pin a public calibration dataset to a specific revision. Run the first call on a connected machine to populate its cache. Later runs using that cache can omit download permission entirely.
 
@@ -101,15 +103,41 @@ load(repo, **shard, download=True)
 calibration_rows = load(repo, **shard).sample(128, seed=42)
 ```
 
-With a loaded GPT-QModel `model`, pass those rows directly to quantization:
+For checkpoints, `load("org/model", type="model")` returns a cached snapshot directory. Add `file="config.json"` to get one file, or `provider="modelscope"` to select ModelScope. See the wiki for [loading options](https://github.com/ModelCloud/DataShoal/wiki/Loading-Reference), [Hub uploads](https://github.com/ModelCloud/DataShoal/wiki/Xet-and-Uploads) and [HF compatibility](https://github.com/ModelCloud/DataShoal/wiki/Hugging-Face-Compatibility).
+
+## Native templates
+
+`datashoal.templates.Template` implements a bounded, data-only subset of Jinja2 syntax for generating source and plain text. It supports `{{ name }}`, dotted dictionary lookups, `if` with optional `not`, `for` over lists and tuples, `else`, loop counters, comments, and ASCII whitespace trimming with `-`. It uses strict lookups and accepts plain dictionaries with string keys, lists, tuples, strings, signed 64-bit integers, floats, booleans, and `None`.
 
 ```python
-from gptqmodel.quantization import CalibrationConfig
+from datashoal.templates import Template
 
-model.quantize(CalibrationConfig(dataset=calibration_rows, batch_size=1))
+template = Template(
+    "{% for kernel in kernels %}"
+    "void {{ kernel.name }}();"
+    "{% if not loop.last %}\n{% endif %}"
+    "{% endfor %}"
+)
+assert template.render(kernels=[{"name": "pack"}, {"name": "unpack"}]) == "void pack();\nvoid unpack();"
 ```
 
-For checkpoints, `load("org/model", type="model")` returns a cached snapshot directory. Add `file="config.json"` to get one file, or `provider="modelscope"` to select ModelScope. See the wiki for [loading options](https://github.com/ModelCloud/DataShoal/wiki/Loading-Reference), [Hub uploads](https://github.com/ModelCloud/DataShoal/wiki/Xet-and-Uploads) and [HF compatibility](https://github.com/ModelCloud/DataShoal/wiki/Hugging-Face-Compatibility).
+The subset excludes macros, filters, assignment, arithmetic, function calls, object attributes, file includes, template inheritance, and HTML autoescaping. Rendering copies and validates the input data, enforces limits on source size, nesting, work, and output, and inserts scalar text verbatim. Each template is limited to 1 MiB of source and 16 MiB of rendered output. Use caller-controlled templates and validate values for the destination language when generating source or HTML. [Template API and limits](https://github.com/ModelCloud/DataShoal/wiki/API-Reference#native-templates)
+
+## Size and speed
+
+The full DataShoal implementation is **6,597 nonblank source lines** with **one Python dependency**, LogBar. The C11 template engine and its Python API account for 687 of those lines. On the workloads below, DataShoal rendered source **2.6× faster than Jinja2**, read owned weight bytes **2.7× faster than SafeTensors**, and collected Parquet chat rows in about the same time as PyArrow.
+
+| Workload | Reference implementation | DataShoal LOC | Reference LOC | DataShoal | Reference |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,597 | 72,760 | 32.90 ms | **32.38 ms** |
+| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,597 | 43,311 | **32.90 ms** | 73.06 ms |
+| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,597 | 43,311 | 32.90 ms | **30.69 ms** |
+| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,597 | 72,760 | **1.79 ms** | 4.30 ms |
+| Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | **8.23 ms** | 22.40 ms |
+| Write 64 MiB of I32 weights from the same contiguous array | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | 38.57 ms | **37.32 ms** |
+| Render 810 CUDA declarations from a warm, compiled template | Jinja2 3.1.6 | 6,597 | 11,692 | **1.17 ms** | 2.99 ms |
+
+Times are warm medians on an NVIDIA GB10 host with Linux arm64 and CPython 3.12.14. Lower is faster. The Parquet and SafeTensors comparisons use 11 rounds. The template benchmark uses 101 renders. Each comparison checks equivalent output. LOC counts package implementation source with tests, benchmarks, vendored directories, and generated binaries excluded. PyArrow's count covers its Python bindings. SafeTensors' count includes the Python bindings and Rust core. The packages cover different features and the counts exclude their transitive dependencies. [Benchmark methods and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
 
 ## Parquet benchmarks
 
@@ -199,3 +227,7 @@ Hugging Face Hub. Please credit Hugging Face’s Xet team when citing the protoc
   url    = {https://github.com/safetensors/safetensors}
 }
 ```
+
+## Used by
+
+GPT-QModel uses DataShoal to streamline and accelerate data processing for LLM quantization. [Project](https://github.com/ModelCloud/GPTQModel)
