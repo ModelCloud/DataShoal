@@ -418,7 +418,7 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"snappy_region", pq_snappy_region, METH_VARARGS, NULL},
                                 {"wire_check_header", st_header_limits, METH_VARARGS, NULL},
 #ifndef MS_WINDOWS
-                                {"wire_read_bytes", st_read, METH_VARARGS, NULL},
+                                {"wire_read", st_read, METH_VARARGS, NULL},
 #endif
                                 {"snappy", pq_snappy, METH_VARARGS, NULL},
                                 {"blake3_keyed", keyed, METH_VARARGS, NULL},

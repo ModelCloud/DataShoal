@@ -328,8 +328,8 @@ class _Archive:
                     raise ValueError("Truncated SafeTensors tensor")
                 return data
             module = native()
-            if hasattr(module, "wire_read_bytes"):
-                return module.wire_read_bytes(
+            if hasattr(module, "wire_read"):
+                return module.wire_read(
                     file.fileno(),
                     offset,
                     size,

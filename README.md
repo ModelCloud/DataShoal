@@ -127,17 +127,17 @@ The subset excludes macros, filters, assignment, arithmetic, function calls, obj
 
 The full DataShoal implementation is **6,597 nonblank source lines** with **one Python dependency**, LogBar. The C11 template engine and its Python API account for 687 of those lines. On the workloads below, DataShoal rendered source **2.6× faster than Jinja2**, read owned weight bytes **2.7× faster than SafeTensors**, and collected Parquet chat rows in about the same time as PyArrow.
 
-| Workload | Reference implementation | DataShoal LOC | Reference LOC | DataShoal | Reference |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,597 | 72,760 | 32.90 ms | **32.38 ms** |
-| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,597 | 43,311 | **32.90 ms** | 73.06 ms |
-| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,597 | 43,311 | 32.90 ms | **30.69 ms** |
-| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,597 | 72,760 | **1.79 ms** | 4.30 ms |
-| Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | **8.23 ms** | 22.40 ms |
-| Write 64 MiB of I32 weights from the same contiguous array | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | 38.57 ms | **37.32 ms** |
-| Render 810 CUDA declarations from a warm, compiled template | Jinja2 3.1.6 | 6,597 | 11,692 | **1.17 ms** | 2.99 ms |
+| Workload | Reference implementation | DataShoal LOC | Reference LOC | LOC factor | DataShoal time | Reference time | Speed factor |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,597 | 72,760 | 11.03× | 32.90 ms | **32.38 ms** | 0.98× |
+| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,597 | 43,311 | 6.57× | **32.90 ms** | 73.06 ms | 2.22× |
+| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,597 | 43,311 | 6.57× | 32.90 ms | **30.69 ms** | 0.93× |
+| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,597 | 72,760 | 11.03× | **1.79 ms** | 4.30 ms | 2.40× |
+| Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | 0.76× | **8.23 ms** | 22.40 ms | 2.72× |
+| Write 64 MiB of I32 weights from the same contiguous array | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | 0.76× | 38.57 ms | **37.32 ms** | 0.97× |
+| Render 810 CUDA declarations from a warm, compiled template | Jinja2 3.1.6 | 6,597 | 11,692 | 1.77× | **1.17 ms** | 2.99 ms | 2.56× |
 
-Times are warm medians on an NVIDIA GB10 host with Linux arm64 and CPython 3.12.14. Lower is faster. The Parquet and SafeTensors comparisons use 11 rounds. The template benchmark uses 101 renders. Each comparison checks equivalent output. LOC counts package implementation source with tests, benchmarks, vendored directories, and generated binaries excluded. PyArrow's count covers its Python bindings. SafeTensors' count includes the Python bindings and Rust core. The packages cover different features and the counts exclude their transitive dependencies. [Benchmark methods and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
+Times are warm medians on an NVIDIA GB10 host with Linux arm64 and CPython 3.12.14. Both factors divide the reference value by DataShoal's value. Above 1× means DataShoal has fewer source lines or takes less time. The Parquet and SafeTensors comparisons use 11 rounds. The template benchmark uses 101 renders. Each comparison checks equivalent output. LOC counts package implementation source with tests, benchmarks, vendored directories, and generated binaries excluded. PyArrow's count covers its Python bindings. SafeTensors' count includes the Python bindings and Rust core. The packages cover different features and the counts exclude their transitive dependencies. [Benchmark methods and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
 
 ## Parquet benchmarks
 
