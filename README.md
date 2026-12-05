@@ -125,19 +125,20 @@ The subset excludes macros, filters, assignment, arithmetic, function calls, obj
 
 ## Size and speed
 
-The full DataShoal implementation is **6,597 nonblank source lines** with **one Python dependency**, LogBar. The C11 template engine and its Python API account for 687 of those lines. On the workloads below, DataShoal rendered source **2.6× faster than Jinja2**, read owned weight bytes **2.7× faster than SafeTensors**, and collected Parquet chat rows in about the same time as PyArrow.
+The full DataShoal implementation is **6,641 nonblank source lines** with **one Python dependency**, LogBar. The C11 template engine and its Python API account for 687 of those lines. On the workloads below, DataShoal rendered source **2.6× faster than Jinja2**, read owned weight bytes **2.7× faster than SafeTensors**, and collected Parquet chat rows **1.18× as fast as PyArrow** and **1.17× as fast as cached HF Datasets**.
 
 | Workload | Reference implementation | DataShoal LOC | Reference LOC | LOC factor | DataShoal time | Reference time | Speed factor |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,597 | 72,760 | 11.03× | 32.90 ms | **32.38 ms** | 0.98× |
-| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,597 | 43,311 | 6.57× | **32.90 ms** | 73.06 ms | 2.22× |
-| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,597 | 43,311 | 6.57× | 32.90 ms | **30.69 ms** | 0.93× |
-| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,597 | 72,760 | 11.03× | **1.79 ms** | 4.30 ms | 2.40× |
-| Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | 0.76× | **8.23 ms** | 22.40 ms | 2.72× |
-| Write 64 MiB of I32 weights from the same contiguous array | SafeTensors 0.8.0, NumPy binding | 6,597 | 5,036 | 0.76× | 38.57 ms | **37.32 ms** | 0.97× |
-| Render 810 CUDA declarations from a warm, compiled template | Jinja2 3.1.6 | 6,597 | 11,692 | 1.77× | **1.17 ms** | 2.99 ms | 2.56× |
+| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,641 | 72,760 | 10.96× | **26.87 ms** | 31.65 ms | 1.18× |
+| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,641 | 43,311 | 6.52× | **26.87 ms** | 73.90 ms | 2.75× |
+| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,641 | 43,311 | 6.52× | **26.87 ms** | 31.37 ms | 1.17× |
+| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,641 | 72,760 | 10.96× | **1.82 ms** | 4.31 ms | 2.37× |
+| Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 6,641 | 5,036 | 0.76× | **8.34 ms** | 22.79 ms | 2.73× |
+| Write 64 MiB of I32 weights to tmpfs | SafeTensors 0.8.0, NumPy binding | 6,641 | 5,036 | 0.76× | 39.18 ms | 39.22 ms | 1.00× |
+| Write 64 MiB of I32 weights to a disk-backed directory | SafeTensors 0.8.0, NumPy binding | 6,641 | 5,036 | 0.76× | 110.46 ms | 110.51 ms | 1.00× |
+| Render 810 CUDA declarations from a warm, compiled template | Jinja2 3.1.6 | 6,641 | 11,692 | 1.76× | **1.17 ms** | 2.99 ms | 2.56× |
 
-Times are warm medians on an NVIDIA GB10 host with Linux arm64 and CPython 3.12.14. Both factors divide the reference value by DataShoal's value. Above 1× means DataShoal has fewer source lines or takes less time. The Parquet and SafeTensors comparisons use 11 rounds. The template benchmark uses 101 renders. Each comparison checks equivalent output. LOC counts package implementation source with tests, benchmarks, vendored directories, and generated binaries excluded. PyArrow's count covers its Python bindings. SafeTensors' count includes the Python bindings and Rust core. The packages cover different features and the counts exclude their transitive dependencies. [Benchmark methods and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
+Times are warm medians on an NVIDIA GB10 host with Linux arm64 and CPython 3.12.14. Both factors divide the reference value by DataShoal's value. Above 1× means DataShoal has fewer source lines or takes less time. The Parquet and SafeTensors comparisons use 31 rounds. The template benchmark uses 101 renders. Each comparison checks equivalent output. Writes use the same source array and finish without a durable flush. Both SafeTensors write comparisons are effectively tied. LOC counts package implementation source with tests, benchmarks, vendored directories, and generated binaries excluded. PyArrow's count covers its Python bindings. SafeTensors' count includes the Python bindings and Rust core. The packages cover different features and the counts exclude their transitive dependencies. [Benchmark methods and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
 
 ## Parquet benchmarks
 
@@ -177,6 +178,25 @@ Median elapsed time for one 64 MiB integer tensor on an Apple M5 Ultra. Lower is
 | Write the tensor to a local file | 5.29 ms | **4.83 ms** |
 
 DataShoal publishes writes atomically. [Benchmark details and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#safetensors-file-io)
+
+### SafeTensors I/O chunk sizes
+
+Bulk owned reads, positional reads into caller buffers, and vectored raw-buffer saves use up to **64 MiB** per transfer, subject to `TensorLimits.max_chunk_bytes`. Vectored saves combine small buffers without copying them into a second payload. Default `archive.chunks()` output and file-copy scratch buffers use up to **8 MiB**.
+
+The warm Linux arm64 tmpfs sweep used 17 rounds for a 256 MiB native owned read and 21 rounds for a 64 MiB vectored write. Lower is faster. The 64 MiB cap gave the fastest measured read and stayed within 0.22 ms of the fastest write in the sweep.
+
+| Chunk limit | Read 256 MiB | Write 64 MiB |
+| ---: | ---: | ---: |
+| 64 KiB | 21.23 ms | |
+| 1 MiB | 20.45 ms | 41.82 ms |
+| 2 MiB | 21.04 ms | 41.37 ms |
+| 4 MiB | 20.49 ms | 41.53 ms |
+| 8 MiB | 21.69 ms | 41.32 ms |
+| 16 MiB | 20.63 ms | **41.26 ms** |
+| 32 MiB | 20.28 ms | 41.51 ms |
+| 64 MiB | **20.15 ms** | 41.48 ms |
+
+The paired write sweep covered 1–64 MiB. An independent 64 KiB write sweep measured 42.41 ms. [Benchmark methods](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
 
 ## Native accelerator benchmarks
 

@@ -250,6 +250,55 @@ class SafeTensorsTests(unittest.TestCase):
             with self.assertRaises((ValueError, OSError)):
                 archive.read("w")
 
+    @unittest.skipUnless(hasattr(os, "writev"), "requires vectored writes")
+    def test_chunked_save_retries_partial_writes_and_preserves_target_on_failure(self):
+        limits = st.TensorLimits(max_chunk_bytes=8)
+        tensors = {str(i): st.wire.TensorData("U8", (3,), bytes([i, i + 1, i + 2])) for i in range(20)}
+        expected = st.dumps(tensors, limits=limits)
+        real_writev = os.writev
+        calls = []
+
+        def short_write(fd, parts):
+            size = sum(map(len, parts))
+            calls.append((size, len(parts)))
+            # Cross into a later vector entry when a batch spans small tensors.
+            first = len(parts[0])
+            count = first if len(parts) == 1 else first + 1
+            written = real_writev(fd, [b"".join(parts)[:count]])
+            self.assertGreater(written, 0)
+            return written
+
+        with patch.object(os, "writev", side_effect=short_write):
+            st.save(self.path, tensors, limits=limits, durable=True)
+        self.assertEqual(self.path.read_bytes(), expected)
+        self.assertTrue(all(size <= limits.max_chunk_bytes for size, _ in calls))
+        self.assertTrue(any(parts > 1 for _, parts in calls))
+        with patch.object(os, "writev", side_effect=OSError("simulated write failure")):
+            with self.assertRaisesRegex(OSError, "simulated write failure"):
+                st.save(self.path, tensors, limits=limits)
+        self.assertEqual(self.path.read_bytes(), expected)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    @unittest.skipUnless(hasattr(os, "preadv"), "requires vectored reads")
+    def test_chunked_readinto_retries_short_positional_reads(self):
+        payload = b"abcdefg" * 9
+        limits = st.TensorLimits(max_chunk_bytes=8)
+        st.save(self.path, {"w": st.wire.TensorData("U8", (len(payload),), payload)}, limits=limits)
+        real_preadv = os.preadv
+        offsets = []
+
+        def short_read(fd, parts, offset):
+            offsets.append(offset)
+            self.assertLessEqual(len(parts[0]), limits.max_chunk_bytes)
+            return real_preadv(fd, (parts[0][:3],), offset)
+
+        with st.load(self.path, limits=limits) as archive:
+            output = bytearray(len(payload))
+            with patch.object(os, "preadv", side_effect=short_read):
+                self.assertEqual(archive.readinto("w", output), len(payload))
+            self.assertEqual(output, payload)
+            self.assertEqual(offsets, list(range(archive.wire.tensors["w"].begin, archive.wire.tensors["w"].end, 3)))
+
     def test_native_bounds(self):
         module = implementation.native()
         if module is None or os.name == "nt":

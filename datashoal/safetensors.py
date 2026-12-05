@@ -11,6 +11,7 @@ import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields
 from importlib.util import find_spec
+from itertools import chain
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
@@ -22,6 +23,7 @@ from .hub import _atomic
 
 _MAX_HEADER = 100_000_000
 _CHUNK = 8 << 20
+_IO_CHUNK = 64 << 20
 _BITS = {
     "F4": 4,
     "F6_E2M3": 6,
@@ -321,8 +323,8 @@ class _Archive:
                     file.readinto(result)
                     return result
             # Small byte reads already use CPython's single-allocation positional read.
-            chunk = min(_CHUNK, self._limits.max_chunk_bytes)
-            if not mutable and size <= chunk and hasattr(os, "pread"):
+            chunk = min(_IO_CHUNK, self._limits.max_chunk_bytes)
+            if not mutable and size <= min(_CHUNK, chunk) and hasattr(os, "pread"):
                 data = os.pread(file.fileno(), size, offset)
                 if len(data) != size:
                     raise ValueError("Truncated SafeTensors tensor")
@@ -342,11 +344,19 @@ class _Archive:
             return data if mutable else bytes(data)
 
     def _fill(self, file, offset, dest):
-        # Used for caller-owned buffers and on platforms without positional reads.
+        chunk = min(_IO_CHUNK, self._limits.max_chunk_bytes)
+        if hasattr(os, "preadv") and not isinstance(file, io.BytesIO):
+            fd = file.fileno()
+            pos = 0
+            while pos < len(dest):
+                count = os.preadv(fd, (dest[pos : pos + chunk],), offset + pos)
+                if not count:
+                    raise ValueError("Truncated SafeTensors tensor")
+                pos += count
+            return
         with self._seek:
             file.seek(offset)
             pos = 0
-            chunk = min(_CHUNK, self._limits.max_chunk_bytes)
             while pos < len(dest):
                 count = file.readinto(dest[pos : pos + chunk])
                 if not count:
@@ -496,6 +506,41 @@ def encode_header(specs, *, metadata=None, limits=_DEFAULT_LIMITS):
     return encoded, offset
 
 
+def _writev_all(fd, chunks):
+    """Write a bounded vector of buffer views, including after a short write."""
+    while chunks:
+        written = os.writev(fd, chunks)
+        if written <= 0:
+            raise OSError(errno.EIO, "Incomplete SafeTensors write")
+        done = 0
+        for part in chunks:
+            if written < len(part):
+                break
+            written -= len(part)
+            done += 1
+        del chunks[:done]
+        if written:
+            chunks[0] = chunks[0][written:]
+
+
+def _write_buffers(fd, buffers, chunk):
+    """Combine small buffers in bounded writes without copying their contents."""
+    pending = []
+    room = chunk
+    for buffer in buffers:
+        part = memoryview(buffer)
+        start = 0
+        while start < len(part):
+            size = min(room, len(part) - start)
+            pending.append(part[start : start + size])
+            start += size
+            room -= size
+            if not room or len(pending) == 16:
+                _writev_all(fd, pending)
+                room = chunk
+    _writev_all(fd, pending)
+
+
 def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durable=False):
     """Atomically write named TensorData buffers or PyTorch tensors to a local file."""
     from .tensor_layout import StoredTensor, file_identity, layout
@@ -547,7 +592,15 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
     )
     if path is None and 8 + len(encoded) + total > limits.max_materialized_bytes:
         raise ValueError("Serialized archive exceeds max_materialized_bytes")
+    length_prefix = len(encoded).to_bytes(8, "little")
     with io.BytesIO() if path is None else _atomic(Path(path)) as file, ExitStack() as sources:
+        if path is not None and hasattr(os, "writev") and all(isinstance(entry[3], memoryview) for entry in entries):
+            fd = file.fileno()
+            buffers = chain((length_prefix, encoded), (entry[3] for entry in entries))
+            _write_buffers(fd, buffers, min(_IO_CHUNK, limits.max_chunk_bytes))
+            if durable:
+                os.fsync(fd)
+            return
         source = None
         scratch = None
         mapped = False
@@ -562,7 +615,7 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
             except OSError as exc:
                 if exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
                     raise
-        file.write(len(encoded).to_bytes(8, "little"))
+        file.write(length_prefix)
         file.write(encoded)
         for _, _, _, payload, size in entries:
             if isinstance(payload, StoredTensor):

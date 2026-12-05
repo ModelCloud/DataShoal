@@ -15,10 +15,11 @@ _WINDOW = max(8 << 20, mmap.ALLOCATIONGRANULARITY)
 
 
 class _Source:
-    def __init__(self, file):
+    def __init__(self, file, window=None):
         self.file = file
         self.fd = file.fileno()
         self.size = os.fstat(self.fd).st_size
+        self.window = _WINDOW if window is None else max(window, mmap.ALLOCATIONGRANULARITY)
         self.lock = Lock()
         self.windows = {}
 
@@ -26,7 +27,7 @@ class _Source:
         with self.lock:
             entry = self.windows.get(offset)
             if entry is None:
-                length = min(_WINDOW, self.size - offset)
+                length = min(self.window, self.size - offset)
                 region = mmap.mmap(self.fd, length, access=mmap.ACCESS_READ, offset=offset)
                 entry = self.windows[offset] = [region, 0]
             entry[1] += 1
@@ -95,7 +96,7 @@ class MappedReader(io.RawIOBase):
         if self.closed:
             raise ValueError("Read from closed mapped cursor")
         if self.region is None:
-            self.offset = (self.pos // _WINDOW) * _WINDOW
+            self.offset = (self.pos // self.source.window) * self.source.window
             self.region = self.source.acquire(self.offset)
         return self.pos - self.offset
 
@@ -142,10 +143,10 @@ class MappedReader(io.RawIOBase):
 
 
 @contextmanager
-def mapped_file(path, *, allow_stream=False):
+def mapped_file(path, *, allow_stream=False, window=None):
     with Path(path).open("rb") as file:
         if allow_stream and not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             yield file
         else:
-            with MappedReader(_Source(file)) as cursor:
+            with MappedReader(_Source(file, window)) as cursor:
                 yield cursor
