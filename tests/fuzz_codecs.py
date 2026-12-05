@@ -9,6 +9,7 @@ import json
 import random
 import resource
 import secrets
+import struct
 import subprocess
 import sys
 import tempfile
@@ -174,6 +175,24 @@ def check_case(rng, root, native, pool):
         assert fast == outcome(lambda: Parquet.load(path).collect())
 
     from datashoal import ArrowIPC
+    from datashoal.arrow import _arrow_values
+
+    width, fmt = rng.choice([(4, "<i"), (8, "<q")])
+    text = rng.choice([True, False])
+    values = [rng.choice(["海", "", "one"]) if text else rng.randbytes(rng.randrange(5))
+              for _ in range(rng.randrange(30))]
+    payload = bytearray()
+    offsets = bytearray(width)
+    for value in values:
+        payload.extend(value.encode() if text else value)
+        offsets.extend(struct.pack(fmt, len(payload)))
+    payload, offsets = bytes(payload), bytes(offsets)
+    assert native.arrow_values(offsets, payload, width, text) == values
+    damaged = mutate(rng, offsets)
+    fast = outcome(lambda: native.arrow_values(damaged, payload, width, text))
+    with patch.object(_jit, "_module", None):
+        assert _arrow_values(offsets, payload, width, text) == values
+        assert fast == outcome(lambda: _arrow_values(damaged, payload, width, text))
 
     arrow = root / "rows.arrow"
     wire = base64.b64decode(ARROW)

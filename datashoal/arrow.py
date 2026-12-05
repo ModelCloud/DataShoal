@@ -4,9 +4,11 @@
 
 import struct
 from bisect import bisect_left
-from ._mapped import mapped_file
+from itertools import islice
 
 from ._compact import exact
+from ._jit import accelerate
+from ._mapped import mapped_file
 from .dataset import Dataset
 
 
@@ -76,6 +78,31 @@ def _field(table, depth=0):
     return (table.vector(0, 1).decode(), kind, fmt, [_field(c, depth + 1) for c in table.children(5)])
 
 
+def _offset_pairs(data, width, limit):
+    offsets = [value for (value,) in struct.iter_unpack("<q" if width == 8 else "<i", data)]
+    pairs = zip(offsets, islice(offsets, 1, None))
+    if offsets[0] < 0 or offsets[-1] > limit or any(a > b for a, b in pairs):
+        raise ValueError("Invalid Arrow offsets")
+    return zip(offsets, islice(offsets, 1, None))
+
+
+def _arrow_values(offsets, payload, width, text):
+    for buffer in (offsets, payload):
+        if type(buffer) is not bytes and (
+            type(buffer) is not memoryview or type(buffer.obj) is not bytes or not buffer.c_contiguous
+        ):
+            raise TypeError("Arrow arrays require immutable byte buffers")
+    offsets = memoryview(offsets).cast("B")
+    payload = memoryview(payload).cast("B")
+    if width not in (4, 8) or len(offsets) < width or len(offsets) % width or max(len(offsets), len(payload)) > 256 << 20:
+        raise ValueError("Invalid Arrow offset buffer")
+    pairs = _offset_pairs(offsets, width, len(payload))
+    return [bytes(payload[a:b]).decode() if text else bytes(payload[a:b]) for a, b in pairs]
+
+
+_arrow_values = accelerate(_arrow_values, "arrow_values")
+
+
 def _array(field, nodes, buffers, body, decode):
     _, kind, fmt, children = field
     count, nulls = next(nodes)
@@ -108,12 +135,10 @@ def _array(field, nodes, buffers, body, decode):
             raise ValueError("Invalid Arrow offset buffer")
         values = None
         if decode:
-            offsets = [v for (v,) in struct.iter_unpack("<q" if width == 8 else "<i", data)]
-            if offsets[0] < 0 or offsets[-1] > limit or any(a > b for a, b in zip(offsets, offsets[1:])):
-                raise ValueError("Invalid Arrow offsets")
-            values = [payload[a:b] for a, b in zip(offsets, offsets[1:])]
-            if kind not in (12, 21):
-                values = [bytes(v).decode() if kind in (5, 20) else bytes(v) for v in values]
+            if kind in (12, 21):
+                values = [payload[a:b] for a, b in _offset_pairs(data, width, limit)]
+            else:
+                values = _arrow_values(data, payload, width, kind in (5, 20))
     if decode and nulls:
         for i in range(count):
             if not valid[i // 8] & (1 << (i % 8)):

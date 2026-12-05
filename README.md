@@ -14,13 +14,13 @@ DataShoal is a fast, lightweight data ingestion and processing library for LLM m
 | Columnar datasets | Parquet and supported uncompressed Arrow IPC streams, including compatible Hugging Face dataset shards. Parquet supports booleans, integers, floats, strings, binary values, lists, and structs. | Project columns, stream Python rows, sample Arrow rows, read flat numeric Parquet buffers, and write Parquet. |
 | Model weights | SafeTensors files, in-memory archives, and sharded checkpoint indexes. | Validate metadata, read selected weights or byte ranges, stream tensor data, and write archives. PyTorch tensor and shard-index operations are optional. |
 | Model and dataset artifacts | Local paths, Hugging Face and ModelScope caches and repositories. | Resolve cached files and snapshots, opt in to downloads, or upload to Hugging Face through native Xet support. |
-| Source and plain-text templates | A Jinja2-compatible subset and plain Python dictionaries, lists, tuples, and scalar values. | Compile once and render repeatedly with the C11 engine. See [native templates](#native-templates). |
+| Source and plain-text templates | A Jinja2-compatible subset and plain Python dictionaries, lists, tuples, and scalar values. | Compile once and render repeatedly with the C11 engine or its Python fallback. See [native templates](#native-templates). |
 
 DataShoal supports free-threaded CPython. Independent readers and renders can run concurrently with the GIL disabled.
 
 ## Install
 
-DataShoal needs Python 3.11 or newer. Wheels ship C source. The native extension builds locally on first use with a C11 compiler and matching CPython headers. Codec operations have Python fallbacks. The template engine requires the native extension.
+DataShoal needs Python 3.11 or newer. **We recommend installing and running DataShoal with CPython, matching development headers, and a C11 compiler on PATH.** DataShoal builds and caches its bundled C11 extension on first use of an accelerated feature. Compilation can substantially speed up data processing and template rendering. If CPython, its headers, or a working compiler is unavailable, DataShoal automatically uses slower Python implementations and logs the reason once per process.
 
 With pip from PyPI:
 
@@ -121,30 +121,30 @@ template = Template(
 assert template.render(kernels=[{"name": "pack"}, {"name": "unpack"}]) == "void pack();\nvoid unpack();"
 ```
 
-The subset excludes macros, filters, assignment, arithmetic, function calls, object attributes, file includes, template inheritance, and HTML autoescaping. Rendering copies and validates the input data, enforces limits on source size, nesting, work, and output, and inserts scalar text verbatim. Each template is limited to 1 MiB of source and 16 MiB of rendered output. Use caller-controlled templates and validate values for the destination language when generating source or HTML. [Template API and limits](https://github.com/ModelCloud/DataShoal/wiki/API-Reference#native-templates)
+The C11 and Python implementations support the same subset. The subset excludes macros, filters, assignment, arithmetic, function calls, object attributes, file includes, template inheritance, and HTML autoescaping. Rendering copies and validates the input data, enforces limits on source size, nesting, work, and output, and inserts scalar text verbatim. Each template is limited to 1 MiB of source and 16 MiB of rendered output. Use caller-controlled templates and validate values for the destination language when generating source or HTML. [Template API and limits](https://github.com/ModelCloud/DataShoal/wiki/API-Reference#native-templates)
 
 ## Size and speed
 
-The full DataShoal implementation is **6,641 nonblank source lines** with **one Python dependency**, LogBar. The C11 template engine and its Python API account for 687 of those lines. On the workloads below, DataShoal rendered source **2.6× faster than Jinja2**, read owned weight bytes **2.7× faster than SafeTensors**, and collected Parquet chat rows **1.18× as fast as PyArrow** and **1.17× as fast as cached HF Datasets**.
+The full DataShoal implementation is **6,987 nonblank source lines** with **one Python dependency**, LogBar. Its template engine accounts for 926 lines, including both backends and the Python API. On the workloads below, DataShoal rendered source **2.5× as fast as Jinja2**, read owned weight bytes **2.7× as fast as SafeTensors**, and collected Parquet chat rows **1.18× as fast as PyArrow** and **1.17× as fast as cached HF Datasets**.
 
 | Workload | Reference implementation | DataShoal LOC | Reference LOC | LOC factor | DataShoal time | Reference time | Speed factor |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,641 | 72,760 | 0.09× | **26.87 ms** | 31.65 ms | 1.18× |
-| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,641 | 43,311 | 0.15× | **26.87 ms** | 73.90 ms | 2.75× |
-| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,641 | 43,311 | 0.15× | **26.87 ms** | 31.37 ms | 1.17× |
-| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,641 | 72,760 | 0.09× | **1.82 ms** | 4.31 ms | 2.37× |
-| Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 1,404† | 4,792† | 0.29× | **8.34 ms** | 22.79 ms | 2.73× |
-| Write 64 MiB of I32 weights to tmpfs | SafeTensors 0.8.0, NumPy binding | 1,404† | 4,792† | 0.29× | 39.18 ms | 39.22 ms | 1.00× |
-| Write 64 MiB of I32 weights to a disk-backed directory | SafeTensors 0.8.0, NumPy binding | 1,404† | 4,792† | 0.29× | 110.46 ms | 110.51 ms | 1.00× |
-| Render 810 CUDA declarations from a warm, compiled template | Jinja2 3.1.6 | 687‡ | 11,692‡ | 0.06× | **1.17 ms** | 2.99 ms | 2.56× |
+| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,987 | 72,760 | 0.10× | **26.87 ms** | 31.65 ms | 1.18× |
+| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,987 | 43,311 | 0.16× | **26.87 ms** | 73.90 ms | 2.75× |
+| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,987 | 43,311 | 0.16× | **26.87 ms** | 31.37 ms | 1.17× |
+| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,987 | 72,760 | 0.10× | **1.82 ms** | 4.31 ms | 2.37× |
+| Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 1,410† | 4,792† | 0.29× | **8.34 ms** | 22.79 ms | 2.73× |
+| Write 64 MiB of I32 weights to tmpfs | SafeTensors 0.8.0, NumPy binding | 1,410† | 4,792† | 0.29× | 39.18 ms | 39.22 ms | 1.00× |
+| Write 64 MiB of I32 weights to a disk-backed directory | SafeTensors 0.8.0, NumPy binding | 1,410† | 4,792† | 0.29× | 110.46 ms | 110.51 ms | 1.00× |
+| Render 810 CUDA declarations from a warm template | Jinja2 3.1.6 | 926‡ | 11,692‡ | 0.08× | **1.17 ms** | 2.96 ms | 2.53× |
 
 Times are warm medians on an NVIDIA GB10 host with Linux arm64 and CPython 3.12.14. LOC factor is DataShoal LOC divided by reference LOC. Below 1× means DataShoal uses fewer lines. Speed factor is reference time divided by DataShoal time. Above 1× means DataShoal runs faster. The Parquet and SafeTensors comparisons use 31 rounds. The template benchmark uses 101 renders. Each comparison checks equivalent output. Writes use the same source array and finish without a durable flush. Both SafeTensors write comparisons are effectively tied.
 
 The PyArrow and HF Datasets rows use DataShoal's full package count. PyArrow's 72,760 lines cover the Python, Cython, and C++ binding sources in its source distribution. HF Datasets' 43,311 lines cover its Python package. These figures describe package footprint across different feature sets. [Benchmark methods and reproduction](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
 
-† The SafeTensors rows use **checkpoint-specific source LOC**. DataShoal's 1,404 lines cover its archive code, native I/O, wire layout, and tensor adapters. The reference's 4,792 lines cover its production Rust core and native Python binding, package initializer, and NumPy and PyTorch adapters. The full SafeTensors package, including its other Python adapters, has 5,363 production LOC. [Counted files and method](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
+† The SafeTensors rows use **checkpoint-specific source LOC**. DataShoal's 1,410 lines cover its archive code, native I/O, wire layout, and tensor adapters. The reference's 4,792 lines cover its production Rust core and native Python binding, package initializer, and NumPy and PyTorch adapters. The full SafeTensors package, including its other Python adapters, has 5,363 production LOC. [Counted files and method](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-size-and-speed-comparison)
 
-‡ The template row compares DataShoal's **687-line C11 renderer and Python wrapper** with Jinja2's **11,692-line Python package**. The LOC factor compares DataShoal's supported subset with the full Jinja2 language. The timing uses a template both renderers support.
+‡ The template row counts DataShoal's C11 and Python implementations of the supported subset and the public wrapper. Jinja2's source count covers its full Python package. For the same template, the DataShoal C11 backend took **1.17 ms** and the Python fallback took **10.96 ms**, a **9.37× speedup** with compilation.
 
 ## Parquet benchmarks
 

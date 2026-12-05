@@ -4,6 +4,7 @@ import random
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import patch
 
 from datashoal._jit import native
 from datashoal.templates import Template
@@ -88,18 +89,6 @@ class TemplateTests(unittest.TestCase):
             template.render(value=2 ** 64)
         self.assertEqual(Template("{{ x }}").render(x=-(2 ** 63)), "-9223372036854775808")
 
-    def test_native_api_rejects_invalid_arguments(self):
-        module = native()
-        self.assertIsNotNone(module)
-        with self.assertRaises(TypeError):
-            module.template_compile(b"untrusted")
-        with self.assertRaises(ValueError):
-            module.template_render(object(), {})
-        capsule = module.template_compile("{{ x }}")
-        with self.assertRaises(TypeError):
-            module.template_render(capsule, [])
-        self.assertEqual(module.template_render(capsule, {"x": 1}), "1")
-
     def test_one_compiled_template_renders_in_parallel(self):
         template = Template("{% for x in rows %}{{ x }}{% if not loop.last %},{% endif %}{% endfor %}")
         barrier = Barrier(4, timeout=10)
@@ -131,3 +120,23 @@ class TemplateTests(unittest.TestCase):
             elif expected.endswith("\n"):
                 expected = expected[:-1]
             self.assertEqual(compiled.render(rows=rows), expected)
+
+
+class PythonTemplateTests(TemplateTests):
+    def setUp(self):
+        self.enterContext(patch("datashoal.templates.native", return_value=None))
+
+
+class NativeTemplateApiTests(unittest.TestCase):
+    def test_native_api_rejects_invalid_arguments(self):
+        module = native()
+        if module is None:
+            self.skipTest("native accelerator unavailable")
+        with self.assertRaises(TypeError):
+            module.template_compile(b"untrusted")
+        with self.assertRaises(ValueError):
+            module.template_render(object(), {})
+        capsule = module.template_compile("{{ x }}")
+        with self.assertRaises(TypeError):
+            module.template_render(capsule, [])
+        self.assertEqual(module.template_render(capsule, {"x": 1}), "1")

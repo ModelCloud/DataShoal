@@ -26,8 +26,10 @@ _lock = Lock()
 
 
 def _after_fork():
-    global _lock
+    global _lock, _module
     _lock = Lock()
+    if _module is None:
+        _module = _UNSET
 
 
 if hasattr(os, "register_at_fork"):
@@ -58,10 +60,12 @@ def _check_cache_entry(path, expected):
 
 def _compile_or_load():
     if sys.implementation.name != "cpython":
-        raise RuntimeError("the native codec requires CPython")
+        raise RuntimeError("the C11 accelerator requires CPython")
     sources = Path(__file__).with_name("native")
     gear = "static const uint64_t gear[256] = {" + ",".join(f"UINT64_C({v})" for v in TABLE) + "};"
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    if not suffix:
+        raise RuntimeError("CPython did not report an extension suffix")
     cc = os.environ.get("CC") or ("cl" if os.name == "nt" else sysconfig.get_config_var("CC") or "cc")
     include = sysconfig.get_path("include")
     target = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or sysconfig.get_config_var(
@@ -91,8 +95,9 @@ def _compile_or_load():
                 compiler = [cc] if Path(cc).is_file() else shlex.split(cc, posix=os.name != "nt")
                 if not compiler or not shutil.which(compiler[0]):
                     raise FileNotFoundError(f"C compiler {cc!r} was not found on PATH")
-                if not (Path(include) / "Python.h").is_file():
-                    raise FileNotFoundError(f"CPython development header {include}/Python.h is missing")
+                if not include or not (Path(include) / "Python.h").is_file():
+                    directory_name = include or "the configured include path"
+                    raise FileNotFoundError(f"CPython development header Python.h is missing from {directory_name}")
                 with tempfile.TemporaryDirectory(dir=directory) as tmp:
                     out = Path(tmp) / library.name
                     (Path(tmp) / "gear.h").write_text(gear, encoding="ascii")
@@ -143,8 +148,8 @@ def _compile_or_load():
 
 def _warn(reason):
     message = (
-        f"DataShoal could not load its JIT accelerator ({reason}). Using the much slower Python codecs. "
-        "Install a C11 compiler on PATH and matching CPython development headers, then restart Python."
+        f"DataShoal is using slower Python fallbacks because the C11 accelerator is unavailable ({reason}). "
+        "Use CPython with matching development headers and a C11 compiler on PATH, then restart Python."
     )
     try:
         from logbar import LogBar
