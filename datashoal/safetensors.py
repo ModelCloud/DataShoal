@@ -358,7 +358,13 @@ class _Archive:
             file.seek(offset)
             pos = 0
             while pos < len(dest):
-                count = file.readinto(dest[pos : pos + chunk])
+                if sys.implementation.name == "cpython":
+                    count = file.readinto(dest[pos : pos + chunk])
+                else:
+                    # PyPy's readinto() rejects writable views created by cast().
+                    data = file.read(min(chunk, len(dest) - pos))
+                    count = len(data)
+                    dest[pos : pos + count] = data
                 if not count:
                     raise ValueError("Truncated SafeTensors tensor")
                 pos += count

@@ -28,6 +28,7 @@ class JitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout + result.stderr
 
+    @unittest.skipUnless(sys.implementation.name == "cpython", "Compiler discovery requires CPython")
     def test_missing_compiler_warns_once_on_first_codec_use(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "cache"
@@ -35,13 +36,17 @@ class JitTests(unittest.TestCase):
             self.assertFalse(cache.exists())
             output = self.run_process(
                 "from datashoal._parquet_codec import pack_arrays\n"
-                "for _ in range(4): assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')",
+                "from datashoal.templates import Template\n"
+                "for _ in range(4):\n"
+                "    assert Template('{{ x }}').render(x='x') == 'x'\n"
+                "    assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')",
                 cache,
                 CC="datashoal-absent-c-compiler",
             )
-            self.assertEqual(output.count("much slower Python codecs"), 1, output)
+            self.assertEqual(output.count("using slower Python fallbacks"), 1, output)
             self.assertIn("was not found on PATH", output)
 
+    @unittest.skipUnless(sys.implementation.name == "cpython", "Compiler diagnostics require CPython")
     def test_broken_compiler_reports_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
             script = (
@@ -53,7 +58,57 @@ class JitTests(unittest.TestCase):
             )
             output = self.run_process(script, Path(directory) / "cache", CC=sys.executable)
             self.assertIn("broken toolchain", output)
-            self.assertEqual(output.count("much slower Python codecs"), 1)
+            self.assertEqual(output.count("using slower Python fallbacks"), 1)
+
+    def test_python_only_rows_do_not_warn_or_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            script = (
+                "from pathlib import Path\n"
+                "from tempfile import TemporaryDirectory\n"
+                "from datashoal import load\n"
+                "with TemporaryDirectory() as tmp:\n"
+                "    path = Path(tmp) / 'rows.txt'\n"
+                "    path.write_text('hello\\n')\n"
+                "    assert load(path, type='dataset').collect() == [{'text': 'hello'}]"
+            )
+            output = self.run_process(script, cache, CC="datashoal-absent-c-compiler")
+            self.assertNotIn("using slower Python fallbacks", output)
+            self.assertFalse(cache.exists())
+
+    @unittest.skipUnless(sys.implementation.name == "cpython", "Header discovery requires CPython")
+    def test_missing_headers_warn_once_when_falling_back(self):
+        for include in ("/datashoal-missing-headers", None):
+            script = (
+                "import sysconfig\n"
+                "from unittest.mock import patch\n"
+                "from datashoal.templates import Template\n"
+                "get_path = sysconfig.get_path\n"
+                f"def path(name, *args, **kwargs): return {include!r} if name == 'include' else get_path(name, *args, **kwargs)\n"
+                "with patch('datashoal._jit.sysconfig.get_path', side_effect=path):\n"
+                "    for _ in range(4): assert Template('{{ x }}').render(x=7) == '7'"
+            )
+            with self.subTest(include=include), tempfile.TemporaryDirectory() as directory:
+                output = self.run_process(script, Path(directory) / "cache", CC=sys.executable)
+                self.assertEqual(output.count("using slower Python fallbacks"), 1, output)
+                self.assertIn("Python.h is missing", output)
+
+    def test_non_cpython_warns_once_when_falling_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = (
+                "from types import SimpleNamespace\n"
+                "from unittest.mock import patch\n"
+                "from datashoal.templates import Template\n"
+                "runtime = SimpleNamespace(implementation=SimpleNamespace(name='pypy'))\n"
+                "with patch('datashoal._jit.sys', runtime):\n"
+                "    for _ in range(4):\n"
+                "        assert Template('{{ x }}').render(x=7) == '7'"
+            )
+            cache = Path(directory) / "cache"
+            output = self.run_process(script, cache)
+            self.assertEqual(output.count("using slower Python fallbacks"), 1, output)
+            self.assertIn("requires CPython", output)
+            self.assertFalse(cache.exists())
 
     def test_concurrent_first_use_and_disk_reuse(self):
         from datashoal._jit import native

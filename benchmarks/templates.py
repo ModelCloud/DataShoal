@@ -6,10 +6,12 @@ import platform
 from random import Random
 from statistics import median
 from time import perf_counter_ns
+from unittest.mock import patch
 
 from jinja2 import StrictUndefined
 from jinja2 import Template as JinjaTemplate
 
+from datashoal._jit import native
 from datashoal.templates import Template
 
 
@@ -25,11 +27,17 @@ def main():
          "tile": 16 + index % 4 * 16, "stages": 1 + index % 5}
         for index in range(810)
     ]
+    if native() is None:
+        raise SystemExit("The native accelerator is required for the renderer comparison")
+    with patch("datashoal.templates.native", return_value=None):
+        portable = Template(source)
     renderers = {
-        "DataShoal": Template(source),
+        "DataShoal C11": Template(source),
+        "DataShoal Python": portable,
         "Jinja2": JinjaTemplate(source, undefined=StrictUndefined),
     }
-    assert renderers["DataShoal"].render(kernels=kernels) == renderers["Jinja2"].render(kernels=kernels)
+    expected = renderers["Jinja2"].render(kernels=kernels)
+    assert all(renderer.render(kernels=kernels) == expected for renderer in renderers.values())
     samples = {name: [] for name in renderers}
     random = Random(0)
     for _ in range(101):

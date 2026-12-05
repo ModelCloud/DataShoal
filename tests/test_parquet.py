@@ -7,8 +7,12 @@ from threading import Barrier
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from struct import pack
+from unittest.mock import patch
 
 from datashoal import ArrowIPC, Parquet, hf_compat, load
+from datashoal import _jit
+from datashoal.arrow import _arrow_values
 
 # Independent PyArrow 26 fixtures. The Parquet has V2 pages, Snappy,
 # dictionary indices and page CRCs; the IPC stream has two record batches.
@@ -49,6 +53,24 @@ class ParquetTests(unittest.TestCase):
         self.assertEqual(list(Parquet.load(self.path, columns=["ids"])), [{"ids": r["ids"]} for r in ROWS])
         rows = hf_compat.load_dataset("parquet", data_files=self.path, split="train[:2]", streaming=True)
         self.assertEqual(list(rows), ROWS[:2])
+
+    def test_arrow_byte_arrays_on_both_backends(self):
+        payload = "αb".encode()
+        for force_python in (False, True):
+            backend = None if force_python else _jit.native()
+            with self.subTest(force_python=force_python), patch.object(_jit, "_module", backend):
+                for width, fmt in ((4, "i"), (8, "q")):
+                    offsets = memoryview(pack("<4" + fmt, 0, 2, 2, len(payload)))
+                    self.assertEqual(_arrow_values(offsets, payload, width, True), ["α", "", "b"])
+                    self.assertEqual(_arrow_values(offsets, payload, width, False), [payload[:2], b"", b"b"])
+                    self.assertEqual(_arrow_values(pack("<" + fmt, 0), b"", width, True), [])
+                    for bounds in ((-1, 1), (0, 4), (0, 2, 1, 3)):
+                        with self.assertRaisesRegex(ValueError, "Invalid Arrow offsets"):
+                            _arrow_values(pack(f"<{len(bounds)}{fmt}", *bounds), payload, width, True)
+                    with self.assertRaises(UnicodeDecodeError):
+                        _arrow_values(pack("<2" + fmt, 0, 1), payload, width, True)
+                    with self.assertRaisesRegex(TypeError, "immutable"):
+                        _arrow_values(offsets, memoryview(bytearray(payload)).toreadonly(), width, False)
 
     def test_arrow_stream(self):
         path = self.path.with_suffix(".arrow")
