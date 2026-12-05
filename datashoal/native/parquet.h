@@ -226,48 +226,36 @@ static int pq_snappy_block(const uint8_t *p, const uint8_t *end, uint8_t *out, s
         // remain. Every length and offset is still validated; lanes may only
         // overshoot into output that later tags overwrite before success.
         while ((size_t)(end - p) >= 20 && size - pos >= 80) {
-            unsigned tag = *p, kind = tag & 3;
-            uint8_t *dest = out + pos;
-            if (!kind) {
-                size_t n = (tag >> 2) + 1;
-                if (n <= 16) {
-                    memcpy(dest, p + 1, 16);
-                    p += 1 + n;
-                    pos += n;
-                    continue;
-                }
-                if (n <= 60 && n < (size_t)(end - p)) {
-                    memcpy(dest, p + 1, n);
-                    p += 1 + n;
-                    pos += n;
-                    continue;
-                }
-                break; // Long literal: use the checked path below.
-            }
-            size_t n, offset;
-            uint32_t word = read32(p + 1);
-            if (kind == 1) {
-                offset = ((size_t)(tag & 0xe0) << 3) | (word & 0xff);
-                n = ((tag >> 2) & 7) + 4;
-                p += 2;
-            } else {
-                offset = kind == 2 ? (word & 0xffff) : word;
-                n = (tag >> 2) + 1;
-                p += kind == 2 ? 3 : 5;
-            }
-            if (!offset || offset > pos)
+            const unsigned tag = *p, kind = tag & 3;
+            static const uint32_t masks[] = {0, 0xff, 0xffff, UINT32_MAX};
+            static const unsigned widths[] = {1, 2, 3, 5};
+            const unsigned copy1 = kind == 1;
+            const size_t n = ((tag >> 2) & (copy1 ? 7u : 63u)) + (copy1 ? 4u : 1u);
+            const size_t offset = (read32(p + 1) & masks[kind]) | ((tag & 0xe0u) << 3) * copy1;
+            if (offset > pos || (!offset && kind))
                 return 0;
-            const uint8_t *src = dest - offset;
-            if (offset >= 16) {
+            uint8_t *dest = out + pos;
+            const uint8_t *src = kind ? dest - offset : p + 1;
+            if (n <= 16 && (!offset || offset >= 16)) {
                 memcpy(dest, src, 16);
-                for (size_t k = 16; k < n; k += 16)
-                    memcpy(dest + k, src + k, 16);
+            } else if (!kind) {
+                if (n > 60 || n >= (size_t)(end - p))
+                    break;
+                memcpy(dest, src, n);
+            } else if (offset >= 16) {
+                memcpy(dest, src, 16);
+                if (n > 16)
+                    memcpy(dest + 16, src + 16, 16);
+                if (n > 32)
+                    memcpy(dest + 32, src + 32, 16);
+                if (n > 48)
+                    memcpy(dest + 48, src + 48, 16);
             } else if (offset >= 8) {
                 for (size_t k = 0; k < n; k += 8)
                     memcpy(dest + k, src + k, 8);
             } else {
-                // Extend a short period byte by byte, then copy 8-byte lanes
-                // from a whole number of periods back.
+                // Extend a short period byte by byte, then copy lanes from
+                // a whole number of periods back.
                 for (size_t k = 0; k < 8; ++k)
                     dest[k] = src[k];
                 size_t period = offset;
@@ -276,6 +264,7 @@ static int pq_snappy_block(const uint8_t *p, const uint8_t *end, uint8_t *out, s
                 for (size_t k = 8; k < n; k += 8)
                     memcpy(dest + k, dest + k - period, 8);
             }
+            p += widths[kind] + (kind ? 0 : n);
             pos += n;
         }
         if (p == end)

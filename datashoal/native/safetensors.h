@@ -77,6 +77,7 @@ static PyObject *st_header_limits(PyObject *self, PyObject *args) {
 enum { ST_READERS = 4 };
 #define ST_PARALLEL_MIN ((Py_ssize_t)32 << 20)
 #define ST_HUGE ((size_t)2 << 20)
+#define ST_MAX_CHUNK ((Py_ssize_t)64 << 20)
 
 typedef struct {
     int fd;
@@ -196,15 +197,15 @@ static PyObject *st_read_pinned(int fd, long long start, Py_ssize_t size, int wr
 static PyObject *st_read(PyObject *self, PyObject *args) {
     int fd, writable;
     long long start;
-    Py_ssize_t size, chunk = 8 * 1024 * 1024, limit = 1 << 30;
+    Py_ssize_t size, chunk = ST_MAX_CHUNK, limit = 1 << 30;
     if (!PyArg_ParseTuple(args, "iLnp|nn:wire_read", &fd, &start, &size, &writable, &chunk, &limit))
         return NULL;
     if (limit < 0 || size > limit) {
         PyErr_SetString(PyExc_ValueError, "SafeTensors read exceeds materialization limit");
         return NULL;
     }
-    if (chunk > 8 * 1024 * 1024)
-        chunk = 8 * 1024 * 1024;
+    if (chunk > ST_MAX_CHUNK)
+        chunk = ST_MAX_CHUNK;
     int pinned = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (pinned < 0)
         return PyErr_SetFromErrno(PyExc_OSError);

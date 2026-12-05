@@ -506,7 +506,11 @@ def _group_batches(file, group, root, selected, leaves, footer):
 @lru_cache(maxsize=1)
 def _reader_pool(pid):
     """Share bounded workers across scans; a forked child gets its own pool."""
-    return ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 1), thread_name_prefix="datashoal")
+    gil_enabled = not hasattr(sys, "_is_gil_enabled") or sys._is_gil_enabled()
+    # Native pages decompress in parallel, but Python row materialization still
+    # holds the GIL on regular CPython. Limit contention for that final step.
+    workers = min(4 if gil_enabled else 16, os.cpu_count() or 1)
+    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="datashoal")
 
 
 class _ParquetDataset(Dataset):
@@ -520,7 +524,7 @@ class _ParquetDataset(Dataset):
             yield from chain.from_iterable(chunks)
 
     def _chunks(self, *, streaming, batch_size=1):
-        with mapped_file(self.path) as file:
+        with mapped_file(self.path, window=None if streaming else 32 << 20) as file:
             root, selected, leaves, groups, footer = _metadata(file, self.columns)
             args = root, selected, leaves, footer
 
