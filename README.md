@@ -123,16 +123,29 @@ assert template.render(kernels=[{"name": "pack"}, {"name": "unpack"}]) == "void 
 
 The C11 and Python implementations support the same subset. The subset excludes macros, filters, assignment, arithmetic, function calls, object attributes, file includes, template inheritance, and HTML autoescaping. Rendering copies and validates the input data, enforces limits on source size, nesting, work, and output, and inserts scalar text verbatim. Each template is limited to 1 MiB of source and 16 MiB of rendered output. Use caller-controlled templates and validate values for the destination language when generating source or HTML. [Template API and limits](https://github.com/ModelCloud/DataShoal/wiki/API-Reference#native-templates)
 
+### Inspect chat template syntax
+
+`datashoal.chat_templates.parse_chat_template(source)` returns immutable syntax nodes for checkpoint and tokenizer tooling. It recognizes the chat grammar used by the supported fixtures, including assignments, filters, macros, indexing, comparisons, and generation blocks. It performs no rendering or template lookup. The C11 scanner identifies source segments and a shared Python grammar builds the tree. A Python scanner provides the same bounds and output without compilation.
+
+```python
+from datashoal.chat_templates import parse_chat_template
+
+tree = parse_chat_template("{% generation %}{{ message.content }}{% endgeneration %}")
+assert tree.children[0].kind == "generation"
+```
+
+Source is limited to 1 MiB of UTF-8 with bounded segments, expression tokens, and nesting. Invalid or unsupported syntax raises `ValueError`. Consumers apply their own checkpoint policy to the syntax tree. [Chat template API](https://github.com/ModelCloud/DataShoal/wiki/API-Reference#chat-template-syntax)
+
 ## Size and speed
 
-The full DataShoal implementation is **6,987 nonblank source lines** with **one Python dependency**, LogBar. Its template engine accounts for 926 lines, including both backends and the Python API. On the workloads below, DataShoal rendered source **2.5× as fast as Jinja2**, read owned weight bytes **2.7× as fast as SafeTensors**, and collected Parquet chat rows **1.18× as fast as PyArrow** and **1.17× as fast as cached HF Datasets**.
+The full DataShoal implementation is **7,593 nonblank source lines** with **one Python dependency**, LogBar. Its source renderer accounts for 926 lines, including both backends and the Python API. On the workloads below, DataShoal rendered source **2.5× as fast as Jinja2**, read owned weight bytes **2.7× as fast as SafeTensors**, and collected Parquet chat rows **1.18× as fast as PyArrow** and **1.17× as fast as cached HF Datasets**.
 
 | Workload | Reference implementation | DataShoal LOC | Reference LOC | LOC factor | DataShoal time | Reference time | Speed factor |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 6,987 | 72,760 | 0.10× | **26.87 ms** | 31.65 ms | 1.18× |
-| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 6,987 | 43,311 | 0.16× | **26.87 ms** | 73.90 ms | 2.75× |
-| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 6,987 | 43,311 | 0.16× | **26.87 ms** | 31.37 ms | 1.17× |
-| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 6,987 | 72,760 | 0.10× | **1.82 ms** | 4.31 ms | 2.37× |
+| Collect 10,000 Parquet chat rows as Python dictionaries | PyArrow 26.0.1 | 7,593 | 72,760 | 0.10× | **26.87 ms** | 31.65 ms | 1.18× |
+| Collect the same rows from a Parquet stream | HF Datasets 5.2.0, streaming | 7,593 | 43,311 | 0.18× | **26.87 ms** | 73.90 ms | 2.75× |
+| Collect the same rows using a prepared Arrow cache | HF Datasets 5.2.0, cached | 7,593 | 43,311 | 0.18× | **26.87 ms** | 31.37 ms | 1.17× |
+| Read 250,000 Parquet IDs into a contiguous NumPy array | PyArrow 26.0.1 + NumPy | 7,593 | 72,760 | 0.10× | **1.82 ms** | 4.31 ms | 2.37× |
 | Read 64 MiB of I32 weights into owned bytes | SafeTensors 0.8.0, NumPy binding | 1,410† | 4,792† | 0.29× | **8.34 ms** | 22.79 ms | 2.73× |
 | Write 64 MiB of I32 weights to tmpfs | SafeTensors 0.8.0, NumPy binding | 1,410† | 4,792† | 0.29× | 39.18 ms | 39.22 ms | 1.00× |
 | Write 64 MiB of I32 weights to a disk-backed directory | SafeTensors 0.8.0, NumPy binding | 1,410† | 4,792† | 0.29× | 110.46 ms | 110.51 ms | 1.00× |

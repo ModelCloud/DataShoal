@@ -403,10 +403,12 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
 #include "safetensors.h"
 #include "compact.h"
 #include "template.h"
+#include "chat_template.h"
 
 static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NULL},
                                 {"arrow_values", arrow_values, METH_VARARGS, NULL},
                                 {"binary_levels", pq_binary_levels, METH_VARARGS, NULL},
+                                {"chat_template_segments", chat_template_segments, METH_O, NULL},
                                 {"encode_levels", pq_encode_levels, METH_VARARGS, NULL},
                                 {"pack_arrays", pq_pack_arrays, METH_VARARGS, NULL},
                                 {"unpack_bits", pq_unpack_bits, METH_VARARGS, NULL},
