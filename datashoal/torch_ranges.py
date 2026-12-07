@@ -12,13 +12,14 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence,
 
 import torch
 
+from ._jit import native
 from ._torch_tensors import _DTYPES, supports_dtype
 from .safetensors import _DEFAULT_LIMITS, _IO_CHUNK, WireTensor, _extent, _fill_at
 from .tensor_layout import UnsafeCheckpointError, file_identity, layout as parse_safetensors
 
 
 def map_file_window(fd, length, *, offset, access):
-    options = {"trackfd": False} if os.name == "posix" and sys.version_info >= (3, 13) else {}
+    options = {"trackfd": False} if _UNTRACKED_MMAP else {}
     return mmap.mmap(fd, length, offset=offset, access=access, **options)
 
 
@@ -33,6 +34,7 @@ __all__ = [
 # Upper bound on bytes mapped at once by one reader.
 DEFAULT_WINDOW_BYTES = 256 * 1024 * 1024
 _PAGE = mmap.ALLOCATIONGRANULARITY
+_UNTRACKED_MMAP = os.name == "posix" and sys.version_info >= (3, 13)
 
 _FLOATING = frozenset(
     {
@@ -146,7 +148,9 @@ class CheckpointIndex:
         the stored dtype). With ``zero_copy`` a CPU tensor at its stored dtype is a
         view of a mapping covering only its group; every other tensor is an owning
         copy. Windows cover adjacent tensors in a group up to ``window_bytes``.
-        If mapping fails, owning copies use bounded reads from the open shard.
+        POSIX tensor views do not retain file descriptors. If descriptor-free
+        mapping is unavailable on POSIX or a mapping fails, DataShoal returns
+        owning copies subject to the materialization budget.
         """
         refs = list(self.refs.values()) if names is None else [self.refs[name] for name in names]
         return _load_refs(
@@ -208,6 +212,17 @@ def _advise(mapping) -> None:
             return
 
 
+def _map_window(fd, length, *, offset, retain):
+    if retain and os.name == "posix" and not _UNTRACKED_MMAP:
+        # Older POSIX mmap objects pin one descriptor apiece. If the optional
+        # native exporter is unavailable, use the owning path instead.
+        map_private = getattr(native(), "wire_map_private", None)
+        return map_private(fd, offset, length) if map_private is not None else None
+    mapping = map_file_window(fd, length, offset=offset, access=mmap.ACCESS_COPY)
+    _advise(mapping)
+    return mapping
+
+
 def _window_reader(fd, chunk_bytes):
     """Read windows from one validated descriptor, switching to reads after mmap fails."""
     can_map = True
@@ -217,12 +232,12 @@ def _window_reader(fd, chunk_bytes):
         if can_map:
             aligned = start - start % _PAGE
             try:
-                mapping = map_file_window(fd, stop - aligned, offset=aligned, access=mmap.ACCESS_COPY)
+                mapping = _map_window(fd, stop - aligned, offset=aligned, retain=not allow_read)
             except OSError:
                 can_map = False
             else:
-                _advise(mapping)
-                return mapping, aligned
+                if mapping is not None:
+                    return mapping, aligned
         if allow_read:
             buffer = bytearray(stop - start)
             with os.fdopen(fd, "rb", buffering=0, closefd=False) as file:

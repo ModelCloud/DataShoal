@@ -72,6 +72,113 @@ static PyObject *st_header_limits(PyObject *self, PyObject *args) {
 #include <sys/stat.h>
 #include <unistd.h>
 
+typedef struct {
+    PyObject_HEAD
+    void *address;
+    Py_ssize_t length;
+} StMapping;
+
+typedef struct {
+    PyObject *mapping_type;
+} StModuleState;
+
+static int st_mapping_buffer(PyObject *self, Py_buffer *view, int flags) {
+    StMapping *mapping = (StMapping *)self;
+    // Each export retains this owner for as long as it can access the address.
+    return PyBuffer_FillInfo(view, self, mapping->address, mapping->length, 0, flags);
+}
+
+static void st_mapping_dealloc(PyObject *self) {
+    StMapping *mapping = (StMapping *)self;
+    PyTypeObject *type = Py_TYPE(self);
+    munmap(mapping->address, (size_t)mapping->length);
+    type->tp_free(self);
+    Py_DECREF(type);
+}
+
+static PyType_Slot st_mapping_slots[] = {
+    {Py_bf_getbuffer, st_mapping_buffer},
+    {Py_tp_dealloc, st_mapping_dealloc},
+    {0, NULL},
+};
+
+static PyType_Spec st_mapping_spec = {
+    "datashoal._native._MappedWindow",
+    sizeof(StMapping),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION | Py_TPFLAGS_IMMUTABLETYPE,
+    st_mapping_slots,
+};
+
+static int st_mapping_init(PyObject *module) {
+    StModuleState *state = PyModule_GetState(module);
+    state->mapping_type = PyType_FromSpec(&st_mapping_spec);
+    return state->mapping_type ? 0 : -1;
+}
+
+static int st_mapping_traverse(PyObject *module, visitproc visit, void *arg) {
+    StModuleState *state = PyModule_GetState(module);
+    if (state)
+        Py_VISIT(state->mapping_type);
+    return 0;
+}
+
+static int st_mapping_clear(PyObject *module) {
+    StModuleState *state = PyModule_GetState(module);
+    if (state)
+        Py_CLEAR(state->mapping_type);
+    return 0;
+}
+
+static PyObject *st_map_private(PyObject *self, PyObject *args) {
+    int fd;
+    long long offset;
+    Py_ssize_t length;
+    if (!PyArg_ParseTuple(args, "iLn:wire_map_private", &fd, &offset, &length))
+        return NULL;
+    if (offset < 0 || length <= 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid SafeTensors mapping extent");
+        return NULL;
+    }
+    // Pin the descriptor through both validation and mmap, then close it.
+    int pinned = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (pinned < 0)
+        return PyErr_SetFromErrno(PyExc_OSError);
+    struct stat info;
+    if (fstat(pinned, &info) != 0) {
+        int error = errno;
+        close(pinned);
+        errno = error;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    // The range check also proves that offset is representable as off_t.
+    if (!S_ISREG(info.st_mode) || info.st_size < 0 || (uintmax_t)offset > (uintmax_t)info.st_size ||
+        (uintmax_t)length > (uintmax_t)info.st_size - (uintmax_t)offset) {
+        close(pinned);
+        PyErr_SetString(PyExc_ValueError, "Invalid SafeTensors mapping extent");
+        return NULL;
+    }
+    void *address = mmap(NULL, (size_t)length, PROT_READ | PROT_WRITE, MAP_PRIVATE, pinned, (off_t)offset);
+    int error = errno;
+    close(pinned);
+    if (address == MAP_FAILED) {
+        errno = error;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    StModuleState *state = PyModule_GetState(self);
+    StMapping *mapping = PyObject_New(StMapping, (PyTypeObject *)state->mapping_type);
+    if (!mapping) {
+        munmap(address, (size_t)length);
+        return NULL;
+    }
+    mapping->address = address;
+    mapping->length = length;
+#ifdef MADV_SEQUENTIAL
+    (void)madvise(address, (size_t)length, MADV_SEQUENTIAL);
+#endif
+    return (PyObject *)mapping;
+}
+
 // Large reads split into this many positional readers at most. Each covers a
 // disjoint, 2 MiB-aligned slice of the private destination.
 enum { ST_READERS = 4 };

@@ -422,6 +422,7 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"snappy_region", pq_snappy_region, METH_VARARGS, NULL},
                                 {"wire_check_header", st_header_limits, METH_VARARGS, NULL},
 #ifndef MS_WINDOWS
+                                {"wire_map_private", st_map_private, METH_VARARGS, NULL},
                                 {"wire_read", st_read, METH_VARARGS, NULL},
 #endif
                                 {"snappy", pq_snappy, METH_VARARGS, NULL},
@@ -432,10 +433,19 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"template_render", tpl_render, METH_VARARGS, NULL},
                                 {NULL, NULL, 0, NULL}};
 static PyModuleDef_Slot slots[] = {
+#ifndef MS_WINDOWS
+    {Py_mod_exec, st_mapping_init},
+#endif
 #if PY_VERSION_HEX >= 0x030d0000
     {Py_mod_gil, Py_MOD_GIL_NOT_USED},
 #endif
     {0, NULL}};
 static struct PyModuleDef module = {
-    PyModuleDef_HEAD_INIT, "_native", NULL, 0, methods, slots, NULL, NULL, NULL};
+    PyModuleDef_HEAD_INIT, "_native", NULL,
+#ifndef MS_WINDOWS
+    sizeof(StModuleState), methods, slots, st_mapping_traverse, st_mapping_clear, NULL
+#else
+    0, methods, slots, NULL, NULL, NULL
+#endif
+};
 PyMODINIT_FUNC PyInit__native(void) { return PyModuleDef_Init(&module); }

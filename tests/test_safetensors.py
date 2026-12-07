@@ -3,6 +3,7 @@
 import errno
 import importlib.util
 import json
+import mmap
 import os
 import sys
 import tempfile
@@ -23,6 +24,64 @@ class SafeTensorsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "weights.safetensors"
+
+    def test_native_private_mapping_validates_range(self):
+        map_private = getattr(implementation.native(), "wire_map_private", None)
+        if map_private is None:
+            self.skipTest("POSIX JIT mapping unavailable")
+        page = mmap.ALLOCATIONGRANULARITY
+        self.path.write_bytes(b"\0" * page + b"abc")
+        with self.path.open("rb") as file:
+            fd = file.fileno()
+            for offset, length in ((-1, 1), (0, -1), (0, 0), (page, 4), (page + 4, 1)):
+                with self.subTest(offset=offset, length=length), self.assertRaises(ValueError):
+                    map_private(fd, offset, length)
+            with self.assertRaises(OverflowError):
+                map_private(fd, 1 << 63, 1)
+            with self.assertRaises(OSError):
+                map_private(fd, 1, 1)
+            owner = map_private(fd, page, 3)
+        with self.assertRaises(TypeError):
+            type(owner)()
+        with memoryview(owner) as view:
+            self.assertFalse(view.readonly)
+            self.assertEqual(bytes(view), b"abc")
+            view[:] = b"xyz"
+        self.assertEqual(self.path.read_bytes()[-3:], b"abc")
+        with self.assertRaises(OSError):
+            map_private(-1, 0, 1)
+        directory = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            with self.assertRaises(ValueError):
+                map_private(directory, 0, 1)
+        finally:
+            os.close(directory)
+
+    def test_native_private_mapping_views_release_across_threads(self):
+        map_private = getattr(implementation.native(), "wire_map_private", None)
+        if map_private is None:
+            self.skipTest("POSIX JIT mapping unavailable")
+        self.path.write_bytes(b"abcd")
+        with self.path.open("rb") as file:
+            with memoryview(map_private(file.fileno(), 0, 4)) as view:
+                first, second = view[:2], view[2:]
+        overlap = threading.Barrier(2, timeout=10)
+
+        def change_and_release(view, replacement):
+            with view:
+                before = bytes(view)
+                overlap.wait()
+                view[:] = replacement
+                return before, bytes(view)
+
+        with ThreadPoolExecutor(2) as pool:
+            left = pool.submit(change_and_release, first, b"12")
+            right = pool.submit(change_and_release, second, b"34")
+            self.assertEqual(left.result(timeout=15), (b"ab", b"12"))
+            self.assertEqual(right.result(timeout=15), (b"cd", b"34"))
+        self.assertEqual(self.path.read_bytes(), b"abcd")
+        if sys.platform == "linux":
+            self.assertNotIn(str(self.path), Path("/proc/self/maps").read_text())
 
     def test_load_from_model_cache_without_network(self):
         revision = "a" * 40
@@ -93,7 +152,6 @@ class SafeTensorsTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_indexed_ranges_are_private_and_limited(self):
-        import mmap
         import torch
 
         data = torch.arange(1 << 19, dtype=torch.int32).reshape(-1, 2)
@@ -122,7 +180,6 @@ class SafeTensorsTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_indexed_ranges_copy_after_mmap_failure(self):
-        import mmap
         import torch
 
         from datashoal import torch_ranges
@@ -136,7 +193,7 @@ class SafeTensorsTests(unittest.TestCase):
             {"window_bytes": mmap.ALLOCATIONGRANULARITY, "dtype": torch.float64},
         ):
             with self.subTest(options=options), patch.object(
-                torch_ranges, "map_file_window", side_effect=OSError(errno.EMFILE, "mmap unavailable")
+                torch_ranges, "_map_window", side_effect=OSError(errno.EMFILE, "mmap unavailable")
             ) as mapping, patch.object(torch_ranges, "_fill_at", wraps=implementation._fill_at) as read:
                 loaded = {ref.name: tensor for ref, tensor in index.load(**options)}
                 mapping.assert_called_once()
@@ -148,7 +205,7 @@ class SafeTensorsTests(unittest.TestCase):
                     torch.testing.assert_close(tensor, expected[name].to(options.get("dtype", values.dtype)))
                 loaded["layer.a"].zero_()
         with self.assertRaisesRegex(ValueError, "max_materialized_bytes"), patch.object(
-            torch_ranges, "map_file_window", side_effect=OSError(errno.ENOMEM, "mmap unavailable")
+            torch_ranges, "_map_window", side_effect=OSError(errno.ENOMEM, "mmap unavailable")
         ), patch.object(torch_ranges, "_fill_at") as read:
             list(index.load(limits=st.TensorLimits(max_materialized_bytes=2)))
         read.assert_not_called()
@@ -171,7 +228,7 @@ class SafeTensorsTests(unittest.TestCase):
             os.replace(replacement, self.path)
             raise OSError(errno.ENOMEM, "mmap unavailable")
 
-        with patch.object(torch_ranges, "map_file_window", side_effect=fail_mapping):
+        with patch.object(torch_ranges, "_map_window", side_effect=fail_mapping):
             torch.testing.assert_close(ref.load(rows=(1, 4)), weights[1:4])
         with self.assertRaises(ValueError):
             ref.load()
@@ -191,7 +248,7 @@ class SafeTensorsTests(unittest.TestCase):
             raise OSError(errno.ENOMEM, "mmap unavailable")
 
         with self.assertRaisesRegex(ValueError, "Truncated SafeTensors tensor"), patch.object(
-            torch_ranges, "map_file_window", side_effect=fail_mapping
+            torch_ranges, "_map_window", side_effect=fail_mapping
         ) as mapping:
             ref.load()
         mapping.assert_called_once()
@@ -211,11 +268,58 @@ class SafeTensorsTests(unittest.TestCase):
             overlap.wait()
             raise OSError(errno.EMFILE, "mmap unavailable")
 
-        with patch.object(torch_ranges, "map_file_window", side_effect=fail_mapping), ThreadPoolExecutor(2) as pool:
+        with patch.object(torch_ranges, "_map_window", side_effect=fail_mapping), ThreadPoolExecutor(2) as pool:
             first = pool.submit(ref.load, rows=(1, 4))
             second = pool.submit(ref.load, rows=(8, 12))
             torch.testing.assert_close(first.result(timeout=15), values[1:4])
             torch.testing.assert_close(second.result(timeout=15), values[8:12])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    @unittest.skipUnless(sys.platform == "linux", "requires procfs")
+    def test_indexed_tensor_views_survive_loader_without_descriptors(self):
+        import torch
+
+        from datashoal import torch_ranges
+
+        if not torch_ranges._UNTRACKED_MMAP and not hasattr(implementation.native(), "wire_map_private"):
+            self.skipTest("descriptor-free mapping unavailable")
+        weights = {f"w{i:02d}": torch.tensor([i, i + 1], dtype=torch.int32) for i in range(96)}
+        st.save(self.path, weights, metadata={"format": "pt"})
+        index = st.index(self.path)
+        views = {ref.name: tensor[1:] for ref, tensor in index.load(granularity="tensor")}
+        descriptors = []
+        for fd in Path("/proc/self/fd").iterdir():
+            try:
+                descriptors.append(fd.readlink())
+            except FileNotFoundError:
+                continue
+        self.assertNotIn(self.path, descriptors)
+        self.assertGreater(torch_ranges.mapped_bytes(self.path), 0)
+        for name, view in views.items():
+            torch.testing.assert_close(view, weights[name][1:])
+        del view
+        views["w00"].fill_(9)
+        ((_, original),) = index.load(["w00"], zero_copy=False)
+        torch.testing.assert_close(original, weights["w00"])
+        views.clear()
+        self.assertEqual(torch_ranges.mapped_bytes(self.path), 0)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    @unittest.skipUnless(os.name == "posix" and sys.version_info < (3, 13), "requires legacy POSIX mmap")
+    def test_indexed_tensor_owns_copy_without_native_mapping(self):
+        import torch
+
+        from datashoal import torch_ranges
+
+        weights = torch.arange(6, dtype=torch.int32)
+        st.save(self.path, {"x": weights}, metadata={"format": "pt"})
+        with patch.object(torch_ranges, "native", return_value=None):
+            tensor = st.index(self.path)["x"].load()
+        self.assertEqual(torch_ranges.mapped_bytes(self.path), 0)
+        torch.testing.assert_close(tensor, weights)
+        tensor.fill_(9)
+        ((_, original),) = st.index(self.path).load(["x"], zero_copy=False)
+        torch.testing.assert_close(original, weights)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_index_load_and_compat_safe_open(self):
