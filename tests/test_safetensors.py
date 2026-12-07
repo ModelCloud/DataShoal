@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
+import errno
 import importlib.util
 import json
 import os
@@ -118,6 +119,103 @@ class SafeTensorsTests(unittest.TestCase):
         st.save(self.path, {"x": data + 1})
         with self.assertRaises(ValueError):
             ref.load()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_indexed_ranges_copy_after_mmap_failure(self):
+        import mmap
+        import torch
+
+        from datashoal import torch_ranges
+
+        values = torch.arange(mmap.ALLOCATIONGRANULARITY + 3, dtype=torch.float32)
+        st.save(self.path, {"layer.a": values[:3].clone(), "layer.b": values.clone()})
+        index = st.index(self.path, limits=st.TensorLimits(max_chunk_bytes=97))
+        expected = {"layer.a": values[:3], "layer.b": values}
+        for options in (
+            {"window_bytes": 8 * mmap.ALLOCATIONGRANULARITY},
+            {"window_bytes": mmap.ALLOCATIONGRANULARITY, "dtype": torch.float64},
+        ):
+            with self.subTest(options=options), patch.object(
+                torch_ranges, "map_file_window", side_effect=OSError(errno.EMFILE, "mmap unavailable")
+            ) as mapping, patch.object(torch_ranges, "_fill_at", wraps=implementation._fill_at) as read:
+                loaded = {ref.name: tensor for ref, tensor in index.load(**options)}
+                mapping.assert_called_once()
+                self.assertTrue(read.call_args_list)
+                for call in read.call_args_list:
+                    self.assertLessEqual(len(call.args[2]), options["window_bytes"])
+                    self.assertEqual(call.args[3], 97)
+                for name, tensor in loaded.items():
+                    torch.testing.assert_close(tensor, expected[name].to(options.get("dtype", values.dtype)))
+                loaded["layer.a"].zero_()
+        with self.assertRaisesRegex(ValueError, "max_materialized_bytes"), patch.object(
+            torch_ranges, "map_file_window", side_effect=OSError(errno.ENOMEM, "mmap unavailable")
+        ), patch.object(torch_ranges, "_fill_at") as read:
+            list(index.load(limits=st.TensorLimits(max_materialized_bytes=2)))
+        read.assert_not_called()
+        torch.testing.assert_close(index["layer.a"].load(), expected["layer.a"])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    @unittest.skipUnless(os.name == "posix", "requires replacing an open shard")
+    def test_indexed_read_fallback_keeps_the_validated_descriptor(self):
+        import torch
+
+        from datashoal import torch_ranges
+
+        weights = torch.arange(24).reshape(6, 4)
+        replacement = self.path.with_name("replacement.safetensors")
+        st.save(self.path, {"x": weights})
+        st.save(replacement, {"x": weights + 100})
+        ref = st.index(self.path)["x"]
+
+        def fail_mapping(*args, **kwargs):
+            os.replace(replacement, self.path)
+            raise OSError(errno.ENOMEM, "mmap unavailable")
+
+        with patch.object(torch_ranges, "map_file_window", side_effect=fail_mapping):
+            torch.testing.assert_close(ref.load(rows=(1, 4)), weights[1:4])
+        with self.assertRaises(ValueError):
+            ref.load()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_indexed_read_fallback_rejects_short_payload(self):
+        import torch
+
+        from datashoal import torch_ranges
+
+        st.save(self.path, {"x": torch.arange(16)})
+        ref = st.index(self.path)["x"]
+
+        def fail_mapping(*args, **kwargs):
+            with self.path.open("r+b") as file:
+                file.truncate(ref.wire.end - 1)
+            raise OSError(errno.ENOMEM, "mmap unavailable")
+
+        with self.assertRaisesRegex(ValueError, "Truncated SafeTensors tensor"), patch.object(
+            torch_ranges, "map_file_window", side_effect=fail_mapping
+        ) as mapping:
+            ref.load()
+        mapping.assert_called_once()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_indexed_read_fallback_overlapping_readers(self):
+        import torch
+
+        from datashoal import torch_ranges
+
+        values = torch.arange(48).reshape(12, 4)
+        st.save(self.path, {"x": values})
+        ref = st.index(self.path)["x"]
+        overlap = threading.Barrier(2, timeout=10)
+
+        def fail_mapping(*args, **kwargs):
+            overlap.wait()
+            raise OSError(errno.EMFILE, "mmap unavailable")
+
+        with patch.object(torch_ranges, "map_file_window", side_effect=fail_mapping), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(ref.load, rows=(1, 4))
+            second = pool.submit(ref.load, rows=(8, 12))
+            torch.testing.assert_close(first.result(timeout=15), values[1:4])
+            torch.testing.assert_close(second.result(timeout=15), values[8:12])
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_index_load_and_compat_safe_open(self):

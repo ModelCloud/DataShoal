@@ -13,8 +13,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence,
 import torch
 
 from ._torch_tensors import _DTYPES, supports_dtype
-from .safetensors import _DEFAULT_LIMITS, _extent
-from .safetensors import WireTensor
+from .safetensors import _DEFAULT_LIMITS, _IO_CHUNK, WireTensor, _extent, _fill_at
 from .tensor_layout import UnsafeCheckpointError, file_identity, layout as parse_safetensors
 
 
@@ -146,8 +145,8 @@ class CheckpointIndex:
         ``device`` / ``dtype`` may be per-tensor callables (``dtype=None`` keeps
         the stored dtype). With ``zero_copy`` a CPU tensor at its stored dtype is a
         view of a mapping covering only its group; every other tensor is an owning
-        copy. Mapped windows are capped at ``window_bytes`` for copies; zero-copy
-        windows cover adjacent tensors in a group up to the same bound.
+        copy. Windows cover adjacent tensors in a group up to ``window_bytes``.
+        If mapping fails, owning copies use bounded reads from the open shard.
         """
         refs = list(self.refs.values()) if names is None else [self.refs[name] for name in names]
         return _load_refs(
@@ -209,24 +208,48 @@ def _advise(mapping) -> None:
             return
 
 
-def _stream_large(fd: int, ref: TensorRef, device: torch.device, dtype, window_bytes: int) -> torch.Tensor:
-    """Fill one oversized tensor chunk by chunk; never maps more than ``window_bytes``."""
+def _window_reader(fd, chunk_bytes):
+    """Read windows from one validated descriptor, switching to reads after mmap fails."""
+    can_map = True
+
+    def read(start, stop, *, allow_read=False):
+        nonlocal can_map
+        if can_map:
+            aligned = start - start % _PAGE
+            try:
+                mapping = map_file_window(fd, stop - aligned, offset=aligned, access=mmap.ACCESS_COPY)
+            except OSError:
+                can_map = False
+            else:
+                _advise(mapping)
+                return mapping, aligned
+        if allow_read:
+            buffer = bytearray(stop - start)
+            with os.fdopen(fd, "rb", buffering=0, closefd=False) as file:
+                _fill_at(file, start, memoryview(buffer), chunk_bytes)
+            return buffer, start
+        return None
+
+    return read
+
+
+def _stream_large(read_window, ref: TensorRef, device: torch.device, dtype, window_bytes: int) -> torch.Tensor:
+    """Fill one oversized tensor in windows of at most ``window_bytes``."""
 
     target = torch.empty(ref.wire.nbytes, dtype=torch.uint8, device=device)
     position = ref.wire.begin
     while position < ref.wire.end:
         aligned = position - position % _PAGE
         stop = min(ref.wire.end, aligned + window_bytes)
-        mapping = map_file_window(fd, stop - aligned, offset=aligned, access=mmap.ACCESS_COPY)
+        buffer, start = read_window(position, stop, allow_read=True)
         try:
-            _advise(mapping)
             chunk = torch.frombuffer(
-                mapping, dtype=torch.uint8, count=stop - position, offset=position - aligned
+                buffer, dtype=torch.uint8, count=stop - position, offset=position - start
             )
             target[position - ref.wire.begin : stop - ref.wire.begin].copy_(chunk)
             del chunk
         finally:
-            del mapping
+            del buffer
         position = stop
     value = target.view(ref.dtype).view(ref.shape)
     if dtype is not None and value.dtype != dtype:
@@ -304,17 +327,17 @@ def _load_refs(
                 entry = indexed.wire.tensors.get(ref.name)
                 if entry is None or entry[0] != ref.wire.dtype or not entry[2] <= ref.wire.begin <= ref.wire.end <= entry[3]:
                     raise UnsafeCheckpointError("Tensor range outside indexed payload")
+            chunk_bytes = min(_IO_CHUNK, limits.max_chunk_bytes, min(ref.limits.max_chunk_bytes for ref in members))
+            read_window = _window_reader(fd, chunk_bytes)
             # Split distant tensors and bound every window; oversized tensors use streamed copies.
             placements = {ref: (target, cast) for ref, target, cast in mapped}
             for _, start, stop, batch in _windows([ref for ref, _, _ in mapped], window_bytes, 0):
                 aligned = start - start % _PAGE
                 if stop - aligned <= window_bytes:
-                    try:
-                        window = map_file_window(fd, stop - aligned, offset=aligned, access=mmap.ACCESS_COPY)
-                    except OSError:
-                        pass
-                    else:
-                        _advise(window)
+                    result = read_window(start, stop)
+                    if result is not None:
+                        window, aligned = result
+                        del result
                         for ref in batch:
                             yield ref, _view(window, ref, ref.wire.begin - aligned)
                         del window
@@ -346,12 +369,10 @@ def _load_refs(
                             empty = torch.empty(ref.shape, dtype=ref.dtype)
                             yield ref, _materialize(empty, target, cast)
                         else:
-                            yield ref, _stream_large(fd, ref, target, cast, window_bytes)
+                            yield ref, _stream_large(read_window, ref, target, cast, window_bytes)
                     continue
-                aligned = start - start % _PAGE
-                window = map_file_window(fd, end - aligned, offset=aligned, access=mmap.ACCESS_COPY)
+                window, aligned = read_window(start, end, allow_read=True)
                 try:
-                    _advise(window)
                     for ref in chunk:
                         target, cast = wanted[ref]
                         view = _view(window, ref, ref.wire.begin - aligned)
@@ -410,17 +431,8 @@ def _load_one(
             ref.limits,
         )
     zero_copy = ref.wire.nbytes >= SMALL_TENSOR_BYTES
-    try:
-        for _ref, tensor in _load_refs(
-            [ref], device=device, granularity="tensor", zero_copy=zero_copy, limits=limits
-        ):
-            return tensor
-    except OSError:
-        if not zero_copy:
-            raise
-        # e.g. vm.max_map_count exhausted: an owning copy needs no lasting map.
-        for _ref, tensor in _load_refs(
-            [ref], device=device, granularity="tensor", zero_copy=False, limits=limits
-        ):
-            return tensor
+    for _ref, tensor in _load_refs(
+        [ref], device=device, granularity="tensor", zero_copy=zero_copy, limits=limits
+    ):
+        return tensor
     raise AssertionError("unreachable")
