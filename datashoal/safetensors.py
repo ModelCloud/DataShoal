@@ -8,7 +8,7 @@ import json
 import os
 import stat
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from importlib.util import find_spec
 from itertools import chain
@@ -278,6 +278,33 @@ def _header(file, limits):
     return WireHeader(8 + length, MappingProxyType(entries), MappingProxyType(metadata) if has_metadata else None)
 
 
+def _fill_at(file, offset, dest, chunk, *, seek_lock=None):
+    """Fill a bounded destination from an open file, including after short reads."""
+    if hasattr(os, "preadv") and not isinstance(file, io.BytesIO):
+        fd = file.fileno()
+        pos = 0
+        while pos < len(dest):
+            count = os.preadv(fd, (dest[pos : pos + chunk],), offset + pos)
+            if not count:
+                raise ValueError("Truncated SafeTensors tensor")
+            pos += count
+        return
+    with seek_lock if seek_lock is not None else nullcontext():
+        file.seek(offset)
+        pos = 0
+        while pos < len(dest):
+            if sys.implementation.name == "cpython":
+                count = file.readinto(dest[pos : pos + chunk])
+            else:
+                # PyPy's readinto() rejects writable views created by cast().
+                data = file.read(min(chunk, len(dest) - pos))
+                count = len(data)
+                dest[pos : pos + count] = data
+            if not count:
+                raise ValueError("Truncated SafeTensors tensor")
+            pos += count
+
+
 class _Archive:
     def __init__(self, file, limits):
         self._limits = limits
@@ -345,29 +372,7 @@ class _Archive:
 
     def _fill(self, file, offset, dest):
         chunk = min(_IO_CHUNK, self._limits.max_chunk_bytes)
-        if hasattr(os, "preadv") and not isinstance(file, io.BytesIO):
-            fd = file.fileno()
-            pos = 0
-            while pos < len(dest):
-                count = os.preadv(fd, (dest[pos : pos + chunk],), offset + pos)
-                if not count:
-                    raise ValueError("Truncated SafeTensors tensor")
-                pos += count
-            return
-        with self._seek:
-            file.seek(offset)
-            pos = 0
-            while pos < len(dest):
-                if sys.implementation.name == "cpython":
-                    count = file.readinto(dest[pos : pos + chunk])
-                else:
-                    # PyPy's readinto() rejects writable views created by cast().
-                    data = file.read(min(chunk, len(dest) - pos))
-                    count = len(data)
-                    dest[pos : pos + count] = data
-                if not count:
-                    raise ValueError("Truncated SafeTensors tensor")
-                pos += count
+        _fill_at(file, offset, dest, chunk, seek_lock=self._seek)
 
     def read(self, name):
         """Return the selected tensor's owned, little-endian bytes."""
