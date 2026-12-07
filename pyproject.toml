@@ -7,7 +7,7 @@ backend-path = ["."]
 
 [project]
 name = "datashoal"
-version = "0.2.0"
+version = "0.1.3"
 description = "Low-level data ingestion and processing for LLM modeling and quantization"
 readme = "README.md"
 requires-python = ">=3.11"
