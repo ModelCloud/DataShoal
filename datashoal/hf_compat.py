@@ -260,10 +260,15 @@ def upload_file(*, path_or_fileobj, path_in_repo, repo_id, repo_type="model", re
                   revision=revision, message=commit_message, token=token)
 
 
-def safe_open(filename, framework="pt", device="cpu"):
-    """``safetensors.safe_open`` over targeted mappings that never map a whole file. Requires PyTorch."""
+def safe_open(filename, framework="pt", device="cpu", *, limits=None):
+    """``safetensors.safe_open`` over targeted mappings that never map a whole file.
+
+    Requires PyTorch. ``limits`` overrides the archive resource budgets for this
+    handle; pass a larger ``TensorLimits.max_materialized_bytes`` for trusted
+    checkpoints whose single tensors exceed the default budget.
+    """
     from ._compat_safetensors import SafeTensorsHandle
-    return SafeTensorsHandle(filename, framework=framework, device=device)
+    return SafeTensorsHandle(filename, framework=framework, device=device, limits=limits)
 
 
 def install(*packages):
