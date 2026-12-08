@@ -350,6 +350,34 @@ class SafeTensorsTests(unittest.TestCase):
             hf_compat.safe_open(self.path, framework="np")
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_compat_safe_open_forwards_limits_to_every_read(self):
+        import torch
+
+        from datashoal import hf_compat
+
+        tensors = {"a.weight": torch.arange(6, dtype=torch.float32).reshape(3, 2)}
+        st.save(self.path, tensors, metadata={"format": "pt"})
+        budget = st.TensorLimits(max_materialized_bytes=2 << 30)
+        with hf_compat.safe_open(self.path, framework="pt", limits=budget) as handle:
+            with patch("datashoal._compat_safetensors._load_one", return_value=torch.zeros(1)) as loader:
+                handle.get_tensor("a.weight")
+                handle.get_slice("a.weight")[1:3]
+            self.assertEqual(loader.call_count, 2)
+            for call in loader.call_args_list:
+                self.assertIs(call.kwargs["limits"], budget)
+
+        # The forwarded budget still governs the copy: a 2-byte cap rejects a
+        # 24-byte tensor, so the parameter is not silently ignored.
+        with hf_compat.safe_open(
+            self.path, framework="pt", limits=st.TensorLimits(max_materialized_bytes=2)
+        ) as handle:
+            with self.assertRaisesRegex(ValueError, "max_materialized_bytes"):
+                handle.get_tensor("a.weight")
+
+        with self.assertRaises(TypeError):
+            hf_compat.safe_open(self.path, framework="pt", limits=object())
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_packed_ref_metadata_matches_reads(self):
         import torch
 

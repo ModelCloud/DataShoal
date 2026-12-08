@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 
 import torch
 
+from .safetensors import _DEFAULT_LIMITS, TensorLimits
 from .tensor_layout import layout as parse_safetensors
 from .torch_ranges import CheckpointIndex, TensorRef, _load_one
 
@@ -14,9 +15,10 @@ from .torch_ranges import CheckpointIndex, TensorRef, _load_one
 class _SafeTensorsSlice:
     """``safe_open(...).get_slice(name)`` equivalent."""
 
-    def __init__(self, ref: TensorRef, device: torch.device):
+    def __init__(self, ref: TensorRef, device: torch.device, *, limits=None):
         self._ref = ref
         self._device = device
+        self._limits = _DEFAULT_LIMITS if limits is None else limits
 
     def get_shape(self) -> List[int]:
         return list(self._ref.wire.shape)
@@ -36,8 +38,8 @@ class _SafeTensorsSlice:
         ):
             start, stop, _ = leading.indices(shape[0])
             stop = max(start, stop)
-            return _load_one(self._ref, self._device, rows=(start, stop))
-        return _load_one(self._ref, self._device)[index]
+            return _load_one(self._ref, self._device, rows=(start, stop), limits=self._limits)
+        return _load_one(self._ref, self._device, limits=self._limits)[index]
 
 
 class SafeTensorsHandle:
@@ -49,13 +51,16 @@ class SafeTensorsHandle:
     nothing that is still in use, because nothing whole-file is held.
     """
 
-    def __init__(self, path, framework: str = "pt", device="cpu"):
+    def __init__(self, path, framework: str = "pt", device="cpu", *, limits=None):
         if framework not in ("pt", "torch", "pytorch"):
             raise ValueError(f"safe_open supports framework='pt' only, got {framework!r}.")
+        if limits is not None and not isinstance(limits, TensorLimits):
+            raise TypeError("limits must be a TensorLimits instance")
         if isinstance(device, int) and not isinstance(device, bool):
             device = torch.device("cuda", device)
         self._device = torch.device(device)
-        self._index = CheckpointIndex([os.fspath(path)])
+        self._limits = _DEFAULT_LIMITS if limits is None else limits
+        self._index = CheckpointIndex([os.fspath(path)], limits=self._limits)
 
         self._metadata = parse_safetensors(os.fspath(path)).wire.metadata
 
@@ -72,7 +77,7 @@ class SafeTensorsHandle:
         return None if self._metadata is None else dict(self._metadata)
 
     def get_tensor(self, name: str) -> torch.Tensor:
-        return _load_one(self._index[name], self._device)
+        return _load_one(self._index[name], self._device, limits=self._limits)
 
     def get_slice(self, name: str) -> _SafeTensorsSlice:
-        return _SafeTensorsSlice(self._index[name], self._device)
+        return _SafeTensorsSlice(self._index[name], self._device, limits=self._limits)
