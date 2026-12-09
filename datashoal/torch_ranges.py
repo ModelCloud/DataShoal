@@ -142,7 +142,9 @@ class CheckpointIndex:
     ) -> Iterator[Tuple[TensorRef, torch.Tensor]]:
         """Yield ``(ref, tensor)`` for ``names`` (default: every tensor) through targeted mappings.
 
-        ``limits=None`` uses the budgets this index was built with.
+        ``limits=None`` uses the budgets this index was built with. Each shard
+        has its own ``max_tensors`` budget for its header and selected references.
+        Repeated selections count toward that shard's budget.
 
         ``device`` / ``dtype`` may be per-tensor callables (``dtype=None`` keeps
         the stored dtype). With ``zero_copy`` a CPU tensor at its stored dtype is a
@@ -152,10 +154,19 @@ class CheckpointIndex:
         mapping is unavailable on POSIX or a mapping fails, DataShoal returns
         owning copies subject to the materialization budget.
         """
-        refs = list(self.refs.values()) if names is None else [self.refs[name] for name in names]
+        limits = self.limits if limits is None else limits
+        selected = self.refs.values() if names is None else (self.refs[name] for name in names)
+        counts_by_shard = {}
+        refs = []
+        for ref in selected:
+            count = counts_by_shard.get(ref.path, 0)
+            if count >= limits.max_tensors:
+                raise ValueError(f"{ref.path}: selected tensor count exceeds max_tensors")
+            counts_by_shard[ref.path] = count + 1
+            refs.append(ref)
         return _load_refs(
             refs, device=device, dtype=dtype, granularity=granularity, zero_copy=zero_copy,
-            window_bytes=window_bytes, limits=self.limits if limits is None else limits,
+            window_bytes=window_bytes, limits=limits,
         )
 
 
@@ -309,9 +320,7 @@ def _load_refs(
     group_for = _group_key(granularity)
 
     groups: Dict[Tuple[str, str], List[TensorRef]] = {}
-    for count, ref in enumerate(refs):
-        if count >= limits.max_tensors:
-            raise ValueError("Too many tensor references in one read")
+    for ref in refs:
         if not 0 <= ref.wire.begin <= ref.wire.end or _extent(ref.wire.dtype, ref.wire.shape, limits) != ref.wire.nbytes:
             raise UnsafeCheckpointError("Invalid tensor range or shape")
         groups.setdefault((group_for(ref), ref.path), []).append(ref)
