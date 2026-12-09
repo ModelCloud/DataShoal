@@ -350,6 +350,51 @@ class SafeTensorsTests(unittest.TestCase):
             hf_compat.safe_open(self.path, framework="np")
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_index_tensor_limit_applies_per_shard(self):
+        import torch
+
+        second = self.path.with_name("second.safetensors")
+        values = {name: torch.tensor([i]) for i, name in enumerate(("a.weight", "b.weight", "c.weight", "d.weight"))}
+        st.save(self.path, {name: values[name] for name in ("a.weight", "b.weight")})
+        st.save(second, {name: values[name] for name in ("c.weight", "d.weight")})
+        limits = st.TensorLimits(max_tensors=2)
+        index = st.index([self.path, second], limits=limits)
+        for options in ({}, {"zero_copy": False, "granularity": "tensor", "limits": limits}):
+            with self.subTest(options=options):
+                tensors = {ref.name: value for ref, value in index.load(**options)}
+                self.assertEqual(tensors.keys(), values.keys())
+                for name, value in tensors.items():
+                    torch.testing.assert_close(value, values[name])
+
+        names = iter(("a.weight", "c.weight", "a.weight", "d.weight"))
+        refs = [ref.name for ref, _ in index.load(names)]
+        self.assertCountEqual(refs, ("a.weight", "a.weight", "c.weight", "d.weight"))
+
+        # A small selection cannot bypass a new limit on the physical header.
+        with self.assertRaises(ValueError):
+            list(index.load(["a.weight"], limits=st.TensorLimits(max_tensors=1)))
+        with self.assertRaises(ValueError):
+            st.index([self.path, second], limits=st.TensorLimits(max_tensors=1))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_index_repeated_names_count_toward_shard_selection_limit(self):
+        import torch
+
+        second = self.path.with_name("second.safetensors")
+        st.save(self.path, {"first": torch.arange(4)})
+        st.save(second, {"second": torch.arange(4)})
+        index = st.index([self.path, second], limits=st.TensorLimits(max_tensors=2))
+
+        def names():
+            yield from ("first", "second", "first", "first")
+            self.fail("selection consumed another name after exceeding the shard limit")
+
+        with patch("datashoal.torch_ranges._map_window") as mapping:
+            with self.assertRaisesRegex(ValueError, "max_tensors"):
+                next(index.load(names()))
+        mapping.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_compat_safe_open_forwards_limits_to_every_read(self):
         import torch
 

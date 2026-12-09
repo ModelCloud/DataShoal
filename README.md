@@ -73,7 +73,7 @@ with st.load("example.safetensors") as archive:
     assert unpack("<2f", archive.read("scale")) == (1.25, 2.5)
 ```
 
-For large weights, iterate over `archive.chunks("scale")`. With PyTorch installed, `archive.torch("scale")` returns a writable tensor. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
+For large weights, iterate over `archive.chunks("scale")`. With PyTorch installed, `archive.torch("scale")` returns a writable tensor. A sharded `SafeTensors.index` applies `max_tensors` to each archive. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
 
 ### 3. Sample across several shards
 
