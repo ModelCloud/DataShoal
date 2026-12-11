@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
+import os
 import shutil
+import subprocess
+import sys
 from email.parser import BytesParser
 import tarfile
 import tempfile
@@ -56,3 +59,71 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual({entry.date_time for entry in archive.infolist()}, {(2023, 11, 14, 22, 13, 20)})
                 metadata = next(name for name in archive.namelist() if name.endswith("/METADATA"))
                 self.assertIn(b"https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/", archive.read(metadata))
+
+
+# Runs in a fresh interpreter whose only DataShoal is the unpacked distribution: it must
+# compile the native extension from the shipped C sources and round-trip real data.
+_SMOKE = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root))
+import datashoal
+assert Path(datashoal.__file__).resolve().is_relative_to(root), datashoal.__file__
+from datashoal import Parquet, SafeTensors
+from datashoal._jit import native
+assert Path(native().__file__).resolve().is_relative_to(Path(sys.argv[2]).resolve())
+rows = [{"id": 1, "text": "a", "tags": ["x", None]}, {"id": 2, "text": None, "tags": []}]
+out = Path(sys.argv[2]) / "rows.parquet"
+Parquet.save(out, rows, schema={"id": "int32", "text": "string", "tags": ["string"]})
+assert Parquet.load(out).collect() == rows
+weights = Path(sys.argv[2]) / "w.safetensors"
+SafeTensors.save(weights, {"w": SafeTensors.wire.TensorData("U8", (3,), b"abc")})
+with SafeTensors.load(weights) as archive:
+    assert archive.read("w") == b"abc"
+print("ok")
+"""
+
+
+class DistributionSmokeTests(unittest.TestCase):
+    """Install-equivalent checks: the suites import the source checkout, never a built distribution."""
+
+    def run_unpacked(self, package_root, work):
+        cache = Path(work) / "jit"
+        cache.mkdir()
+        env = {**os.environ, "DATASHOAL_JIT_CACHE": str(cache)}
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", _SMOKE, str(package_root), str(cache)],
+            cwd=work, env=env, capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "ok")
+
+    def test_wheel_installs_builds_native_extension_and_round_trips(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with zipfile.ZipFile(output / build_wheel(output)) as wheel:
+                wheel.extractall(output / "site")
+            self.run_unpacked(output / "site", directory)
+
+    def test_sdist_rebuilds_a_working_wheel(self):
+        # Frontends such as `python -m build` and pip build the wheel from the sdist.
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with tarfile.open(output / build_sdist(output)) as archive:
+                # CPython 3.11.0-3.11.3 predate extraction filters.
+                safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+                archive.extractall(output / "src", **safe)
+            source, = (output / "src").iterdir()
+            dist = output / "dist"
+            dist.mkdir()
+            result = subprocess.run(
+                [sys.executable, "-I", "-c",
+                 "import sys; sys.path.insert(0, '.'); import build_backend; "
+                 "print(build_backend.build_wheel(sys.argv[1]))", str(dist)],
+                cwd=source, capture_output=True, text=True, timeout=300,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+            with zipfile.ZipFile(dist / result.stdout.strip().splitlines()[-1]) as wheel:
+                wheel.extractall(output / "site")
+            self.run_unpacked(output / "site", directory)
