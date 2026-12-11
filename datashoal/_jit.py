@@ -57,6 +57,29 @@ def _check_cache_entry(path, expected):
             raise PermissionError(f"Unsafe JIT cache entry: {path}")
 
 
+def _private_group(gid, uid):
+    """Return whether ``gid`` is a user-private group that only ``uid`` belongs to.
+
+    With user-private groups and umask 002 (the default on many Linux distributions),
+    the user's own directories are group-writable, but no other account can use
+    that permission. Any other account in the group, as a listed member or by
+    primary group, makes group write unsafe.
+    """
+    try:
+        import grp
+        import pwd
+
+        group = grp.getgrgid(gid)
+        user = pwd.getpwuid(uid)
+        return (
+            group.gr_name == user.pw_name
+            and set(group.gr_mem) <= {user.pw_name}
+            and not any(other.pw_gid == gid and other.pw_uid != uid for other in pwd.getpwall())
+        )
+    except (ImportError, KeyError, OSError):
+        return False
+
+
 def _check_cache_ancestors(path):
     # Every later step reaches the cache by path, so a user who can rename or
     # replace an entry in any ancestor could swap in their own tree after the
@@ -67,7 +90,8 @@ def _check_cache_ancestors(path):
         uid = os.getuid()
         for parent in path.parents:
             entry = parent.lstat()
-            unsafe = entry.st_uid not in (0, uid) or (entry.st_mode & 0o022 and not entry.st_mode & stat.S_ISVTX)
+            writable = entry.st_mode & 0o002 or (entry.st_mode & 0o020 and not _private_group(entry.st_gid, uid))
+            unsafe = entry.st_uid not in (0, uid) or (writable and not entry.st_mode & stat.S_ISVTX)
             if unsafe or not stat.S_ISDIR(entry.st_mode):
                 raise PermissionError(
                     f"Unsafe JIT cache ancestor {parent}: another user can replace entries in it; "

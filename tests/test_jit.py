@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import datashoal
 
@@ -340,6 +341,34 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
                 os.chown(owned, 65534, 65534)
                 output = self.run_process(EXPECT_ERROR, owned / "jit")
                 self.assertIn("Unsafe JIT cache ancestor " + str(owned) + ":", output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
+    def test_group_write_is_trusted_only_for_a_user_private_group(self):
+        # umask 002 with user-private groups leaves the user's own cache parents
+        # group-writable; only a group no other account belongs to is trusted.
+        import grp
+        import pwd
+        from types import SimpleNamespace
+
+        from datashoal import _jit
+
+        me = SimpleNamespace(pw_name="me", pw_uid=1000, pw_gid=1000)
+        other = SimpleNamespace(pw_name="other", pw_uid=1001, pw_gid=1001)
+
+        def check(group, accounts):
+            with patch.object(grp, "getgrgid", return_value=group), \
+                    patch.object(pwd, "getpwuid", return_value=me), \
+                    patch.object(pwd, "getpwall", return_value=accounts):
+                return _jit._private_group(1000, 1000)
+
+        private = SimpleNamespace(gr_name="me", gr_mem=[])
+        self.assertTrue(check(private, [me, other]))
+        self.assertTrue(check(SimpleNamespace(gr_name="me", gr_mem=["me"]), [me, other]))
+        self.assertFalse(check(SimpleNamespace(gr_name="me", gr_mem=["other"]), [me, other]))
+        self.assertFalse(check(SimpleNamespace(gr_name="staff", gr_mem=[]), [me, other]))
+        self.assertFalse(check(private, [me, SimpleNamespace(pw_name="x", pw_uid=1002, pw_gid=1000)]))
+        with patch.object(grp, "getgrgid", side_effect=KeyError(1000)):
+            self.assertFalse(_jit._private_group(1000, 1000))
 
     @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
     def test_cache_root_parents_are_created_private_and_resolved(self):
