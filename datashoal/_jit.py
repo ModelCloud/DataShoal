@@ -67,6 +67,10 @@ def _compile_or_load():
     if not suffix:
         raise RuntimeError("CPython did not report an extension suffix")
     cc = os.environ.get("CC") or ("cl" if os.name == "nt" else sysconfig.get_config_var("CC") or "cc")
+    compiler = [cc] if Path(cc).is_file() else shlex.split(cc, posix=os.name != "nt")
+    if compiler and os.path.dirname(compiler[0]):
+        # Keep separately configured wrappers distinct even in a shared cache.
+        compiler[0] = str(Path(compiler[0]).absolute())
     include = sysconfig.get_path("include")
     target = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or sysconfig.get_config_var(
         "MACOSX_DEPLOYMENT_TARGET"
@@ -76,13 +80,14 @@ def _compile_or_load():
         digest.update(part.read_bytes())
     digest.update(
         repr(
-            (gear, sys.version, suffix, platform.machine(), sysconfig.get_platform(), include, cc, target)
+            (gear, sys.version, suffix, platform.machine(), sysconfig.get_platform(), include, compiler, target)
         ).encode()
     )
     default = Path(
         os.environ.get("LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME") or Path.home() / ".cache"
     )
-    root = Path(os.environ.get("DATASHOAL_JIT_CACHE") or default / "datashoal" / "jit")
+    # Keep the configured entry itself visible to the symlink and permission checks.
+    root = Path(os.environ.get("DATASHOAL_JIT_CACHE") or default / "datashoal" / "jit").absolute()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_cache_entry(root, stat.S_ISDIR)
     directory = root / digest.hexdigest()
@@ -92,9 +97,10 @@ def _compile_or_load():
     if not library.is_file():
         with _build_lock(directory / "build.lock"):
             if not library.is_file():
-                compiler = [cc] if Path(cc).is_file() else shlex.split(cc, posix=os.name != "nt")
-                if not compiler or not shutil.which(compiler[0]):
+                executable = shutil.which(compiler[0]) if compiler else None
+                if executable is None:
                     raise FileNotFoundError(f"C compiler {cc!r} was not found on PATH")
+                compiler[0] = str(Path(executable).absolute())
                 if not include or not (Path(include) / "Python.h").is_file():
                     directory_name = include or "the configured include path"
                     raise FileNotFoundError(f"CPython development header Python.h is missing from {directory_name}")
