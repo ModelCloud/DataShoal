@@ -80,6 +80,21 @@ tpl_error(const char *message)
     return 0;
 }
 
+/* UTF-8 size of an exact str, or -1 with UnicodeEncodeError for lone surrogates. */
+static Py_ssize_t
+tpl_utf8_size(PyObject *text)
+{
+    Py_ssize_t size = ds_utf8_size(text);
+    if (size < 0) {
+        PyObject *encoded = PyUnicode_AsEncodedString(text, "utf-8", "strict");
+        if (encoded) {
+            Py_DECREF(encoded);
+            PyErr_SetString(PyExc_ValueError, "Template text is not valid UTF-8");
+        }
+    }
+    return size;
+}
+
 static int
 tpl_space(char c)
 {
@@ -335,9 +350,9 @@ tpl_compile(PyObject *Py_UNUSED(self), PyObject *source)
         tpl_error("Template source exceeds 1 MiB");
         return NULL;
     }
-    Py_ssize_t size;
-    const char *bytes = PyUnicode_AsUTF8AndSize(source, &size);
-    if (!bytes)
+    /* Encode into the program's own buffer; never cache UTF-8 on the caller's str. */
+    Py_ssize_t size = tpl_utf8_size(source);
+    if (size < 0)
         return NULL;
     if (size > TPL_MAX_SOURCE) {
         tpl_error("Template source exceeds 1 MiB");
@@ -351,6 +366,9 @@ tpl_compile(PyObject *Py_UNUSED(self), PyObject *source)
         tpl_free(program);
         return PyErr_NoMemory();
     }
+    char *bytes = program->source;
+    (void)ds_utf8_encode(source, (uint8_t *)bytes);
+    /* Normalize newlines in place; the write cursor never passes the read cursor. */
     size_t used = 0;
     for (Py_ssize_t i = 0; i < size; ++i) {
         char ch = bytes[i];
@@ -466,12 +484,14 @@ tpl_copy(PyObject *value, TplBudget *budget, size_t depth)
         return NULL;
     }
     if (PyUnicode_CheckExact(value)) {
-        Py_ssize_t size;
         if ((size_t)PyUnicode_GET_LENGTH(value) > TPL_MAX_CONTEXT - budget->bytes) {
             tpl_error("Template context text exceeds 16 MiB");
             return NULL;
         }
-        if (!PyUnicode_AsUTF8AndSize(value, &size))
+        /* Count UTF-8 bytes without attaching a cached UTF-8 copy to the
+           caller's string, which would outlive the render. */
+        Py_ssize_t size = tpl_utf8_size(value);
+        if (size < 0)
             return NULL;
         if ((size_t)size > TPL_MAX_CONTEXT - budget->bytes) {
             tpl_error("Template context text exceeds 16 MiB");
@@ -575,13 +595,12 @@ tpl_lookup(TplRender *render, PyObject *path, const TplScope *scope)
     return value;
 }
 
+/* Reserve output space for length more bytes; the caller writes them. */
 static int
-tpl_emit(TplRender *render, const char *text, size_t length)
+tpl_reserve(TplRender *render, size_t length)
 {
     if (length > TPL_MAX_OUTPUT - render->used)
         return tpl_error("Rendered template exceeds 16 MiB");
-    if (!length)
-        return 1;
     size_t required = render->used + length;
     if (required > render->capacity) {
         size_t capacity = render->capacity ? 2 * render->capacity : 256;
@@ -597,8 +616,18 @@ tpl_emit(TplRender *render, const char *text, size_t length)
         render->data = data;
         render->capacity = capacity;
     }
+    return 1;
+}
+
+static int
+tpl_emit(TplRender *render, const char *text, size_t length)
+{
+    if (!length)
+        return 1;
+    if (!tpl_reserve(render, length))
+        return 0;
     memcpy(render->data + render->used, text, length);
-    render->used = required;
+    render->used += length;
     return 1;
 }
 
@@ -612,9 +641,16 @@ tpl_emit_value(TplRender *render, PyObject *value)
     PyObject *text = PyObject_Str(value);
     if (!text)
         return 0;
-    Py_ssize_t size;
-    const char *data = PyUnicode_AsUTF8AndSize(text, &size);
-    int ok = data && tpl_emit(render, data, (size_t)size);
+    /* Encode straight into the output instead of through a cached UTF-8
+       copy, which for str values would stay attached to the caller's data. */
+    Py_ssize_t size = PyUnicode_CheckExact(text) ? tpl_utf8_size(text) : -1;
+    if (size < 0 && !PyErr_Occurred())
+        PyErr_SetString(PyExc_TypeError, "Template value did not convert to str");
+    int ok = size >= 0 && (!size || tpl_reserve(render, (size_t)size));
+    if (ok && size) {
+        uint8_t *start = (uint8_t *)render->data + render->used;
+        render->used += (size_t)(ds_utf8_encode(text, start) - start);
+    }
     Py_DECREF(text);
     return ok;
 }

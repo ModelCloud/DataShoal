@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import random
+import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -8,6 +9,20 @@ from unittest.mock import patch
 
 from datashoal._jit import native
 from datashoal.templates import Template
+
+
+def retained_by_render(render, text):
+    """Bytes still allocated after rendering while the caller keeps ``text``."""
+    # Warm interpreter free lists with ASCII text of the same shape, which
+    # never carries a cached UTF-8 copy.
+    render(text.encode("ascii", "replace").decode("ascii"))
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        render(text)
+        return tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
 
 
 class TemplateTests(unittest.TestCase):
@@ -94,6 +109,20 @@ class TemplateTests(unittest.TestCase):
             template.render(value=2 ** 64)
         self.assertEqual(Template("{{ x }}").render(x=-(2 ** 63)), "-9223372036854775808")
 
+    def test_render_does_not_attach_utf8_copies_to_caller_strings(self):
+        # Counting and printing non-ASCII context text must not leave a cached
+        # UTF-8 copy on the caller's strings after the render returns.
+        template = Template("{{ text }}")
+        text = "\u00e9\u4e2d" * (1 << 20)
+
+        def render(value):
+            self.assertEqual(template.render(text=value), value)
+
+        self.assertLess(retained_by_render(render, text), 1 << 20)
+        for value in ("\ud800", ["ok", "\udfff"]):
+            with self.subTest(value=value), self.assertRaises(UnicodeEncodeError):
+                Template("{{ text }}").render(text=value)
+
     def test_one_compiled_template_renders_in_parallel(self):
         template = Template("{% for x in rows %}{{ x }}{% if not loop.last %},{% endif %}{% endfor %}")
         barrier = Barrier(4, timeout=10)
@@ -145,3 +174,20 @@ class NativeTemplateApiTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             module.template_render(capsule, [])
         self.assertEqual(module.template_render(capsule, {"x": 1}), "1")
+
+    def test_native_render_does_not_attach_utf8_copies(self):
+        module = native()
+        if module is None:
+            self.skipTest("native accelerator unavailable")
+        capsule = module.template_compile("{{ text }}{% for row in rows %}{{ row }}{% endfor %}")
+
+        def render(value):
+            self.assertEqual(module.template_render(capsule, {"text": value, "rows": []}), value)
+
+        self.assertLess(retained_by_render(render, "\u00e9" * (4 << 20)), 1 << 20)
+        self.assertLess(retained_by_render(render, "\U0001f600" * (1 << 20)), 1 << 20)
+        source = ("\u00e9" * 20 + "{{ text }}\r\n") * (1 << 14)
+        self.assertLess(retained_by_render(module.template_compile, source),
+                        1 << 16)
+        self.assertEqual(module.template_render(capsule, {"text": "", "rows": ["\u00e9", "\u4e2d", 7]}),
+                         "\u00e9\u4e2d7")
