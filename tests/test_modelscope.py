@@ -444,3 +444,22 @@ class ModelScopeTests(unittest.TestCase):
     def test_duplicate_page_rejected(self):
         with patch.object(modelscope, "_entries", return_value=[self.entry, self.entry]), self.assertRaises(ValueError):
             modelscope_compat.dataset_snapshot_download("demo/shoal", local_files_only=False)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_published_generation_follows_the_umask(self):
+        previous = os.umask(0o022)
+        try:
+            with patch.object(modelscope, "_get", side_effect=self.response):
+                snapshot = load("demo/shoal", type="model", provider="modelscope",
+                                download=DownloadConfig(force=True))
+            # Ordinary entries created in the same cache are the expected modes.
+            plain_dir = snapshot.parent / "plain-dir"
+            plain_dir.mkdir()
+            with open(plain_dir / "plain", "wb"):
+                pass
+        finally:
+            os.umask(previous)
+        self.assertEqual(os.stat(plain_dir).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(snapshot).st_mode & 0o777, os.stat(plain_dir).st_mode & 0o777)
+        self.assertEqual(os.stat(snapshot / "train.jsonl").st_mode & 0o777,
+                         os.stat(plain_dir / "plain").st_mode & 0o777)

@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from itertools import count
@@ -282,7 +281,7 @@ def _publish_generation(base, token, generations, ref, entries, checks, *, whole
         signature = json.dumps([ref.relative_to(generations.parent).as_posix(), entries], sort_keys=True).encode()
         address = hashlib.sha256(signature).hexdigest()
         generations.mkdir(parents=True, exist_ok=True)
-        staged = Path(tempfile.mkdtemp(dir=generations))
+        staged = hub._make_temporary_directory(generations)
         try:
             _download_files(base, token, staged, entries, entries, checks, force=True)
             existing = _install_generation(staged, generations, address, entries, checks)

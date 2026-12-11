@@ -380,3 +380,33 @@ class HubTests(unittest.TestCase):
         for repo, name, revision in [("../demo", "x", "main"), ("demo", "../x", "main"), ("demo", "x", "/ref")]:
             with self.assertRaises(ValueError):
                 load(repo, type="dataset", file=name, revision=revision, download=True)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_published_cache_and_saved_files_follow_the_umask(self):
+        from datashoal import Parquet, SafeTensors
+
+        data = b"{}"
+        blob_id = hashlib.sha1(b"blob 2\0" + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "blobId": blob_id, "size": len(data)},
+        ]}).encode()
+        out = Path(self.home) / "saved"
+        out.mkdir()
+        previous = os.umask(0o022)
+        try:
+            with patch("datashoal.hub._open", side_effect=[Response(listing), Response(data)]):
+                path = load("demo/model", type="model", file="config.json", download=True)
+            SafeTensors.save(out / "a.safetensors", {})
+            Parquet.save(out / "a.parquet", [{"x": 1}], schema={"x": "int64"})
+            # An ordinary file created by open() in the same directory is the expected mode.
+            with open(out / "plain", "wb"):
+                pass
+        finally:
+            os.umask(previous)
+        expected = os.stat(out / "plain").st_mode & 0o777
+        self.assertEqual(expected, 0o644)
+        repo = Path(self.home) / "hub/models--demo--model"
+        for published in (repo / "blobs" / blob_id, repo / "refs/main", repo / "trees" / f"{COMMIT}.json",
+                          path, out / "a.safetensors", out / "a.parquet"):
+            with self.subTest(path=published.name):
+                self.assertEqual(os.stat(published).st_mode & 0o777, expected)
