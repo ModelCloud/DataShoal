@@ -36,6 +36,12 @@ def _compress(cv, words, counter, length, flags):
 
 
 def keyed(data, key):
+    # Like native blake3_keyed, hash immutable bytes under a 32-byte key.
+    for name, value in (("1", data), ("2", key)):
+        if not isinstance(value, bytes):
+            raise TypeError(f"blake3_keyed() argument {name} must be bytes, not {type(value).__name__}")
+    if len(key) != 32:
+        raise ValueError("BLAKE3 key must contain 32 bytes")
     key_words = struct.unpack("<8I", key)
     def subtree(start, end, root):
         if end - start > 1024:

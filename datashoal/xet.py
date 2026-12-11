@@ -9,6 +9,7 @@ from bisect import bisect_left, bisect_right
 from email.message import Message
 from email.parser import BytesHeaderParser
 from email.policy import default
+from operator import index
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -54,6 +55,12 @@ def _exact(reader, count):
 def _lz4(frame, expected):
     # Standard LZ4 frame: independent or linked blocks, optional content size
     # and checksums. The complete artifact also has a mandatory SHA-256 check.
+    # Like native lz4, accept immutable bytes within one Xet chunk's bounds.
+    if not isinstance(frame, bytes):
+        raise TypeError(f"lz4() argument 1 must be bytes, not {type(frame).__name__}")
+    expected = index(expected)
+    if not 0 <= expected <= 131072 or len(frame) > 132096:
+        raise ValueError("Invalid Xet LZ4 size")
     src = io.BytesIO(frame)
     if _exact(src, 4) != b"\x04\x22\x4d\x18":
         raise ValueError("Invalid LZ4 frame magic")
