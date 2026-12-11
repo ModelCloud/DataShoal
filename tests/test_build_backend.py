@@ -1,17 +1,36 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import shutil
+from email.parser import BytesParser
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from build_backend import ROOT, build_sdist, build_wheel
 
 
 class BuildTests(unittest.TestCase):
+    def test_sdist_declares_current_core_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with tarfile.open(output / build_sdist(output)) as archive:
+                path, = (member for member in archive.getmembers() if member.name.endswith("/PKG-INFO"))
+                metadata = BytesParser().parsebytes(archive.extractfile(path).read())
+        self.assertEqual(metadata["Metadata-Version"], "2.2")
+        self.assertEqual(metadata["Requires-Python"], ">=3.11")
+
+    def test_source_builds_reject_unsupported_interpreters(self):
+        with tempfile.TemporaryDirectory() as directory, patch("build_backend._implementation", SimpleNamespace(name="pypy")):
+            for build in (build_sdist, build_wheel):
+                with self.subTest(build=build.__name__):
+                    with self.assertRaisesRegex(RuntimeError, "requires CPython"):
+                        build(directory)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
     def test_distribution_uses_configured_build_epoch(self):
         epoch = 1700000000
         with tempfile.TemporaryDirectory() as directory:

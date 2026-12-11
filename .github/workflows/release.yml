@@ -67,9 +67,16 @@ jobs:
         with:
           name: distributions
           path: dist
-      - run: python -m pip install dist/*.whl
+      - name: Install the built wheel
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess, sys
+          wheel, = Path("dist").glob("*.whl")
+          subprocess.run([sys.executable, "-m", "pip", "install", str(wheel)], check=True)
       - run: python -I -c "from datashoal._jit import native; assert native() is not None"
-      - run: python -I -m unittest discover -s tests
+      - run: python -m unittest discover -s tests -p test_build_backend.py
+      - run: python -I tests/run_installed_wheel.py
 
   publish:
     needs: test

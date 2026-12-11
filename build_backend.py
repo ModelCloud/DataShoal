@@ -13,6 +13,7 @@ import time
 import tomllib
 import zipfile
 from pathlib import Path
+from sys import implementation as _implementation
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -21,7 +22,7 @@ DIST = f"{PROJECT['name']}-{PROJECT['version']}"
 
 def _metadata():
     return (
-        "Metadata-Version: 2.1\n"
+        "Metadata-Version: 2.2\n"
         f"Name: {PROJECT['name']}\nVersion: {PROJECT['version']}\n"
         f"Summary: {PROJECT['description']}\nRequires-Python: {PROJECT['requires-python']}\n"
         + "".join(f"Requires-Dist: {dep}\n" for dep in PROJECT["dependencies"])
@@ -44,7 +45,13 @@ def _sources():
     )
 
 
+def _check_runtime():
+    if _implementation.name != "cpython":
+        raise RuntimeError("Building DataShoal requires CPython 3.11 or newer")
+
+
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    _check_runtime()
     tag = "py3-none-any"
     filename = f"{DIST}-{tag}.whl"
     info = f"{DIST}.dist-info"
@@ -71,6 +78,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 
 def build_sdist(sdist_directory, config_settings=None):
+    _check_runtime()
     filename = f"{DIST}.tar.gz"
     paths = [ROOT / name for name in ("pyproject.toml", "README.md", "build_backend.py")]
     paths.extend(_sources())
