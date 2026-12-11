@@ -6,12 +6,14 @@ import argparse
 import base64
 import io
 import json
+import os
 import random
 import resource
 import secrets
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -430,7 +432,16 @@ def check_case(rng, root, native, pool):
                 assert got == [{f"c{i}": (r if shared else i + r) % 100 for i in range(columns)} for r in range(rows)]
 
 
+# CPython's pymalloc serves objects up to 512 bytes, which covers most fuzz inputs and
+# outputs, from pooled arenas that AddressSanitizer sees as one allocation. Run the
+# worker on the system allocator so ASan reports native overruns of those objects.
+# Free-threaded CPython always allocates objects with mimalloc.
+SYSTEM_MALLOC = not sysconfig.get_config_var("Py_GIL_DISABLED")
+
+
 def worker(args):
+    if SYSTEM_MALLOC and sys.getallocatedblocks():
+        raise SystemExit("The fuzz worker must run with PYTHONMALLOC=malloc")
     resource.setrlimit(resource.RLIMIT_CPU, (args.timeout, args.timeout))
     resource.setrlimit(resource.RLIMIT_FSIZE, (8 << 20, 8 << 20))
     from datashoal._jit import native
@@ -493,7 +504,8 @@ def main():
             "--progress",
             str(progress),
         ]
-        with subprocess.Popen(cmd) as child:
+        env = {**os.environ, "PYTHONMALLOC": "malloc"} if SYSTEM_MALLOC else None
+        with subprocess.Popen(cmd, env=env) as child:
             deadline = time.monotonic() + args.timeout
             reason = None
             try:
