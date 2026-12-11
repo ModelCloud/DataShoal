@@ -127,6 +127,37 @@ class HubTests(unittest.TestCase):
             upload(source, "demo/test", type="model", token=True)
         self.assertEqual(sent, ["fixture-token"])
 
+    def test_transformers_offline_disables_hub_requests(self):
+        # huggingface_hub reads HF_HUB_OFFLINE, or TRANSFORMERS_OFFLINE when it is unset or empty.
+        from datashoal import upload
+
+        source = Path(self.home) / "weights.bin"
+        source.write_bytes(b"x")
+        for value in ("1", "on", "YES", "true"):
+            with self.subTest(value=value), patch.dict(os.environ, {"TRANSFORMERS_OFFLINE": value, "HF_TOKEN": "t"}), \
+                    patch.object(hub._OPENER, "open", side_effect=AssertionError("unexpected network")), \
+                    patch("datashoal.modelscope.urlopen", side_effect=AssertionError("unexpected network")):
+                with self.assertRaises(FileNotFoundError):
+                    hf_compat.hf_hub_download("demo/test", "config.json", local_files_only=False)
+                with self.assertRaises(FileNotFoundError):
+                    hf_compat.snapshot_download("demo/test", local_files_only=False)
+                with self.assertRaises(FileNotFoundError):
+                    load("demo/test", type="model", file="config.json", download=True)
+                with self.assertRaises(FileNotFoundError):
+                    load("demo/test", type="dataset", split="train", download=True)
+                with self.assertRaises(FileNotFoundError):
+                    load("demo/test", type="model", file="config.json", download=True, provider="modelscope")
+                with self.assertRaises(PermissionError):
+                    load("demo/test", type="model", file="config.json", download=DownloadConfig(force=True))
+                with self.assertRaises(PermissionError):
+                    upload(source, "demo/test", type="model")
+        for environment in ({"TRANSFORMERS_OFFLINE": "1", "HF_HUB_OFFLINE": "0"}, {"TRANSFORMERS_OFFLINE": "0"},
+                            {"TRANSFORMERS_OFFLINE": ""}):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                self.assertFalse(hub._offline(False))
+        with patch.dict(os.environ, {"TRANSFORMERS_OFFLINE": "1", "HF_HUB_OFFLINE": ""}):
+            self.assertTrue(hub._offline(False))
+
     def test_download_and_force_refresh_without_symlinks(self):
         data = b"checkpoint metadata"
         name = "nested/config.json"
