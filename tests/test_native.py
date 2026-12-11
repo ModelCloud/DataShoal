@@ -153,6 +153,42 @@ class NativeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _native.records((), (), 0, 1 << 32)
 
+    def test_run_and_snappy_headers_are_32_bit_varints(self):
+        from datashoal import _parquet_codec
+        from datashoal._jit import oracles
+
+        def overlong(value, length):
+            # Pad a ULEB128 value with zero continuation groups to ``length`` bytes.
+            out = bytearray()
+            for _ in range(length - 1):
+                out.append(128 | (value & 127))
+                value >>= 7
+            return bytes(out + bytes([value]))
+
+        # Parquet RLE headers and the Snappy preamble are 32-bit ULEB128 values:
+        # Arrow, parquet-java and Snappy read at most five bytes, as the native code does.
+        for length, valid in ((1, True), (5, True), (6, False), (10, False)):
+            rle = overlong(2, length) + b"\x01"  # one RLE value of 1
+            snappy = overlong(3, length) + b"\x08abc"
+            calls = (
+                (lambda: bytes(_native.binary_levels(rle, 1)), b"\x01"),
+                (lambda: bytes(oracles.binary_levels(rle, 1)), b"\x01"),
+                (lambda: _parquet_codec.hybrid(rle, 1, 1), [1]),
+                (lambda: _parquet_codec.hybrid(rle, 2, 1), [1]),
+                (lambda: tuple(_native.dictionary_values(b"\x01" + rle, ("a", "b"), 1)), ("b",)),
+                (lambda: tuple(oracles.dictionary_values(b"\x01" + rle, ("a", "b"), 1)), ("b",)),
+                (lambda: _native.snappy(snappy, 3), b"abc"),
+                (lambda: _parquet_codec.snappy.oracle(snappy, 3), b"abc"),
+                (lambda: oracles.snappy_region(snappy, 0, len(snappy), 3), b"abc"),
+            )
+            for index, (call, expected) in enumerate(calls):
+                with self.subTest(length=length, call=index):
+                    if valid:
+                        self.assertEqual(call(), expected)
+                    else:
+                        with self.assertRaises(ValueError):
+                            call()
+
     def test_copy_lanes_match_python_oracles(self):
         from datashoal import _parquet_codec
         from datashoal.xet import _lz4
