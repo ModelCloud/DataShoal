@@ -25,6 +25,15 @@ class ShardTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_csv_accepts_utf8_signature_and_leading_blank_records(self):
+        for suffix in (".csv", ".csv.gz"):
+            for prefix in (b"\xef\xbb\xbf", b"\r\n\n", b"\xef\xbb\xbf\r\n"):
+                with self.subTest(suffix=suffix, prefix=prefix):
+                    path = self.root / ("train" + suffix)
+                    data = prefix + "text\n\ufeffhello\n".encode()
+                    path.write_bytes(gzip.compress(data) if suffix.endswith(".gz") else data)
+                    self.assertEqual(load(path, type="dataset").collect(), [{"text": "\ufeffhello"}])
+
     @unittest.skipUnless(sys.implementation.name == "cpython", "independent CPython CSV reader")
     def test_csv_long_fields_have_a_private_limit(self):
         path = self.root / "train.csv"
