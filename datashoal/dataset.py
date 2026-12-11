@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
-import csv
 import gzip
 import io
 import json
@@ -168,24 +167,6 @@ def _mapped_text(path, mode, *, encoding, newline):
             yield stream
 
 
-def _csv_rows(stream, path):
-    reader = csv.reader(stream, strict=True)
-    try:
-        fields = next(reader, None)
-        if fields is None:
-            return
-        if len(set(fields)) != len(fields) or "" in fields:
-            raise ValueError(f"{path}: expected distinct nonempty CSV headers")
-        for row in reader:
-            if not row:
-                continue
-            if len(row) != len(fields):
-                raise ValueError(f"{path}:{reader.line_num}: incorrect CSV field count")
-            yield dict(zip(fields, row))
-    except csv.Error as exc:
-        raise ValueError(f"{path}:{reader.line_num}: {exc}") from exc
-
-
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
     opener = _mapped_text
     if path.suffix.lower() == ".gz":
@@ -212,7 +193,9 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
                 return
             lines = chain((char + stream.readline(),), stream)
         if kind == ".csv":
-            yield from _csv_rows(stream, path)
+            from ._csv_shard import read_rows
+
+            yield from read_rows(stream, path)
             return
         for number, line in enumerate(lines, first_line):
             if kind == ".txt":

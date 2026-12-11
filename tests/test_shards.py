@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import base64
+import csv
 import gzip
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +24,26 @@ from test_parquet import ARROW, ROWS
 class ShardTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    @unittest.skipUnless(sys.implementation.name == "cpython", "independent CPython CSV reader")
+    def test_csv_long_fields_have_a_private_limit(self):
+        path = self.root / "train.csv"
+        text = "海" * 150000
+        path.write_text(f'text,id\n"{text}\ncontinued",1\n', encoding="utf-8")
+        previous_limit = csv.field_size_limit(16)
+        self.addCleanup(csv.field_size_limit, previous_limit)
+        start = Barrier(2)
+
+        def read(_):
+            start.wait(timeout=5)
+            return load(path, type="dataset").take(1)
+
+        wanted = [{"text": text + "\ncontinued", "id": "1"}]
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(read, range(2))), [wanted, wanted])
+        self.assertEqual(csv.field_size_limit(), 16)
+        with self.assertRaises(csv.Error):
+            next(csv.reader(["a" * 17]))
 
     def test_gzip_json_array_streams_and_replays_large_unicode_rows(self):
         path = self.root / "train.json.gz"
