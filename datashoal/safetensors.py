@@ -620,6 +620,11 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
             dtype, shape = tensor.dtype, tensor.shape
             payload = memoryview(tensor.data).cast("B")
         else:
+            # A PyTorch tensor cannot exist before torch is imported, so a raw
+            # payload is rejected here without importing the framework.
+            tensor_type = getattr(sys.modules.get("torch"), "Tensor", None)
+            if not isinstance(tensor_type, type) or not isinstance(tensor, tensor_type):
+                raise TypeError("Expected a TensorData buffer or a dense PyTorch tensor")
             from ._torch_tensors import describe_tensor
 
             dtype, shape = describe_tensor(tensor)

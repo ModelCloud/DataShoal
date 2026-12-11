@@ -1024,6 +1024,35 @@ class SafeTensorsTests(unittest.TestCase):
         with st.load(self.path, limits=st.TensorLimits(max_materialized_bytes=80)) as archive:
             self.assertEqual(archive.read("a"), bytes(80))
 
+    def test_save_rejects_unwrapped_raw_buffers_without_importing_torch(self):
+        import subprocess
+
+        # A payload that is neither TensorData, a stored range nor a PyTorch
+        # tensor is a TypeError whether or not PyTorch is installed. No tensor
+        # can exist before torch is imported, so the check must not import it.
+        script = """
+import sys
+from datashoal import SafeTensors as st
+for value in (b"abc", bytearray(3), memoryview(b"abc"), [1, 2, 3]):
+    for call in (lambda: st.save(sys.argv[1], {"x": value}), lambda: st.dumps({"x": value})):
+        try:
+            call()
+        except TypeError as exc:
+            assert "TensorData" in str(exc), exc
+        else:
+            raise AssertionError(f"accepted {type(value).__name__}")
+assert "torch" not in sys.modules, "raw save imported torch"
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(self.path)],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.path.exists())
+
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch adapter requires optional torch install")
     def test_torch_owned_writable_and_noncontiguous(self):
         import torch
