@@ -12,7 +12,7 @@ from struct import pack
 from unittest.mock import patch
 
 from datashoal import ArrowIPC, Parquet, hf_compat, load
-from datashoal import _compact, _jit, parquet
+from datashoal import _compact, _jit, arrow, parquet
 from datashoal.arrow import _array, _arrow_values
 from datashoal._mapped import MappedReader
 
@@ -29,6 +29,39 @@ ARROW_WITH_PADDED_INTEGERS = (
     "KwAAAAAAAAD/////iAAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAACAAAAAAAAAAAAAoAGAAMAAQACAAKAAAA"
     "PAAAABAAAAABAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAQAAAAEAAAAAAAAA"
     "AAAAAAAAAAArAAAAAAAAAP////8AAAAA"
+)
+ARROW_BIG_ENDIAN = (
+    "/////4AAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAMAAgABAAIAAAACAAAAAEAAAABAAAAFAAAABAAFAAIAAYA"
+    "BwAMAAAAEAAQAAAAAAABAhAAAAAcAAAABAAAAAAAAAABAAAAeAAAAAgADAAIAAcACAAAAAAAAAEgAAAAAAAAAP////+IAAAA"
+    "FAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABgAAAAIAAAAAAAAAAAACgAYAAwABAAIAAoAAAA8AAAAEAAAAAIAAAAAAAAA"
+    "AAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAEAAAEA"
+    "/////wAAAAA="
+)
+ARROW_DUPLICATE_NAMES = (
+    "/////+AAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAMAAAB4AAAAOAAAAAQAAACk////"
+    "AAABAhAAAAAYAAAABAAAAAAAAAAGAAAAdW5pcXVlAACY////AAAAAUAAAADU////AAABAhAAAAAUAAAABAAAAAAAAAACAAAA"
+    "aWQAAMT///8AAAABQAAAABAAFAAIAAYABwAMAAAAEAAQAAAAAAABAhAAAAAcAAAABAAAAAAAAAACAAAAaWQAAAgADAAIAAcA"
+    "CAAAAAAAAAFAAAAAAAAAAP/////oAAAAFAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABgAAAAYAAAAAAAAAAAACgAYAAwA"
+    "BAAIAAoAAAB8AAAAEAAAAAEAAAAAAAAAAAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAA"
+    "AAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAACAAAAAAAAAAAAAAAAwAAAAEAAAAAAAAA"
+    "AAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAMAAAAAAAAABwAAAAAAAAAJAAAAAAAAAP////8AAAAA"
+)
+ARROW_UNDERFILLED_NESTED_BATCH = (
+    "/////9gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAEAAAAEAAAAqP///wAAAQwUAAAA"
+    "GAAAAAQAAAABAAAAEAAAAAEAAAB4AAAA1P///9D///8AAAEMFAAAACAAAAAEAAAAAQAAACgAAAAEAAAAaXRlbQAAAAAEAAQA"
+    "BAAAABAAFAAIAAYABwAMAAAAEAAQAAAAAAABAhAAAAAgAAAABAAAAAAAAAAEAAAAaXRlbQAAAAAIAAwACAAHAAgAAAAAAAAB"
+    "QAAAAAAAAAD/////6AAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAAIAAAAAAAAAAAAAoAGAAMAAQACAAKAAAA"
+    "fAAAABAAAAABAAAAAAAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAA"
+    "CAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAMAAAABAAAAAAAAAAAAAAAAAAAA"
+    "AQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAQAAAAAAAAACAAAAAAAAAP/////oAAAA"
+    "FAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABgAAAAYAAAAAAAAAAAACgAYAAwABAAIAAoAAAB8AAAAEAAAAAEAAAAAAAAA"
+    "AAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAwAAAAAAAAA"
+    "GAAAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAACAAAAAAAAAP/////oAAAAFAAAAAAAAAAMABYABgAFAAgADAAMAAAA"
+    "AAMEABgAAAAYAAAAAAAAAAAACgAYAAwABAAIAAoAAAB8AAAAEAAAAAEAAAAAAAAAAAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAA"
+    "CAAAAAAAAAAAAAAAAwAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAABAAAA"
+    "AAAAAAEAAAACAAAAAAAAAP////8AAAAA"
 )
 ARROW_WITH_FLOATS = (
     "/////wgBAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAQAAACoAAAAYAAAADAAAAAEAAAA"
@@ -174,6 +207,52 @@ class ParquetTests(unittest.TestCase):
         expected = [{"id": 41}, {"id": 42}, {"id": 43}]
         self.assertEqual(ArrowIPC.load(path).collect(), expected)
         self.assertEqual(ArrowIPC.load(path, columns=["id"]).collect(), expected)
+
+    def test_arrow_reads_sliced_nested_list_offsets(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW_UNDERFILLED_NESTED_BATCH))
+        self.assertEqual(ArrowIPC.load(path).collect(), [{"x": [[1]]}, {"x": []}, {"x": [[2]]}])
+
+    def test_arrow_rejects_unsupported_endianness_and_missing_schema(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW_BIG_ENDIAN))
+        with self.assertRaisesRegex(ValueError, "little-endian"):
+            ArrowIPC.load(path).collect()
+        for data in (b"", bytes.fromhex("ffffffff00000000")):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "Missing Arrow IPC schema"):
+                    ArrowIPC.load(path).collect()
+        wire = base64.b64decode(ARROW)
+        schema_end = 8 + int.from_bytes(wire[4:8], "little")
+        path.write_bytes(wire[:schema_end])
+        self.assertEqual(ArrowIPC.load(path).collect(), [])
+
+    def test_arrow_rejects_duplicate_selected_names(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW_DUPLICATE_NAMES))
+        for columns in (None, ["id"]):
+            with self.subTest(columns=columns), self.assertRaisesRegex(ValueError, "Duplicate.*id"):
+                ArrowIPC.load(path, columns=columns).collect()
+        self.assertEqual(ArrowIPC.load(path, columns=["unique"]).collect(), [{"unique": 9}])
+
+    def test_arrow_sample_closes_after_its_last_selected_batch(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW))
+        calls = []
+        original = arrow._batches
+
+        def observe(*args, **kwargs):
+            with closing(original(*args, **kwargs)) as batches:
+                for batch in batches:
+                    calls.append(kwargs.get("wanted"))
+                    yield batch
+
+        self.assertEqual(random.Random(1).sample(range(len(ROWS)), 1), [0])
+        with patch.object(arrow, "_batches", observe):
+            actual = ArrowIPC.sample([path], 1, rng=random.Random(1))
+        self.assertEqual(actual, ROWS[:1])
+        self.assertEqual(calls, [None, None, [0]])
 
     def test_arrow_integer_buffer_validates_full_span_and_reads_logical_prefix(self):
         field = (2, "Q", [])

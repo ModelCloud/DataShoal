@@ -4,6 +4,7 @@
 
 import struct
 from bisect import bisect_left
+from contextlib import closing
 from itertools import islice
 
 from ._compact import exact
@@ -175,18 +176,21 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
             raise ValueError("Invalid Arrow boolean buffer")
     else:
         width = 8 if kind in (19, 20, 21) else 4
-        if data[1] != width * (count + 1):
+        size = width * (count + 1)
+        if data[1] < size:
             raise ValueError("Invalid Arrow offset buffer")
         if kind in (12, 21):
             (child,) = children
-            offsets = read_body(*data) if decode else None
+            offsets = read_body(data[0], size) if decode else None
             payload, limit = _array(child, nodes, buffers, body_length, read_body, decode)
             if decode:
                 values = [payload[a:b] for a, b in _offset_pairs(offsets, width, limit)]
         else:
             payload = buffer_span()
             if decode:
-                values = _arrow_values(read_body(*data), read_body(*payload), width, kind in (5, 20), validity)
+                values = _arrow_values(
+                    read_body(data[0], size), read_body(*payload), width, kind in (5, 20), validity
+                )
                 return values, count
     if validity is not None:
         for i in range(count):
@@ -205,7 +209,7 @@ def _batches(path, columns, *, wanted=None):
             if len(prefix) != 4 or size > 16 << 20:
                 raise ValueError("Invalid Arrow stream frame")
             if size == 0:
-                return
+                break
             data = exact(stream, size)
             message = _Table(data, struct.unpack_from("<I", data)[0])
             kind = message.scalar(1, "B")
@@ -216,14 +220,21 @@ def _batches(path, columns, *, wanted=None):
             if length > end - stream.tell():
                 raise ValueError("Truncated Arrow batch body")
             if kind == 1 and fields is None:
+                if header.scalar(0, "h") != 0:
+                    raise ValueError("Arrow IPC requires a little-endian schema")
                 stream.seek(length, 1)
+                wanted_names = set(columns) if columns is not None else None
                 fields = []
+                names = set()
                 for table in header.children(1):
                     name = table.vector(0, 1).decode()
-                    decode = columns is None or name in columns
+                    decode = wanted_names is None or name in wanted_names
+                    if decode and name in names:
+                        raise ValueError(f"Duplicate selected Arrow IPC column: {name!r}")
+                    names.add(name)
                     fields.append((name, decode, _field(table, decode)))
                 read_all = all(decode for _, decode, _ in fields)
-                if columns is not None and set(columns) - {name for name, _, _ in fields}:
+                if wanted_names is not None and wanted_names - names:
                     raise ValueError("Unknown Arrow IPC column")
             elif kind == 3 and fields is not None and header.field(3) is None:
                 count = header.scalar(0, "q")
@@ -264,6 +275,8 @@ def _batches(path, columns, *, wanted=None):
                 yield count, selected
             else:
                 raise ValueError("Expected an uncompressed Arrow IPC schema or record batch")
+        if fields is None:
+            raise ValueError("Missing Arrow IPC schema")
 
 
 def _load(path, *, columns=None):
@@ -295,10 +308,15 @@ def _sample(paths, count, *, rng, columns=None):
         selected = wanted[bisect_left(wanted, offset) : bisect_left(wanted, offset + length)]
         if selected:
             local = [i - offset for i in selected]
-            start = 0
-            for n, batch in _batches(path, columns, wanted=local):
-                for i in local[bisect_left(local, start) : bisect_left(local, start + n)]:
-                    found[offset + i] = {name: values[i - start] for name, values in batch.items()}
-                start += n
+            start = first = 0
+            with closing(_batches(path, columns, wanted=local)) as batches:
+                for n, batch in batches:
+                    end = start + n
+                    stop = bisect_left(local, end, lo=first)
+                    for i in local[first:stop]:
+                        found[offset + i] = {name: values[i - start] for name, values in batch.items()}
+                    if stop == len(local):
+                        break
+                    start, first = end, stop
         offset += length
     return [found[i] for i in order]
