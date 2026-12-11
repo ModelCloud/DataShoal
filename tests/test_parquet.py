@@ -1112,6 +1112,59 @@ class ParquetTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         list(Parquet.load(self.path))
 
+    def test_column_chunks_cannot_share_byte_ranges(self):
+        # A footer entry costs a few dozen bytes, so references to one
+        # compressed page would make every reference decode it again.
+        def entries(fields):
+            def kind(value):
+                if isinstance(value, int):
+                    return _compact.I64, value
+                if isinstance(value, bytes):
+                    return _compact.BINARY, value
+                if isinstance(value, dict):
+                    return _compact.STRUCT, entries(value)
+                item = kind(value[0])[0] if value else _compact.I32
+                return _compact.LIST, (item, [kind(v)[1] for v in value])
+            return [(number, *kind(value)) for number, value in sorted(fields.items())]
+
+        Parquet.save(self.path, [{"a": 1, "b": 2}], schema={"a": "int32", "b": "int32"})
+        original = self.path.read_bytes()
+        size = int.from_bytes(original[-8:-4], "little")
+        body, footer = original[: -8 - size], _compact.fields(io.BytesIO(original[-8 - size : -8]))
+
+        def build(edit):
+            meta = copy.deepcopy(footer)
+            edit(meta)
+            raw = _compact.encode(entries(meta))
+            return body + raw + pack("<I4s", len(raw), b"PAR1")
+
+        def repeat_group(meta):
+            meta[4].append(copy.deepcopy(meta[4][0]))
+            meta[3] *= 2
+
+        def share_column(meta):
+            first, second = (chunk[3] for chunk in meta[4][0][1])
+            second.update({7: first[7], 9: first[9]})
+
+        def widen_column(meta):
+            meta[4][0][1][0][3][7] += 1
+
+        self.path.write_bytes(build(lambda meta: None))
+        self.assertEqual(Parquet.load(self.path).collect(), [{"a": 1, "b": 2}])
+        for name, edit in (("row groups", repeat_group), ("columns", share_column), ("overlap", widen_column)):
+            self.path.write_bytes(build(edit))
+            for backend in (_jit.native(), None):
+                with self.subTest(name, native=backend is not None), patch.object(_jit, "_module", backend):
+                    # The footer is rejected before the first page is decoded.
+                    with patch.object(parquet, "_pages", side_effect=AssertionError("decoded")):
+                        for read in (
+                            lambda: Parquet.load(self.path).take(1),
+                            lambda: Parquet.load(self.path, columns=["a"]).collect(),
+                            lambda: list(Parquet.load_buffers(self.path, "a")),
+                        ):
+                            with self.assertRaisesRegex(ValueError, "column chunk extents"):
+                                read()
+
     def test_writer_rejects_a_gzip_page_past_its_packed_limit(self):
         schema = {"payload": "binary"}
         original = [{"payload": b"original"}]

@@ -227,6 +227,32 @@ def check_case(rng, root, native, pool):
         )
         assert path.read_bytes() == saved
 
+    # Point one group's chunk at another group's pages. Shared extents would
+    # decode those pages once per footer reference, so both backends reject them.
+    if group_count > 1:
+        def entries(fields):
+            def kind(value):
+                if isinstance(value, int):
+                    return _compact.I64, value
+                if isinstance(value, bytes):
+                    return _compact.BINARY, value
+                if isinstance(value, dict):
+                    return _compact.STRUCT, entries(value)
+                return _compact.LIST, (kind(value[0])[0], [kind(v)[1] for v in value])
+            return [(number, *kind(value)) for number, value in sorted(fields.items())]
+
+        size = int.from_bytes(saved[-8:-4], "little")
+        footer = _compact.fields(io.BytesIO(saved[-8 - size : -8]))
+        source, target = rng.sample(range(group_count), 2)
+        shared = footer[4][source][1][0][3]
+        footer[4][target][1][0][3].update({7: shared[7], 9: shared[9]})
+        raw = _compact.encode(entries(footer))
+        path.write_bytes(saved[: -8 - size] + raw + struct.pack("<I4s", len(raw), b"PAR1"))
+        for backend in (native, None):
+            with patch.object(_jit, "_module", backend):
+                assert outcome(lambda: Parquet.load(path).collect()) == (False, None)
+                assert outcome(lambda: Parquet.load(path).take(group_count)) == (False, None)
+
     from test_parquet import DUCKDB_PADDED_LEVELS, FASTPARQUET_PADDED_DICTIONARY, FASTPARQUET_PADDED_PLAIN
 
     for fixture, expected in (
