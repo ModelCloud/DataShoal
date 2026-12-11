@@ -280,6 +280,59 @@ class ArtifactTests(unittest.TestCase):
                 upload(path, "org/demo", type="model", token="write")
             send.assert_called_once()
 
+    @unittest.skipIf(os.name == "nt", "creating symlinks needs extra privileges on Windows")
+    def test_upload_never_follows_a_symlink_swapped_in_after_the_walk(self):
+        secret = self.home / "token"
+        secret.write_bytes(b"hf_private_credential")
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / "token").write_bytes(b"hf_private_credential")
+        leaked = base64.b64encode(b"hf_private_credential")[:16]
+        for swap in ("file", "directory", "fifo"):
+            source = self.home / f"upload-{swap}"
+            (source / "nested").mkdir(parents=True)
+            (source / "nested" / "token").write_bytes(b"public")
+            sent = []
+
+            def info(*args, swap=swap, source=source, **kwargs):
+                # The Hub metadata request runs after the walk and before any open.
+                nested = source / "nested"
+                if swap == "file":
+                    (nested / "token").unlink()
+                    (nested / "token").symlink_to(secret)
+                elif swap == "fifo":
+                    # Opening a FIFO for reading would block until a writer appears.
+                    (nested / "token").unlink()
+                    os.mkfifo(nested / "token")
+                else:
+                    (nested / "token").unlink()
+                    nested.rmdir()
+                    nested.symlink_to(outside, target_is_directory=True)
+                return {"sha": "a" * 40}
+
+            def request(url, *, token, body, headers, sent=sent):
+                sent.append(body if isinstance(body, bytes) else body.read())
+                if "/preupload/" in url:
+                    return io.BytesIO(json.dumps({"files": [
+                        {"path": entry["path"], "uploadMode": "regular"}
+                        for entry in json.loads(body)["files"]
+                    ]}).encode())
+                return io.BytesIO(b'{"commitOid":"published"}')
+
+            with (
+                self.subTest(swap=swap),
+                patch("datashoal.hub._info", side_effect=info),
+                patch("datashoal.xet._request", side_effect=request),
+            ):
+                try:
+                    upload(source, "org/demo", type="model", token="write")
+                except ValueError:
+                    failed = True
+                else:
+                    failed = False
+                self.assertFalse(any(leaked in body for body in sent), "symlink target was uploaded")
+                self.assertTrue(failed)
+
     def test_regular_upload_streams_a_known_length_body_and_closes_it(self):
         path = self.home / "weights.bin"
         content = bytes(range(256)) * 2049 + b"end"
