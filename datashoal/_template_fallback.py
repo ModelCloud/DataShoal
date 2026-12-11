@@ -9,9 +9,10 @@ from typing import NamedTuple
 import pcre
 
 _SPACE = " \t\n\r\f\v"
-_OPEN = pcre.compile(r"\{([{%#])")
+_BYTE_SPACE = _SPACE.encode("ascii")
+_OPEN = pcre.compile(rb"\{([{%#])")
 _WORD = pcre.compile(r"[A-Za-z_][A-Za-z_0-9]*")
-_CLOSE = {"{": "}}", "%": "%}", "#": "#}"}
+_CLOSE = {b"{": b"}}", b"%": b"%}", b"#": b"#}"}
 _MAX_SOURCE = 1 << 20
 _MAX_BYTES = 16 << 20
 _MAX_ITEMS = 262144
@@ -101,40 +102,41 @@ def _statement(stack, source):
 def template_compile(source):
     if type(source) is not str:
         raise TypeError("Template source must be a str")
-    if len(source) > _MAX_SOURCE or len(source.encode()) > _MAX_SOURCE:
+    if len(source) > _MAX_SOURCE or len(wire := source.encode("utf-8")) > _MAX_SOURCE:
         raise ValueError("Template source exceeds 1 MiB")
-    source = source.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n")
+    # Byte positions let PyPcre resume without converting a Unicode offset
+    # from the beginning of the source for each tag.
+    wire = wire.replace(b"\r\n", b"\n").replace(b"\r", b"\n").removesuffix(b"\n")
     stack = [_Frame("", (), False)]
     cursor = tags = 0
-    while (opening := _OPEN.search(source, cursor)) is not None:
+    while (opening := _OPEN.search(wire, cursor)) is not None:
         tags += 1
         if tags > 32768:
             raise ValueError("Template has too many tags")
         kind = opening[1]
         body = opening.end()
-        text = source[cursor:opening.start()]
-        if source.startswith("-", body):
+        text = wire[cursor:opening.start()]
+        if wire.startswith(b"-", body):
             body += 1
-            text = text.rstrip(_SPACE)
+            text = text.rstrip(_BYTE_SPACE)
         if text:
-            stack[-1].emit(text)
-        close = source.find(_CLOSE[kind], body)
+            stack[-1].emit(text.decode("utf-8"))
+        close = wire.find(_CLOSE[kind], body)
         if close < 0:
             raise ValueError("Unterminated template tag")
-        trim = close > body and source[close - 1] == "-"
-        expression = source[body:close - trim]
-        if kind == "{":
-            stack[-1].emit(_Print(_path(expression)))
-        elif kind == "%":
-            _statement(stack, expression)
+        trim = close > body and wire[close - 1] == ord("-")
+        if kind == b"{":
+            stack[-1].emit(_Print(_path(wire[body:close - trim].decode("utf-8"))))
+        elif kind == b"%":
+            _statement(stack, wire[body:close - trim].decode("utf-8"))
         cursor = close + 2
         if trim:
-            while cursor < len(source) and source[cursor] in _SPACE:
+            while cursor < len(wire) and wire[cursor] in _BYTE_SPACE:
                 cursor += 1
     if len(stack) != 1:
         raise ValueError("Unclosed template block")
-    if cursor < len(source):
-        stack[0].emit(source[cursor:])
+    if cursor < len(wire):
+        stack[0].emit(wire[cursor:].decode("utf-8"))
     return tuple(stack[0].body)
 
 
