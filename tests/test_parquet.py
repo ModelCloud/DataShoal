@@ -943,6 +943,33 @@ class ParquetTests(unittest.TestCase):
         Parquet.save(self.path, [], schema=schema)
         self.assertEqual(list(load(self.path, type="dataset")), [])
 
+    def test_writer_reports_mistyped_and_out_of_range_numbers_without_replacing_destination(self):
+        Parquet.save(self.path, [{"x": 1}], schema={"x": "int64"})
+        original = self.path.read_bytes()
+        cases = (
+            ("int32", "7", TypeError),
+            ("int64", 1.5, TypeError),
+            ("int64", b"7", TypeError),
+            ("float32", "1.5", TypeError),
+            ("float64", [1.0], TypeError),
+            ("int32", 1 << 31, ValueError),
+            ("int32", -(1 << 31) - 1, ValueError),
+            ("int64", 1 << 63, ValueError),
+            ("float32", 1e300, ValueError),
+            ("float64", 10**400, ValueError),
+        )
+        for kind, value, error in cases:
+            with self.subTest(kind=kind, value=value), self.assertRaisesRegex(error, "for x"):
+                Parquet.save(self.path, [{"x": 0}, {"x": None}, {"x": value}], schema={"x": kind})
+            self.assertEqual(self.path.read_bytes(), original)
+        # In-range numbers, including the type boundaries, still round-trip.
+        rows = [
+            {"a": -(1 << 31), "b": (1 << 63) - 1, "c": 2.5, "d": 3},
+            {"a": (1 << 31) - 1, "b": None, "c": None, "d": -1},
+        ]
+        Parquet.save(self.path, rows, schema={"a": "int32", "b": "int64", "c": "float32", "d": "float64"})
+        self.assertEqual(Parquet.load(self.path).collect(), rows)
+
     def test_writer_enforces_physical_schema_depth_before_replacing_destination(self):
         spec, value = {"item": "int32"}, {"item": 7}
         for _ in range(15):
