@@ -92,7 +92,7 @@ class SafeTensorsHandle:
 
     def _ref(self, name: str) -> TensorRef:
         layout = self._layout
-        return TensorRef(name, layout.path, layout.wire.tensors[name], layout.identity, self._limits)
+        return TensorRef(name, layout.path, layout.wire.tensors[name], layout.identity, self._limits, layout)
 
     def get_tensor(self, name: str) -> torch.Tensor:
         return _load_one(self._ref(name), self._device, limits=self._limits)

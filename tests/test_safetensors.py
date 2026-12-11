@@ -649,7 +649,68 @@ class SafeTensorsTests(unittest.TestCase):
             index = st.index(self.path)
             with patch.object(tensor_layout, "_load_archive", wraps=tensor_layout._load_archive) as read:
                 self.assertEqual([ref.name for ref, _ in index.load(granularity="tensor")], ["a", "b", "c"])
-            read.assert_called_once()
+            # The index retains the layout it validated, so loading reads no header.
+            read.assert_not_called()
+
+    def test_save_validates_stored_tensors_with_one_header_read_per_shard(self):
+        # A layout too large for the shared cache must not be re-parsed once per
+        # copied tensor: that makes resharding quadratic in the header size.
+        from datashoal import tensor_layout
+
+        tensor = st.wire.TensorData("U8", (1,), b"x")
+        other = self.path.with_name("other.safetensors")
+        st.save(self.path, {f"w{i}": tensor for i in range(4)})
+        st.save(other, {f"v{i}": tensor for i in range(4)})
+        with patch.object(tensor_layout, "_CACHE_MAX_BYTES", 0):
+            first, second = st.wire.layout(self.path), st.wire.layout(other)
+            # Interleave shards so per-tensor revalidation cannot reuse the previous one.
+            stored = {}
+            for i in range(4):
+                stored[f"w{i}"] = first.select(f"w{i}")
+                stored[f"v{i}"] = second.select(f"v{i}")
+            output = self.path.with_name("copy.safetensors")
+            with patch.object(tensor_layout, "_load_archive", wraps=tensor_layout._load_archive) as read:
+                st.save(output, stored)
+            self.assertEqual(read.call_count, 2)
+        with st.load(output) as archive:
+            self.assertEqual(sorted(archive.wire.tensors), sorted(stored))
+            self.assertEqual(archive.read("v3"), b"x")
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_per_tensor_reads_reuse_the_validated_layout(self):
+        # safe_open and index references already hold a validated layout; each
+        # tensor read must not parse the whole header again when the shared
+        # cache cannot retain it.
+        import torch
+
+        from datashoal import hf_compat, tensor_layout
+
+        tensor = torch.arange(6, dtype=torch.uint8).reshape(3, 2)
+        st.save(self.path, {"a": tensor, "b": tensor, "c": tensor})
+        with patch.object(tensor_layout, "_CACHE_MAX_BYTES", 0):
+            index = st.index(self.path)
+            with hf_compat.safe_open(self.path) as handle:
+                with patch.object(tensor_layout, "_load_archive",
+                                  side_effect=AssertionError("header parsed again")):
+                    for name in ("a", "b", "c"):
+                        self.assertTrue(torch.equal(handle.get_tensor(name), tensor))
+                        self.assertTrue(torch.equal(handle.get_slice(name)[1:], tensor[1:]))
+                        self.assertTrue(torch.equal(index[name].load(), tensor))
+                        self.assertTrue(torch.equal(index[name].load(rows=(2, 3)), tensor[2:]))
+                    self.assertEqual(len(list(index.load(granularity="tensor"))), 3)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_indexed_load_with_stricter_limits_revalidates_header(self):
+        from datashoal.tensor_layout import UnsafeCheckpointError
+
+        st.save(self.path, {"x": st.wire.TensorData("U8", (1,), b"x")})
+        index = st.index(self.path)
+        # Only a fresh header read can enforce a smaller header budget.
+        strict = st.TensorLimits(max_header_bytes=16)
+        with self.assertRaises(UnsafeCheckpointError):
+            list(index.load(limits=strict))
+        with self.assertRaises(UnsafeCheckpointError):
+            index["x"].load(limits=strict)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_indexed_meta_tensor_reads_no_payload(self):

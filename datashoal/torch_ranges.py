@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
@@ -17,7 +17,7 @@ import torch
 from ._jit import native
 from ._torch_tensors import _DTYPES, supports_dtype
 from .safetensors import _DEFAULT_LIMITS, _IO_CHUNK, WireTensor, _extent, _fill_at
-from .tensor_layout import UnsafeCheckpointError, file_identity, layout as parse_safetensors
+from .tensor_layout import TensorLayout, UnsafeCheckpointError, file_identity, layout as parse_safetensors
 
 
 def map_file_window(fd, length, *, offset, access):
@@ -63,6 +63,9 @@ class TensorRef:
     wire: WireTensor
     identity: tuple
     limits: object = _DEFAULT_LIMITS
+    # The validated layout this reference came from, reused while it matches the
+    # opened shard so per-tensor reads do not parse the whole header again.
+    layout: object = field(default=None, repr=False, compare=False)
 
     def load(self, *, rows=None, device="cpu", limits=None):
         """Materialize this tensor, optionally slicing consecutive leading rows."""
@@ -115,7 +118,7 @@ class CheckpointIndex:
                     raise UnsafeCheckpointError(
                         f"tensor {name!r} appears in both {self.refs[name].path} and {path}."
                     )
-                self.refs[name] = TensorRef(name, path, wire, header.identity, limits)
+                self.refs[name] = TensorRef(name, path, wire, header.identity, limits, header)
 
     def __contains__(self, name: str) -> bool:
         return name in self.refs
@@ -330,13 +333,22 @@ def _load_refs(
     group_for = _group_key(granularity)
 
     groups: Dict[Tuple[str, str], List[TensorRef]] = {}
+    layouts = {}
     for ref in refs:
         if not 0 <= ref.wire.begin <= ref.wire.end or _extent(ref.wire.dtype, ref.wire.shape, limits) != ref.wire.nbytes:
             raise UnsafeCheckpointError("Invalid tensor range or shape")
         groups.setdefault((group_for(ref), ref.path), []).append(ref)
+        # A layout validated under these limits stands in for a fresh header read;
+        # the opened descriptor's identity is still checked against it below.
+        if (
+            isinstance(ref.layout, TensorLayout)
+            and ref.layout.path == ref.path
+            and ref.layout.identity == ref.identity
+            and ref.limits == limits
+        ):
+            layouts.setdefault(ref.path, ref.layout)
 
     groups_by_shard = Counter(path for _group, path in groups)
-    layouts = {}
     for (_group, path), members in groups.items():
         members.sort(key=lambda ref: ref.wire.begin)
         mapped, copied = [], []
@@ -473,6 +485,7 @@ def _load_one(
                        ref.wire.begin + start * row_bytes, ref.wire.begin + stop * row_bytes),
             ref.identity,
             ref.limits,
+            ref.layout,
         )
     zero_copy = ref.wire.nbytes >= SMALL_TENSOR_BYTES
     for _ref, tensor in _load_refs(
