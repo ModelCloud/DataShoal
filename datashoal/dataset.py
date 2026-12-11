@@ -336,9 +336,12 @@ class _GzipBlocks(io.RawIOBase):
 
 
 @contextmanager
-def _compressed_pipe_text(path, mode, *, encoding, newline, codec, short_reads):
+def _compressed_text(path, mode, *, encoding, newline, codec, short_reads):
     # A buffered file waits for a full block on a pipe. Decoding unbuffered
     # reads releases each complete row as soon as the writer flushes it.
+    # Regular gzip files use the same decoder: gzip.GzipFile copies the rest
+    # of its 128 KiB input block for every member, so a shard of empty
+    # members costs seconds per megabyte.
     with open(path, "rb", buffering=0) as raw:
         if codec == ".gz":
             decoded = io.BufferedReader(_GzipBlocks(raw))
@@ -375,7 +378,7 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
     opener = partial(_shard_text, short_reads=kind == ".json")
     codec = path.suffix.lower()
     if codec == ".gz":
-        opener = gzip.open
+        opener = partial(_compressed_text, codec=codec, short_reads=False)
     elif codec == ".zst":
         try:
             from compression import zstd
@@ -383,7 +386,7 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
             raise RuntimeError("Reading .zst shards requires Python 3.14+ with compression.zstd") from exc
         opener = zstd.open
     if codec in {".gz", ".zst"} and path.is_fifo():
-        opener = partial(_compressed_pipe_text, codec=codec, short_reads=kind == ".json")
+        opener = partial(_compressed_text, codec=codec, short_reads=kind == ".json")
     # CSV and JSON shards may start with a UTF-8 signature, as HF datasets accepts.
     # Text keeps it as data, matching the HF text builder.
     encoding = "utf-8" if kind == ".txt" else "utf-8-sig"
