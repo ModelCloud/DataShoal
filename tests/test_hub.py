@@ -75,7 +75,7 @@ class HubTests(unittest.TestCase):
             self.assertIsNone(request.get_header("Authorization"))
             return Response(listing if "/api/" in request.full_url else data)
 
-        with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), patch.object(hub, "urlopen", side_effect=response):
+        with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), patch.object(hub._OPENER, "open", side_effect=response):
             path = hf_compat.hf_hub_download("demo/test", "config.json", local_files_only=False, token=False)
         self.assertEqual(Path(path).read_bytes(), data)
 
@@ -430,3 +430,76 @@ class HubTests(unittest.TestCase):
                           path, out / "a.safetensors", out / "a.parquet"):
             with self.subTest(path=published.name):
                 self.assertEqual(os.stat(published).st_mode & 0o777, expected)
+
+
+class HubRedirectTests(unittest.TestCase):
+    """Run the real urllib transport against local servers standing in for the Hub."""
+
+    def setUp(self):
+        self.home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"HF_HOME": self.home}, clear=True))
+
+    def serve(self, handle):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                status, headers, body = handle(self.path, self.headers.get("Authorization"))
+                self.send_response(status)
+                for name, value in {**headers, "Content-Length": str(len(body))}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_renamed_private_repo_keeps_credential_on_same_origin_redirect(self):
+        data = b"private config"
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "size": len(data), "blobId": blob},
+        ]}).encode()
+        seen = []
+
+        def handle(path, credential):
+            seen.append((path, credential))
+            if "/old/" in path:
+                # The Hub answers a renamed repository with a relative redirect.
+                return 307, {"Location": path.replace("/old/", "/new/")}, b""
+            if credential != "Bearer secret":
+                return 401, {}, b""
+            return 200, {}, listing if path.startswith("/api/") else data
+
+        with patch.object(hub, "_HUB", self.serve(handle)):
+            path = hf_compat.hf_hub_download("demo/old", "config.json", local_files_only=False, token="secret")
+        self.assertEqual(Path(path).read_bytes(), data)
+        self.assertEqual([credential for _, credential in seen], ["Bearer secret"] * 4)
+
+    def test_cross_origin_redirect_never_receives_the_credential(self):
+        seen = []
+
+        def storage(path, credential):
+            seen.append(credential)
+            return 200, {}, b"signed bytes"
+
+        storage_url = self.serve(storage)
+
+        def origin(path, credential):
+            if path == "/same":
+                return 302, {"Location": "/cross"}, b""
+            if credential != "Bearer secret":
+                return 401, {}, b""
+            return 302, {"Location": f"{storage_url}/blob"}, b""
+
+        origin_url = self.serve(origin)
+        with hub._open(f"{origin_url}/same", "secret") as response:
+            self.assertEqual(response.read(), b"signed bytes")
+        self.assertEqual(seen, [None])

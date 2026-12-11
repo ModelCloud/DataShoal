@@ -12,8 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pcre
 
@@ -65,13 +65,38 @@ def _read_token(token):
     return None if token is False else token or os.getenv("HF_TOKEN")
 
 
+def _origin(url):
+    address = urlsplit(url)
+    scheme = address.scheme.lower()
+    return scheme, address.hostname, address.port or {"http": 80, "https": 443}.get(scheme)
+
+
+class _SameOriginRedirect(HTTPRedirectHandler):
+    """Keep the Hub credential on same-origin redirects only.
+
+    The Hub answers a renamed repository with a relative redirect to its new
+    name, which still needs the credential. Redirects to storage/CDN origins
+    carry their own signed URLs and never receive it. Once a chain leaves the
+    origin, later hops do not regain the credential.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        credential = req.unredirected_hdrs.get("Authorization")
+        if redirected is not None and credential and _origin(redirected.full_url) == _origin(req.full_url):
+            redirected.add_unredirected_header("Authorization", credential)
+        return redirected
+
+
+_OPENER = build_opener(_SameOriginRedirect)
+
+
 def _open(url, token):
     request = Request(url)
     token = _read_token(token)
     if token:
-        # Redirects to storage/CDN origins carry their own signed URLs.
         request.add_unredirected_header("Authorization", f"Bearer {token}")
-    return urlopen(request, timeout=60)
+    return _OPENER.open(request, timeout=60)
 
 
 def _file_identity(stat):
