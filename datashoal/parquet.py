@@ -28,6 +28,7 @@ from ._mapped import mapped_file
 
 _MAX_SCHEMA_DEPTH = 32
 _MAX_FOOTER_BYTES = 64 << 20
+_MAX_PAGE_BYTES = 256 << 20
 _STREAM_ROW_CHUNK = 1024
 
 
@@ -137,7 +138,7 @@ def _decode_frames(data, size, decoder, open_tail, label):
 
 
 def _decompress(data, compression, size):
-    if not 0 <= size <= 256 << 20:
+    if not 0 <= size <= _MAX_PAGE_BYTES:
         raise ValueError("Invalid Parquet page size")
     if compression == 1:
         return codec.snappy(data, size)
@@ -219,8 +220,8 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
                 file.seek(pos)
                 head = thrift.fields(_HeaderReader(file, end))
         page, size, packed = head[1], head[2], head[3]
-        if not 0 <= packed <= min(256 << 20, end - file.tell()) or not 0 <= size <= min(
-            256 << 20, decoded_budget
+        if not 0 <= packed <= min(_MAX_PAGE_BYTES, end - file.tell()) or not 0 <= size <= min(
+            _MAX_PAGE_BYTES, decoded_budget
         ):
             raise ValueError("Invalid Parquet page extent")
         decoded_budget -= size
@@ -476,6 +477,7 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
     paths = []
     columns = []
     totals = []
+    decoded_bytes = 0
     selected_names = set(selected)
     for leaf, chunk in zip(leaves, group[1], strict=True):
         if leaf[0].name not in selected_names:
@@ -489,6 +491,7 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
         paths.append(leaf)
         columns.append(_pages(file, meta, leaf, footer, padded_plain=padded_plain))
         totals.append(meta[5])
+        decoded_bytes += meta[6]
     if columns and group[3] and native() is not None and all(map(_simple_path, paths)):
         first = [next(column, None) for column in columns]
         if any(page is None for page in first):
@@ -498,7 +501,7 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
             if any(next(column, None) is not None for column in columns):
                 raise ValueError("Unexpected extra Parquet data page")
             return
-        if group[2] <= 4 << 20 and sum(totals) <= 1 << 16:
+        if decoded_bytes <= 4 << 20 and sum(totals) <= 1 << 16:
             # Page boundaries can differ between leaves or split a repeated row.
             # Assemble by logical row group only when the decoded levels are bounded.
             for i, (page, column) in enumerate(zip(first, columns)):
@@ -596,10 +599,22 @@ class _ParquetDataset(Dataset):
                         rows.extend(batch)
                     return rows
 
-            def parallel(group):
-                return group[2] <= 4 << 20 and group[3] <= 4096
+            projected_leaves = None
+            if self.columns is not None:
+                names = set(selected)
+                indices = tuple(i for i, leaf in enumerate(leaves) if leaf[0].name in names)
+                if len(indices) != len(leaves):
+                    projected_leaves = indices
 
-            if len(groups) < 2 or sum(g[2] for g in groups) < 4 << 20:
+            def projected_bytes(group):
+                if projected_leaves is None:
+                    return group[2]
+                return sum(group[1][i][3][6] for i in projected_leaves)
+
+            def parallel(group):
+                return projected_bytes(group) <= 4 << 20 and group[3] <= 4096
+
+            if len(groups) < 2 or sum(map(projected_bytes, groups)) < 4 << 20:
                 for group in groups:
                     yield from read_group(file, group, row_chunk)
                 return
@@ -821,12 +836,14 @@ def _write_column(file, column, path, compression):
     else:
         body = struct.pack(f"<{len(present)}{_NUMBERS[leaf.physical]}", *present)
     raw_size = len(data) + len(body)
-    if raw_size > 256 << 20 or len(defs) > 16 << 20:
+    if raw_size > _MAX_PAGE_BYTES or len(defs) > 16 << 20:
         raise ValueError("Parquet page too large, reduce row_group_size")
     if compression:
         body = gzip.compress(data + body, mtime=0)
         data.clear()
     packed_size = len(data) + len(body)
+    if packed_size > _MAX_PAGE_BYTES:
+        raise ValueError("Parquet packed page too large, reduce row_group_size")
     page = [(1, I32, len(defs)), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
     header = thrift.encode([(1, I32, 0), (2, I32, raw_size), (3, I32, packed_size), (5, STRUCT, page)])
     offset = file.tell()
