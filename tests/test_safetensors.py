@@ -423,6 +423,25 @@ class SafeTensorsTests(unittest.TestCase):
             hf_compat.safe_open(self.path, framework="pt", limits=object())
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_compat_safe_open_reads_integer_rows_within_budget(self):
+        import torch
+
+        from datashoal import hf_compat
+
+        tensor = torch.arange(32, dtype=torch.uint8).reshape(8, 4)
+        st.save(self.path, {"x": tensor})
+        with hf_compat.safe_open(self.path, limits=st.TensorLimits(max_materialized_bytes=4)) as handle:
+            view = handle.get_slice("x")
+            for index in (1, -1, -8, (1,), (-1, slice(None))):
+                with self.subTest(index=index):
+                    torch.testing.assert_close(view[index], tensor[index])
+            for index in (8, -9):
+                with self.subTest(index=index), self.assertRaises(IndexError):
+                    view[index]
+            with self.assertRaisesRegex(ValueError, "max_materialized_bytes"):
+                handle.get_tensor("x")
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_packed_ref_metadata_matches_reads(self):
         import torch
 

@@ -30,15 +30,17 @@ class _SafeTensorsSlice:
         leading = index[0] if isinstance(index, tuple) and index else index
         rest = index[1:] if isinstance(index, tuple) else ()
         shape = self._ref.shape
-        if (
-            shape
-            and isinstance(leading, slice)
-            and leading.step in (None, 1)
-            and all(isinstance(part, slice) and part == slice(None) for part in rest)
-        ):
-            start, stop, _ = leading.indices(shape[0])
-            stop = max(start, stop)
-            return _load_one(self._ref, self._device, rows=(start, stop), limits=self._limits)
+        if shape and all(isinstance(part, slice) and part == slice(None) for part in rest):
+            if type(leading) is int and len(rest) < len(shape):
+                start = leading + shape[0] if leading < 0 else leading
+                if not 0 <= start < shape[0]:
+                    raise IndexError(f"index {leading} is out of bounds for dimension 0 with size {shape[0]}")
+                row = _load_one(self._ref, self._device, rows=(start, start + 1), limits=self._limits)
+                return row.squeeze(0)
+            if isinstance(leading, slice) and leading.step in (None, 1):
+                start, stop, _ = leading.indices(shape[0])
+                stop = max(start, stop)
+                return _load_one(self._ref, self._device, rows=(start, stop), limits=self._limits)
         return _load_one(self._ref, self._device, limits=self._limits)[index]
 
 
