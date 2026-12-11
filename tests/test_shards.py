@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
+import base64
 import gzip
 import hashlib
 import json
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 from datashoal import hf_compat, load
 from test_hub import COMMIT, Response
+from test_parquet import ARROW, ROWS
 
 
 class ShardTests(unittest.TestCase):
@@ -83,6 +85,26 @@ class ShardTests(unittest.TestCase):
         (split / "state.json").write_text('{"_data_files":[{"filename":"../escape.bin"}]}')
         with self.assertRaises(ValueError):
             hf_compat.load_dataset(self.root, readers={".bin": decoder}, split="train")
+
+    def test_pinned_cached_arrow_split_loads_offline(self):
+        repo = self.root / "hub/datasets--demo--shoal"
+        snapshot = repo / "snapshots" / COMMIT
+        snapshot.mkdir(parents=True)
+        entry = base64.b64decode(ARROW)
+        (snapshot / "train.arrow").write_bytes(entry)
+        compressed = gzip.compress(entry)
+        (snapshot / "train.arrow.gz").write_bytes(compressed)
+        (repo / "trees").mkdir()
+        (repo / "trees" / f"{COMMIT}.json").write_text(json.dumps({
+            "format_version": 1,
+            "files": {"train.arrow": {"size": len(entry)}, "train.arrow.gz": {"size": len(compressed)}},
+        }))
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True),
+            patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+        ):
+            data = load("demo/shoal", type="dataset", revision=COMMIT, split="train")
+            self.assertEqual(data.collect(), ROWS)
 
     def test_pinned_remote_json_shard_and_offline_replay(self):
         entry = b'{"id":7}\ninvalid unread row'
