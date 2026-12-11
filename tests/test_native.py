@@ -225,6 +225,12 @@ class NativeTests(unittest.TestCase):
             width = rng.randrange(1, 9)
             levels = [rng.randrange(1 << width) for _ in range(rng.randrange(40))]
             encoded = same("encode_levels", levels, width, normalize=bytes)[1]
+            # Values outside [0, 2**width), widths outside 1..32 and non-integers are rejected.
+            for bad, bad_width in (
+                (levels + [1 << width], width), (levels + [-1], width), (levels + [1.0], width),
+                (levels, 0), (levels, 33),
+            ):
+                same("encode_levels", bad, bad_width, normalize=bytes)
             same("unpack_bits", encoded[1:], width, len(levels), normalize=list)
             bits = [rng.randrange(2) for _ in range(rng.randrange(1, 40))]
             binary = _native.encode_levels(bits, 1)
