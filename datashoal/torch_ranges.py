@@ -7,6 +7,7 @@ from __future__ import annotations
 import mmap
 import os
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
@@ -332,6 +333,8 @@ def _load_refs(
             raise UnsafeCheckpointError("Invalid tensor range or shape")
         groups.setdefault((group_for(ref), ref.path), []).append(ref)
 
+    groups_by_shard = Counter(path for _group, path in groups)
+    layouts = {}
     for (_group, path), members in groups.items():
         members.sort(key=lambda ref: ref.wire.begin)
         mapped, copied = [], []
@@ -351,7 +354,13 @@ def _load_refs(
             identity = file_identity(os.fstat(fd))
             if any(ref.identity != identity or ref.wire.end > identity[2] for ref in members):
                 raise UnsafeCheckpointError(f"{path}: indexed shard changed before mapping")
-            indexed = parse_safetensors(path, limits=limits)
+            indexed = layouts.get(path)
+            if indexed is None:
+                indexed = parse_safetensors(path, limits=limits)
+                layouts[path] = indexed
+            groups_by_shard[path] -= 1
+            if not groups_by_shard[path]:
+                del layouts[path]
             if indexed.identity != identity:
                 raise UnsafeCheckpointError(f"{path}: shard was replaced")
             for ref in members:
@@ -378,7 +387,9 @@ def _load_refs(
             # window can take a pathological driver path (aarch64 GB10 with
             # CUDA 13.4: ~0.25 s/MiB, versus ~2 ms from a fresh mapping of the
             # same bytes). Map each accelerator copy exactly once instead.
-            for ref, _, cast in copied:
+            for ref, target, cast in copied:
+                if target.type == "meta":
+                    continue
                 budget = min(limits.max_materialized_bytes, ref.limits.max_materialized_bytes)
                 if ref.wire.nbytes > budget or (
                     cast is not None and torch.Size(ref.shape).numel() * cast.itemsize > budget
@@ -391,6 +402,10 @@ def _load_refs(
                 else _windows(copied, window_bytes, 0)
             )
             for _path, start, end, chunk in copy_chunks:
+                ref, target, cast = chunk[0]
+                if target.type == "meta":
+                    yield ref, torch.empty(ref.shape, dtype=cast or ref.dtype, device=target)
+                    continue
                 if end - (start - start % _PAGE) > window_bytes or end == start:
                     for ref, target, cast in chunk:
                         if ref.wire.nbytes == 0:
