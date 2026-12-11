@@ -5,6 +5,7 @@
 import json
 import random
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from copy import deepcopy
 from itertools import chain, islice
 from pathlib import Path
@@ -248,12 +249,24 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
         rows = source(key)
         if prefix:
             count = int(prefix[2])
-            if prefix[3]:
-                if count > 100:
-                    raise ValueError("Split percentage exceeds 100")
-                rows = list(rows)
-                count = round(len(rows) * count / 100)
-            return IterableDataset(lambda: islice(rows, count)) if streaming else Dataset(islice(rows, count))
+            if not prefix[3]:
+                return IterableDataset(lambda: islice(rows, count)) if streaming else Dataset(islice(rows, count))
+            if count > 100:
+                raise ValueError("Split percentage exceeds 100")
+            if count == 0:
+                return IterableDataset(tuple) if streaming else Dataset(())
+            if count < 100:
+                if streaming:
+                    def percentage_rows():
+                        size = sum(1 for _ in rows)
+                        limit = round(size * count / 100)
+                        if limit:
+                            with closing(iter(rows)) as cursor:
+                                yield from islice(cursor, limit)
+
+                    return IterableDataset(percentage_rows)
+                materialized = list(rows)
+                return Dataset(islice(materialized, round(len(materialized) * count / 100)))
         return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
 
     if selected is not None or single_file:
