@@ -158,6 +158,40 @@ class HubTests(unittest.TestCase):
         with patch.dict(os.environ, {"TRANSFORMERS_OFFLINE": "1", "HF_HUB_OFFLINE": ""}):
             self.assertTrue(hub._offline(False))
 
+    def test_hub_token_uses_the_stored_login_like_huggingface_hub(self):
+        # `hf auth login` stores the token at $HF_HOME/token (or HF_TOKEN_PATH) with a
+        # trailing newline; huggingface_hub uses it after HF_TOKEN and strips whitespace.
+        data = b"fixture"
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "size": len(data), "blobId": blob},
+        ]}).encode()
+        sent = []
+
+        def response(request, **kwargs):
+            sent.append(request.get_header("Authorization"))
+            return Response(listing if "/api/" in request.full_url else data)
+
+        stored = Path(self.home) / "token"
+        stored.write_text("stored-token\n")
+        with patch.object(hub._OPENER, "open", side_effect=response):
+            hf_compat.hf_hub_download("demo/login", "config.json", local_files_only=False)
+            hf_compat.hf_hub_download("demo/required", "config.json", local_files_only=False, token=True)
+            with patch.dict(os.environ, {"HF_TOKEN": " env-token\n"}):
+                hf_compat.hf_hub_download("demo/env", "config.json", local_files_only=False)
+            hf_compat.hf_hub_download("demo/anonymous", "config.json", local_files_only=False, token=False)
+            custom = Path(self.home) / "custom-token"
+            custom.write_text("custom-token")
+            with patch.dict(os.environ, {"HF_TOKEN_PATH": str(custom)}):
+                hf_compat.hf_hub_download("demo/custom", "config.json", local_files_only=False)
+        self.assertEqual(sent, ["Bearer stored-token"] * 4 + ["Bearer env-token"] * 2 + [None] * 2
+                         + ["Bearer custom-token"] * 2)
+
+        stored.write_text("\n")
+        with patch.object(hub._OPENER, "open", side_effect=AssertionError("unexpected network")), \
+                self.assertRaisesRegex(ValueError, "HF_TOKEN"):
+            hf_compat.hf_hub_download("demo/none", "config.json", local_files_only=False, token=True)
+
     def test_download_and_force_refresh_without_symlinks(self):
         data = b"checkpoint metadata"
         name = "nested/config.json"
