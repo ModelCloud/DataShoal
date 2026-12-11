@@ -177,7 +177,8 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
         except ImportError as exc:
             raise RuntimeError("Reading .zst shards requires Python 3.14+ with compression.zstd") from exc
         opener = zstd.open
-    with opener(path, "rt", encoding="utf-8", newline="" if kind == ".csv" else None) as stream:
+    encoding = "utf-8-sig" if kind == ".csv" else "utf-8"
+    with opener(path, "rt", encoding=encoding, newline="" if kind == ".csv" else None) as stream:
         lines = stream
         first_line = 1
         if kind == ".json":

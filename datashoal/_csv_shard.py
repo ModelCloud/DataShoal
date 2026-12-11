@@ -30,7 +30,7 @@ _backend = _load_backend()
 def read_rows(stream, path):
     reader = _backend.reader(stream, strict=True)
     try:
-        fields = next(reader, None)
+        fields = next((record for record in reader if record), None)
         if fields is None:
             return
         if len(set(fields)) != len(fields) or "" in fields:
