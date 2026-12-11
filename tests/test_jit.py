@@ -200,6 +200,7 @@ print(args.count("/DPy_GIL_DISABLED=1"), args.index("/DPy_GIL_DISABLED=1") < arg
     def test_relative_cache_is_absolute_before_temporary_build(self):
         with tempfile.TemporaryDirectory() as directory:
             script = """
+import os
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
@@ -208,7 +209,8 @@ from datashoal import NativeExtensionError
 from datashoal._jit import native
 
 def build_directory(*, dir):
-    assert Path(dir).parent == Path.cwd() / "relative-cache", dir
+    # The cache root is resolved, which on Windows also expands 8.3 short names.
+    assert Path(dir).parent == Path(os.path.realpath(Path.cwd() / "relative-cache")), dir
     return TemporaryDirectory(dir=dir)
 
 def invoke(args, *, cwd, **kwargs):
@@ -314,7 +316,7 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
                 paths = list(pool.map(lambda _: self.run_process(script, cache, stdout_only=True).strip(), range(3)))
             self.assertEqual(len(set(paths)), 1)
             library = Path(paths[0])
-            self.assertTrue(library.is_relative_to(cache))
+            self.assertTrue(library.is_relative_to(os.path.realpath(cache)))
             timestamp = library.stat().st_mtime_ns
             self.assertEqual(self.run_process(script, cache, stdout_only=True).strip(), str(library))
             self.assertEqual(library.stat().st_mtime_ns, timestamp)
@@ -377,13 +379,13 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
             root = Path(directory)
             cache = root / "made" / "nested" / "jit"
             library = Path(self.run_process(script, cache, stdout_only=True).strip())
-            self.assertTrue(library.is_relative_to(cache))
+            self.assertTrue(library.is_relative_to(os.path.realpath(cache)))
             for path in (root / "made", root / "made" / "nested", cache):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o700, path)
             # Later steps use the resolved path, so a symlinked ancestor cannot be swapped afterwards.
             (root / "link").symlink_to(root / "made")
             library = Path(self.run_process(script, root / "link" / "nested" / "jit", stdout_only=True).strip())
-            self.assertTrue(library.is_relative_to(cache))
+            self.assertTrue(library.is_relative_to(os.path.realpath(cache)))
 
     @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
     def test_cache_entry_type_and_permissions(self):
