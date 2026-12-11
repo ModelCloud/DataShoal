@@ -118,6 +118,50 @@ assert native() is None
                 self.assertIn(name, output)
             self.assertEqual(len(list(cache.iterdir())), 2)
 
+    @unittest.skipUnless(sys.implementation.name == "cpython", "Compiler arguments require CPython")
+    def test_msvc_build_declares_the_interpreters_gil_abi(self):
+        # Windows installs one pyconfig.h for both CPython builds and leaves
+        # Py_GIL_DISABLED to the extension build. Without it, MSVC compiles the
+        # GIL ABI and links python3XY.lib for a free-threaded interpreter.
+        script = """
+import os, sys, sysconfig
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+from unittest.mock import patch
+from datashoal import _jit
+
+disabled = int(sys.argv[1])
+config = sysconfig.get_config_var
+calls = []
+
+class WindowsOS(SimpleNamespace):
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+def get_config_var(name):
+    return disabled if name == "Py_GIL_DISABLED" else config(name)
+
+def run(args, **kwargs):
+    calls.append(args)
+    return CompletedProcess(args, 1, "", "stop after recording arguments")
+
+with patch.object(_jit, "os", WindowsOS(name="nt")), \\
+        patch.object(_jit.sysconfig, "get_config_var", get_config_var), \\
+        patch.object(_jit.subprocess, "run", run), patch.object(_jit, "_warn", lambda reason: None):
+    assert _jit.native() is None
+args, = calls
+print(args.count("/DPy_GIL_DISABLED=1"), args.index("/DPy_GIL_DISABLED=1") < args.index("/link") if disabled else None)
+"""
+        for disabled, expected in ((0, "0 None"), (1, "1 True")):
+            with self.subTest(disabled=disabled), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    [sys.executable, "-c", script, str(disabled)], capture_output=True, text=True, timeout=120,
+                    env={**os.environ, "PYTHONPATH": str(Path(datashoal.__file__).parents[1]),
+                         "DATASHOAL_JIT_CACHE": str(Path(directory) / "cache"), "CC": sys.executable},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+
     @unittest.skipUnless(sys.implementation.name == "cpython", "JIT build paths require CPython")
     def test_relative_cache_is_absolute_before_temporary_build(self):
         with tempfile.TemporaryDirectory() as directory:
