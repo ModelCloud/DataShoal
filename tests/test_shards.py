@@ -159,6 +159,53 @@ class ShardTests(unittest.TestCase):
         dataset = hf_compat.load_dataset("json", data_files=path, split="train[:100%]", streaming=True)
         self.assertEqual(list(dataset.take(1)), [{"id": 1}])
 
+    def test_compat_discovers_shards_in_local_data_directory(self):
+        directory = self.root / "dataset"
+        data = directory / "data"
+        data.mkdir(parents=True)
+        (data / "train-00001.jsonl").write_bytes(b'{"id": 2}\n')
+        (data / "train-00000.jsonl").write_bytes(b'{"id": 1}\n')
+        self.assertEqual(
+            list(hf_compat.load_dataset(directory, split="train")),
+            [{"id": 1}, {"id": 2}],
+        )
+
+    def test_explicit_format_and_local_directory_resolve_relative_files_distinctly(self):
+        directory = self.root / "json"
+        directory.mkdir()
+        (self.root / "rows.jsonl").write_bytes(b'{"id": 1}\n')
+        (directory / "rows.jsonl").write_bytes(b'{"id": 2}\n')
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            self.assertEqual(list(hf_compat.load_dataset("json", data_files="rows.jsonl", split="train")), [{"id": 1}])
+            self.assertEqual(list(hf_compat.load_dataset(Path("json"), data_files="rows.jsonl", split="train")), [{"id": 2}])
+        finally:
+            os.chdir(previous)
+
+    def test_relative_local_shard_paths_are_bound_on_construction(self):
+        other = self.root / "other"
+        other.mkdir()
+        (self.root / "train.jsonl").write_bytes(b'{"id": 1}\n')
+        (other / "train.jsonl").write_bytes(b'{"id": 2}\n')
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            native = load("train.jsonl", type="dataset")
+            compatible = hf_compat.load_dataset("json", data_files="train.jsonl", split="train", streaming=True)
+            os.chdir(other)
+            self.assertEqual(native.collect(), [{"id": 1}])
+            self.assertEqual(list(compatible), [{"id": 1}])
+        finally:
+            os.chdir(previous)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_single_fifo_uses_the_shard_reader(self):
+        path = self.root / "train.txt"
+        os.mkfifo(path)
+        self.assertTrue(callable(load(path, type="dataset").collect))
+        self.assertTrue(callable(hf_compat.load_dataset(path, streaming=True).collect))
+
     def test_reader_scope_manifest_order_and_shared_cursor(self):
         split = self.root / "train"
         split.mkdir()

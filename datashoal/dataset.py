@@ -225,7 +225,7 @@ def _read(*paths: str | Path, readers=None) -> Dataset:
     readers = dict(readers or {})
     shards = []
     for value in paths:
-        path = Path(value)
+        path = Path(value).expanduser().absolute()
         kind = _suffix(path)
         if kind in {".arrow", ".parquet"} and path.suffix.lower() != kind:
             raise ValueError(f"{path}: binary shards must use their own internal compression")

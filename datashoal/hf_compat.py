@@ -172,11 +172,12 @@ def _directory_files(root, config, split, extensions):
     # A name from the API or a saved HF manifest must stay inside the dataset.
     directory = root / hub._relative(config) if config else root
     hub._relative(split)
-    if directory.is_dir():
-        files = sorted(path for path in directory.iterdir() if path.is_file()
-                       and _suffix(path) in extensions and path.name.startswith((split + ".", split + "-")))
-        if files:
-            return files
+    for candidate in (directory, directory / "data"):
+        if candidate.is_dir():
+            files = sorted(path for path in candidate.iterdir() if path.is_file()
+                           and _suffix(path) in extensions and path.name.startswith((split + ".", split + "-")))
+            if files:
+                return files
     if config and split == "train":
         files = sorted(path for path in root.iterdir() if path.is_file()
                        and path.name.startswith(config.lower() + ".") and _suffix(path) in extensions)
@@ -203,11 +204,13 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
     prefix = pcre.fullmatch(r"([^\[\]]+)\[:(\d+)(%?)\]", split or "")
     selected = prefix[1] if prefix else split
     root = Path(path).expanduser().absolute()
-    if root.is_dir() and data_files is None:
+    format_suffixes = formats.get(path)
+    local_directory = not format_suffixes and root.is_dir()
+    if local_directory and data_files is None:
         if selected is None:
             raise ValueError("Specify a split for a local dataset directory")
         data_files = _directory_files(root, name, selected, set().union(*formats.values()))
-    single_file = root.is_file() and data_files is None
+    single_file = data_files is None and (root.is_file() or root.is_fifo())
     if single_file:
         data_files = root
     if data_files is None:
@@ -220,7 +223,6 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
 
         keys = [selected] if selected is not None else hub._splits(path, config, commit, token, offline)
     else:
-        format_suffixes = formats.get(path)
         remote = not (root.exists() or format_suffixes or isinstance(path, Path))
         if format_suffixes and name is not None:
             raise ValueError("A local file format takes no configuration name")
@@ -236,14 +238,18 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
             if format_suffixes and any(_suffix(Path(item)) not in format_suffixes for item in paths):
                 raise ValueError(f"Unexpected file extension for {path} data")
 
+            if not remote:
+                paths = tuple(Path(item).expanduser() for item in paths)
+                if local_directory:
+                    paths = tuple(
+                        item if item.is_absolute() else root / hub._relative(item.as_posix())
+                        for item in paths
+                    )
+                paths = tuple(item.absolute() for item in paths)
+
             def rows():
                 for item in paths:
-                    if remote:
-                        shard = hub._artifact(path, "dataset", str(item), commit, token, not offline)
-                    elif root.is_dir() and not Path(item).is_absolute():
-                        shard = root / hub._relative(str(item))
-                    else:
-                        shard = item
+                    shard = hub._artifact(path, "dataset", str(item), commit, token, not offline) if remote else item
                     yield from _read(shard, readers=readers)
 
             return RowStream(rows)
