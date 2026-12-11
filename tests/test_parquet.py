@@ -190,6 +190,19 @@ DUCKDB_STALE_PADDING = (
     "BBgEAQAAABgEAAAAABERABksFQQVABUCABUAFQQVAgAWqAEVXgAAFqACFogEJggWoAEAKChEdWNrREIgdmVyc2lvbiB2Mi4w"
     "LjEgKGJ1aWxkIDhkNzgxMTRlOTApGRwcAAAAuAAAAFBBUjE="
 )
+# fastparquet 2026.11.0 pads its V1 dictionary-index pages with eight zero bytes.
+FASTPARQUET_PADDED_DICTIONARY = (
+    "UEFSMRUEFSQVJEwVBhUAAAABAAAAYQIAAABiYgMAAABjY2MVABUwFTAsFQoVEBUGFQgAAAIAAAADFwgDAAEAAgAAAAAAAAAA"
+    "AAAAABUCGSxIBnNjaGVtYRUCABUMJQIYA3RhZyUAABYKGRwZHCYIHBUMGSUAEBkYA3RhZxUAFgoWkAEWkAEZPBgObnVtX2Nh"
+    "dGVnb3JpZXMYATMAGAtudW1weV9kdHlwZRgEaW50OAAYC2xhYmVsX2R0eXBlGANzdHIAFkYmCBw2AgAZLBUEFQAVAgAVABUQ"
+    "FQIAAAAWkAEWCgAZHBgGcGFuZGFzGKMDeyJjb2x1bW5faW5kZXhlcyI6IFt7ImZpZWxkX25hbWUiOiBudWxsLCAibWV0YWRh"
+    "dGEiOiBudWxsLCAibmFtZSI6IG51bGwsICJudW1weV90eXBlIjogInN0ciIsICJwYW5kYXNfdHlwZSI6ICJtaXhlZC1pbnRl"
+    "Z2VyIn1dLCAiY29sdW1ucyI6IFt7ImZpZWxkX25hbWUiOiAidGFnIiwgIm1ldGFkYXRhIjogeyJudW1fY2F0ZWdvcmllcyI6"
+    "IDMsICJvcmRlcmVkIjogZmFsc2V9LCAibmFtZSI6ICJ0YWciLCAibnVtcHlfdHlwZSI6ICJpbnQ4IiwgInBhbmRhc190eXBl"
+    "IjogImNhdGVnb3JpY2FsIn1dLCAiY3JlYXRvciI6IHsibGlicmFyeSI6ICJmYXN0cGFycXVldCIsICJ2ZXJzaW9uIjogIjIw"
+    "MjYuMTEuMCJ9LCAiaW5kZXhfY29sdW1ucyI6IFtdLCAicGFuZGFzX3ZlcnNpb24iOiAiMy4xLjIiLCAicGFydGl0aW9uX2Nv"
+    "bHVtbnMiOiBbXX0AGC5mYXN0cGFycXVldC1weXRob24gdmVyc2lvbiAyMDI2LjExLjAgKGJ1aWxkIDApAHkCAABQQVIx"
+)
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
@@ -233,6 +246,14 @@ class ParquetTests(unittest.TestCase):
             with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
                 self.assertEqual(Parquet.load(self.path).collect(), expected)
                 self.assertEqual([v for page in Parquet.load_buffers(self.path, "id") for v in page], [1, 2])
+
+    def test_fastparquet_padded_dictionary_pages(self):
+        self.path.write_bytes(base64.b64decode(FASTPARQUET_PADDED_DICTIONARY))
+        expected = [{"tag": "a"}, {"tag": "bb"}, {"tag": "a"}, {"tag": None}, {"tag": "ccc"}]
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+                self.assertEqual(list(Parquet.load(self.path)), expected)
 
     def test_parquet_padded_runs_validate_whole_group_and_expose_logical_values(self):
         # Two logical one-bit values, another filled slot within the same byte,

@@ -122,6 +122,26 @@ def _plain(data, count, node, *, buffers=False, padded=False):
     raise ValueError(f"Invalid or unsupported Parquet PLAIN type {kind}")
 
 
+def _dictionary_values(payload, dictionary, present, module, *, padded=False):
+    if padded and payload.endswith(bytes(8)):
+        # fastparquet V1 pages end with eight zero bytes after their last run.
+        try:
+            return _dictionary_values(payload, dictionary, present, module)
+        except ValueError:
+            # A genuine run can itself end in zero bytes; at most one form parses.
+            return _dictionary_values(payload[:-8], dictionary, present, module)
+    if not payload and not present:
+        return ()
+    if module is not None:
+        return module.dictionary_values(payload, dictionary, present)
+    if not payload:
+        raise ValueError("Missing Parquet dictionary bit width")
+    indices = codec.hybrid(payload[1:], payload[0], present)
+    if max(indices, default=-1) >= len(dictionary):
+        raise ValueError("Invalid Parquet dictionary index")
+    return map(dictionary.__getitem__, indices)
+
+
 def _decode_frames(data, size, decoder, open_tail, label):
     decoded = decoder.decompress(data, size + 1)
     if not decoder.eof or len(decoded) > size:
@@ -263,17 +283,9 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         if encoding == 0:
             values = _plain(payload, present, path[-1], buffers=buffers, padded=padded_plain and not v2)
         elif encoding in (2, 8) and dictionary is not None:
-            if not payload and not present:
-                values = ()
-            elif module is not None:
-                values = module.dictionary_values(payload, dictionary, present)
-            else:
-                if not payload:
-                    raise ValueError("Missing Parquet dictionary bit width")
-                indices = codec.hybrid(payload[1:], payload[0], present)
-                if max(indices, default=-1) >= len(dictionary):
-                    raise ValueError("Invalid Parquet dictionary index")
-                values = map(dictionary.__getitem__, indices)
+            values = _dictionary_values(
+                payload, dictionary, present, module, padded=padded_plain and not v2
+            )
         elif encoding == 3 and path[-1].physical == 0:
             if len(payload) < 4 or int.from_bytes(payload[:4], "little") != len(payload) - 4:
                 raise ValueError("Invalid RLE boolean payload")
