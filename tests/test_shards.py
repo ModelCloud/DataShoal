@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -38,7 +39,7 @@ class ShardTests(unittest.TestCase):
     def test_csv_long_fields_have_a_private_limit(self):
         path = self.root / "train.csv"
         text = "海" * 150000
-        path.write_text(f'text,id\n"{text}\ncontinued",1\n', encoding="utf-8")
+        path.write_bytes(f'text,id\n"{text}\ncontinued",1\n'.encode("utf-8"))
         previous_limit = csv.field_size_limit(16)
         self.addCleanup(csv.field_size_limit, previous_limit)
         start = Barrier(2)
@@ -121,20 +122,20 @@ class ShardTests(unittest.TestCase):
         text = _AvailableJSONText(reader, "utf-8")
         self.assertEqual(list(text), ['{"text":"海"}\n', '{"text":"次"}\n'])
 
-    def test_json_pipe_releases_complete_row_before_the_writer_closes(self):
+    def test_json_stream_releases_complete_row_before_the_writer_closes(self):
         path = self.root / "rows.json"
-        read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, "rb") as reader, ThreadPoolExecutor(1) as pool:
+        reader_socket, writer_socket = socket.socketpair()
+        with reader_socket, writer_socket, reader_socket.makefile("rb") as reader, ThreadPoolExecutor(1) as pool:
             with patch("datashoal.dataset.mapped_file", return_value=nullcontext(reader)):
                 rows = iter(hf_compat.load_dataset("json", data_files=path, split="train", streaming=True))
-                with os.fdopen(write_fd, "wb") as writer:
-                    first = pool.submit(next, rows)
-                    writer.write('[{"text":"海"},'.encode("utf-8"))
-                    writer.flush()
-                    # The writer is still open and won't send the next row until
-                    # the first has been consumed.
+                first = pool.submit(next, rows)
+                try:
+                    writer_socket.sendall('[{"text":"海"},'.encode("utf-8"))
+                    # The writer won't send the next row until the first has been consumed.
                     self.assertEqual(first.result(timeout=5), {"text": "海"})
-                    writer.write('{"text":"次"}]'.encode("utf-8"))
+                    writer_socket.sendall('{"text":"次"}]'.encode("utf-8"))
+                finally:
+                    writer_socket.shutdown(socket.SHUT_WR)
                 self.assertEqual(list(rows), [{"text": "次"}])
 
     def test_csv_rejects_unfinished_quotes_after_a_valid_multiline_record(self):
