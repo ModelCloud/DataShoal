@@ -194,6 +194,14 @@ def check_case(rng, root, native, pool):
     fast = outcome(lambda: native.blake3_keyed(data, key))
     with python_oracles():
         assert fast == outcome(lambda: _jit.oracles.blake3_keyed(data, key)), len(key)
+    # BG4 regroups lanes of one decoded chunk; check against an independent grouping.
+    size = rng.choice([0, 131072, 131073, rng.randrange(131074)])
+    original = rng.randbytes(size)
+    grouped = b"".join(original[lane::4] for lane in range(4))
+    fast = outcome(lambda: native.bg4(grouped))
+    assert fast == ((True, original) if size <= 131072 else (False, None)), size
+    with python_oracles():
+        assert fast == outcome(lambda: _jit.oracles.bg4(grouped)), size
 
     path = root / "weights.safetensors"
     limits = st.TensorLimits(

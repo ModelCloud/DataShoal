@@ -221,7 +221,7 @@ class NativeTests(unittest.TestCase):
 
         registered = set(dir(oracles))
         self.assertGreaterEqual(registered, {
-            "arrow_values", "binary_levels", "blake3_keyed", "byte_arrays", "chunk_boundary",
+            "arrow_values", "bg4", "binary_levels", "blake3_keyed", "byte_arrays", "chunk_boundary",
             "compact_fields", "dictionary_values", "encode_levels", "lz4", "pack_arrays", "records",
             "snappy", "snappy_region", "split_list", "split_struct", "unpack_bits", "wire_check_header",
         })
@@ -481,6 +481,11 @@ class NativeTests(unittest.TestCase):
             ("blake3_keyed", data, bytes(33)),
             ("blake3_keyed", bytearray(data), bytes(32)),
             ("blake3_keyed", data, bytearray(32)),
+            # BG4 regroups one decoded Xet chunk of at most 128 KiB.
+            ("bg4", bytes(131072)),
+            ("bg4", bytes(131073)),
+            ("bg4", b""),
+            ("bg4", bytearray(16)),
         ]
         for name, *args in cases:
             with self.subTest(name=name, args=[a if isinstance(a, int) else len(a) for a in args]):
@@ -492,6 +497,20 @@ class NativeTests(unittest.TestCase):
         self.assertEqual((len(small[0]), len(large[0])), (132096, 132097))
         self.assertEqual(_native.lz4(small[0], len(small[1])), small[1])
         self.assertIs(outcome(lambda: _native.lz4(large[0], len(large[1]))), ValueError)
+        self.assertEqual(_native.bg4(bytes(131072)), bytes(131072))
+        self.assertIs(outcome(lambda: _native.bg4(bytes(131073))), ValueError)
+
+    def test_bg4_restores_interleaved_lanes(self):
+        from datashoal._jit import oracles
+
+        data = random.Random(12).randbytes(131072)
+        for size in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 4097, 65535, 131071, 131072):
+            original = data[:size]
+            # Lane k stores bytes k, k + 4, ... of the original chunk, lanes in order.
+            grouped = b"".join(original[lane::4] for lane in range(4))
+            with self.subTest(size=size):
+                self.assertEqual(_native.bg4(grouped), original)
+                self.assertEqual(oracles.bg4(grouped), original)
 
     def test_blake3_lane_boundaries(self):
         data = random.Random(5).randbytes(70000)

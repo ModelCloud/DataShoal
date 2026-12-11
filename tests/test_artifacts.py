@@ -501,6 +501,27 @@ class ArtifactTests(unittest.TestCase):
             header = b"\0" + len(frame).to_bytes(3, "little") + bytes([mode]) + len(expected).to_bytes(3, "little")
             self.assertEqual(_chunk(io.BytesIO(header + frame)), expected)
 
+    def test_byte_grouped_chunk_is_regrouped_natively(self):
+        from unittest.mock import patch
+
+        from datashoal._jit import native
+
+        payload = bytes(range(256)) * 512
+        grouped = b"".join(payload[lane::4] for lane in range(4))
+        frame = b"\x04\x22\x4d\x18\x60\x70\x00" + ((1 << 31) | len(grouped)).to_bytes(4, "little") + grouped + bytes(4)
+        header = b"\0" + len(frame).to_bytes(3, "little") + b"\x02" + len(payload).to_bytes(3, "little")
+        module = native()
+        calls = []
+
+        class Spy:
+            def __getattr__(self, name):
+                calls.append(name)
+                return getattr(module, name)
+
+        with patch("datashoal._jit._module", Spy()):
+            self.assertEqual(_chunk(io.BytesIO(header + frame)), payload)
+        self.assertEqual(calls, ["lz4", "bg4"])
+
     def test_keyed_blake3(self):
         # BLAKE3 reference implementation test_vectors.json, first 32 output bytes.
         for length, expected in VECTORS:
