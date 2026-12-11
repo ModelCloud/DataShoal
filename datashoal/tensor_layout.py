@@ -34,10 +34,13 @@ class TensorLayout:
                 or not 0 <= start <= stop <= shape[0]
             ):
                 raise ValueError("Invalid leading-dimension row range")
-            width, remainder = divmod(end - begin, shape[0] or 1)
-            if remainder:
-                raise ValueError("Packed rows must start on byte boundaries")
-            begin, end = begin + start * width, begin + stop * width
+            payload_bytes = end - begin
+            row_count = shape[0] or 1
+            start_bytes, start_remainder = divmod(start * payload_bytes, row_count)
+            stop_bytes, stop_remainder = divmod(stop * payload_bytes, row_count)
+            if start_remainder or stop_remainder:
+                raise ValueError("Packed row range endpoints must be on byte boundaries")
+            begin, end = begin + start_bytes, begin + stop_bytes
             shape = (stop - start, *shape[1:])
             wire = WireTensor(dtype, shape, begin, end)
         return StoredTensor(self.path, name, wire, self.identity)
