@@ -83,6 +83,7 @@ class _Macro:
     body: tuple
     scopes: tuple
     name: str
+    specials: frozenset
 
 
 @dataclass
@@ -118,6 +119,7 @@ class _Render:
         self.scopes = [_Context(preserve_lists=True).copy(data)]
         self.output = bytearray()
         self.steps = self.depth = 0
+        self.macro_specials = {}
 
     def charge(self, cost=1):
         self.steps += cost
@@ -419,32 +421,78 @@ class _Render:
             return datetime.now().strftime(*args, **kwargs)
         raise ValueError(f"Unknown chat template helper {name!r}")
 
+    def make_macro(self, node, parameters, body, name):
+        key = id(node)
+        if key not in self.macro_specials:
+            self.macro_specials[key] = self.find_macro_specials(parameters, body)
+        return _Macro(parameters, body, tuple(self.scopes), name, self.macro_specials[key])
+
+    def find_macro_specials(self, parameters, body):
+        # Jinja reserves implicit parameters for special names read before a
+        # declaration in the macro body. A formal parameter shadows that name.
+        candidates = {"varargs", "kwargs", "caller"} - {parameter.value for parameter in parameters}
+        captured = set()
+        pending = [(node, False) for node in reversed(body)]
+        while pending and candidates:
+            node, target = pending.pop()
+            self.charge()
+            kind, value, children = node
+            if kind == "name" and value in candidates:
+                candidates.remove(value)
+                if not target:
+                    captured.add(value)
+            elif kind == "targets" or (target and kind == "collection"):
+                pending.extend((child, True) for child in reversed(children))
+            elif target and kind == "filter":
+                pending.extend((child, False) for child in reversed(children[1:]))
+                pending.append((children[0], True))
+            elif kind == "with":
+                pending.append((children[-1], False))
+                pending.extend((child, False) for child in reversed(children[1:-1:2]))
+                pending.extend((child, True) for child in reversed(children[:-1:2]))
+            elif kind in ("macro", "call_block"):
+                parameters = children[:-1] if kind == "macro" else children[:-2]
+                pending.append((children[-1], False))
+                for parameter in reversed(parameters):
+                    pending.extend((child, False) for child in reversed(parameter.children))
+                pending.extend((parameter, True) for parameter in reversed(parameters))
+                if kind == "call_block":
+                    pending.append((children[-2], False))
+            elif target and kind in ("parameter", "argument"):
+                candidates.discard(value)
+            elif not target:
+                pending.extend((child, False) for child in reversed(children))
+        return frozenset(captured)
+
     def macro(self, target, args, kwargs):
         frame = {}
-        if len(args) > len(target.parameters):
-            frame["varargs"] = tuple(args[len(target.parameters) :])
+        parameters = target.parameters
+        if "varargs" in target.specials:
+            frame["varargs"] = tuple(args[len(parameters) :])
+        elif len(args) > len(parameters):
+            raise TypeError(f"Too many positional arguments for chat macro {target.name!r}")
+        for index, parameter in enumerate(parameters):
+            name = parameter.value
+            if index < len(args):
+                if name in kwargs:
+                    raise TypeError(f"Duplicate argument {name!r} for chat macro")
+                frame[name] = args[index]
+            elif name in kwargs:
+                frame[name] = kwargs.pop(name)
+        if "caller" in target.specials:
+            frame["caller"] = kwargs.pop("caller", _UNDEFINED)
+        if "kwargs" in target.specials:
+            frame["kwargs"] = kwargs
+        elif kwargs:
+            raise TypeError(f"Unexpected keyword {next(iter(kwargs))!r} for chat macro {target.name!r}")
         saved, self.scopes = self.scopes, list(target.scopes)
         try:
             with self.scope(frame):
-                for index, parameter in enumerate(target.parameters):
-                    name = parameter.value
-                    if index < len(args):
-                        if name in kwargs:
-                            raise TypeError(
-                                f"Duplicate argument {name!r} for chat macro"
-                            )
-                        frame[name] = args[index]
-                    elif name in kwargs:
-                        frame[name] = kwargs.pop(name)
-                    else:
-                        frame[name] = (
-                            self.eval(parameter.children[0])
-                            if parameter.children
-                            else _UNDEFINED
+                for parameter in parameters:
+                    if parameter.value not in frame:
+                        frame[parameter.value] = (
+                            self.eval(parameter.children[0]) if parameter.children else _UNDEFINED
                         )
-                frame["kwargs"] = kwargs
-                if "caller" in kwargs:
-                    frame.setdefault("caller", kwargs["caller"])
                 with self.nested():
                     return self.capture(target.body)
         finally:
@@ -738,6 +786,7 @@ class _Render:
                         selected.append(item)
             values = selected
         loop = _Loop(values, 1)
+        completed_iteration = False
         for index, item in enumerate(values):
             self.charge()
             loop.index = index
@@ -750,7 +799,8 @@ class _Render:
                 continue
             except _Break:
                 break
-        if not values and alternate:
+            completed_iteration = True
+        if not completed_iteration and alternate:
             self.run(alternate[0].children)
 
     def run(self, body):
@@ -793,9 +843,7 @@ class _Render:
             else:
                 self.bind(targets.children, self.tuple_value(values), self.scopes[-1])
         elif kind == "macro":
-            self.scopes[-1][value] = _Macro(
-                children[:-1], children[-1].children, tuple(self.scopes), value
-            )
+            self.scopes[-1][value] = self.make_macro(node, children[:-1], children[-1].children, value)
         elif kind == "generation":
             self.run(children[0].children)
         elif kind == "do":
@@ -810,9 +858,7 @@ class _Render:
                 self.run(body.children)
         elif kind == "call_block":
             *parameters, call, body = children
-            caller = _Macro(
-                tuple(parameters), body.children, tuple(self.scopes), "caller"
-            )
+            caller = self.make_macro(node, tuple(parameters), body.children, "caller")
             target = self.eval(call.children[0])
             args, kwargs = self.arguments(call.children[1:])
             self.emit(self.call(target, args, {**kwargs, "caller": caller}))

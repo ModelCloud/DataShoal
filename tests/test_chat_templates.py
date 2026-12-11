@@ -150,3 +150,47 @@ class ChatRendererTests(unittest.TestCase):
             with self.assertRaises(ValueError) as failure:
                 ChatTemplate("{% for x in range(50) %}{% endfor %}").render()
             self.assertIn("work limit", str(failure.exception))
+
+    def test_loop_else_runs_only_when_no_iteration_completes(self):
+        cases = (
+            ("[]", "{{ item }}", "empty"),
+            ("[1] if item == 0", "{{ item }}", "empty"),
+            ("[1]", "{% break %}", "empty"),
+            ("[1, 2]", "{{ item }}{% continue %}", "12empty"),
+            ("[1, 2]", "{% if item == 2 %}{% break %}{% endif %}{{ item }}", "1"),
+            ("[1, 2]", "{% if item == 1 %}{% continue %}{% endif %}{{ item }}", "2"),
+        )
+        for iterable, body, expected in cases:
+            source = "{% for item in " + iterable + " %}" + body + "{% else %}empty{% endfor %}"
+            with self.subTest(source=source):
+                self.assertEqual(ChatTemplate(source).render(), expected)
+
+    def test_macro_rejects_unconsumed_arguments(self):
+        for source in (
+            "{% macro m(a) %}{{ a }}{% endmacro %}{{ m(1, 2) }}",
+            "{% macro m(a=1) %}{{ a }}{% endmacro %}{{ m(typo=2) }}",
+            "{% macro m(varargs) %}{{ varargs }}{% endmacro %}{{ m(1, 2) }}",
+            "{% macro m(kwargs='x') %}{{ kwargs }}{% endmacro %}{{ m(typo=2) }}",
+            "{% macro m() %}{% set varargs = 1 %}{{ varargs }}{% endmacro %}{{ m(2) }}",
+            "{% macro m() %}{% for kwargs in [1] %}{{ kwargs }}{% endfor %}{% endmacro %}{{ m(extra=2) }}",
+            "{% macro m() %}{% macro n(kwargs='x') %}{{ kwargs }}{% endmacro %}"
+            "{{ n() }}{% endmacro %}{{ m(extra=2) }}",
+            "{% macro m() %}x{% endmacro %}{% call m() %}y{% endcall %}",
+        ):
+            with self.subTest(source=source), self.assertRaises(TypeError):
+                ChatTemplate(source).render()
+
+    def test_macro_binds_only_used_special_arguments(self):
+        cases = (
+            (
+                "{% macro m(a) %}{{ a }}:{{ varargs|length }}:{{ kwargs|length }}{% endmacro %}"
+                "{{ m(1) }};{{ m(2, 3, x=4) }}",
+                "1:0:0;2:1:1",
+            ),
+            ("{% macro m(kwargs) %}{{ kwargs }}{% endmacro %}{{ m('x') }}", "x"),
+            ("{% macro m() %}<{{ caller('x') }}>{% endmacro %}{% call(value) m() %}{{ value }}{% endcall %}", "<x>"),
+            ("{% macro m(caller=none) %}{{ caller() }}{% endmacro %}{% call m() %}x{% endcall %}", "x"),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(ChatTemplate(source).render(), expected)
