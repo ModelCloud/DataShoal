@@ -74,11 +74,13 @@ def _value(stream, kind, depth, budget):
             return [v == 1 for v in values]
         return [_value(stream, head & 15, depth + 1, budget) for _ in range(count)]
     if kind == STRUCT:
-        return fields(stream, depth + 1, budget)
+        return fields(stream, depth, budget)
     raise ValueError(f"Unsupported Parquet compact type {kind}")
 
 
 def fields(stream, depth=0, budget=None):
+    # A struct at `depth` stores its field values one level below it, as in
+    # native/compact.h, so both readers share one nesting limit.
     if budget is None:
         budget = [MAX_METADATA_ITEMS]
     out = {}
@@ -93,7 +95,7 @@ def fields(stream, depth=0, budget=None):
             raise ValueError("Invalid compact field id")
         if last in out:
             raise ValueError("Duplicate compact field")
-        out[last] = _value(stream, kind, depth, budget)
+        out[last] = _value(stream, kind, depth + 1, budget)
     return out
 
 

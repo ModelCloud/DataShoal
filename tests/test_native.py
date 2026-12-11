@@ -236,3 +236,28 @@ class NativeTests(unittest.TestCase):
         data = bytes([0x19, 0x31, 1, 2, 1, 0])
         self.assertEqual(_native.compact_fields(data), ({1: [True, False, True]}, len(data)))
         self.assertEqual(_compact.fields(io.BytesIO(data)), {1: [True, False, True]})
+
+    def test_compact_nesting_limit_matches_python_reader(self):
+        import io
+        from datashoal import _compact
+
+        # Each value sits one level below its struct or list. Field 1 holds a
+        # nested struct `levels` times, directly or below a list<struct>, so
+        # 64 nested structs fit and a list costs one more level.
+        def nested(levels, in_list):
+            head = b"\x19\x1c" if in_list else b""
+            return head + b"\x1c" * levels + b"\x00" * (levels + 1 + in_list)
+
+        for in_list, deepest in ((False, 64), (True, 62)):
+            for levels in (deepest - 1, deepest, deepest + 1, deepest + 2):
+                data = nested(levels, in_list)
+                with self.subTest(in_list=in_list, levels=levels):
+                    if levels <= deepest:
+                        fields, used = _native.compact_fields(data)
+                        self.assertEqual(used, len(data))
+                        self.assertEqual(_compact.fields(io.BytesIO(data)), fields)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                            _native.compact_fields(data)
+                        with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                            _compact.fields(io.BytesIO(data))
