@@ -9,6 +9,7 @@ import hashlib
 import io
 import os
 import secrets
+import stat
 import tarfile
 import time
 import tomllib
@@ -38,13 +39,29 @@ PACKAGE = ROOT / "datashoal"
 
 
 def _sources():
-    """Package sources shipped in both distributions: Python modules and native C sources."""
-    return sorted(
-        path
-        for pattern in ("*.py", "*.c", "*.h")
-        for path in PACKAGE.rglob(pattern)
-        if "__pycache__" not in path.parts
-    )
+    """Package sources shipped in both distributions: Python modules and native C sources.
+
+    Hidden entries (editor locks such as Emacs' dangling ``.#codec.c`` symlink, scratch
+    files) are never sources. Every shipped source must be a regular file inside the
+    package: a symlink would ship its target's bytes in the wheel but a link in the
+    sdist, so it is refused rather than followed.
+    """
+    sources = []
+    for directory, dirs, files in os.walk(PACKAGE):
+        here = Path(directory)
+        dirs[:] = [name for name in dirs if name != "__pycache__" and not name.startswith(".")]
+        for name in dirs:
+            if (here / name).is_symlink():
+                raise ValueError(f"Refusing to package symlinked directory {here / name}")
+        for name in files:
+            path = here / name
+            if name.startswith(".") or path.suffix not in (".py", ".c", ".h"):
+                continue
+            if not stat.S_ISREG(path.lstat().st_mode):
+                kind = "symlink" if path.is_symlink() else "non-regular file"
+                raise ValueError(f"Refusing to package {kind} {path}")
+            sources.append(path)
+    return sorted(sources)
 
 
 @contextmanager

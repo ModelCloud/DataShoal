@@ -89,6 +89,52 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual([path.name for path in output.iterdir()], [name])
                 self.assertEqual((output / name).read_bytes(), previous)
 
+    def _source_copy(self, output):
+        source = output / "source"
+        source.mkdir()
+        for name in ("README.md", "pyproject.toml", "build_backend.py"):
+            shutil.copyfile(ROOT / name, source / name)
+        shutil.copytree(ROOT / "datashoal", source / "datashoal", ignore=shutil.ignore_patterns("__pycache__"))
+        return source
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_hidden_editor_files_are_not_shipped(self):
+        # Emacs marks a modified buffer with a dangling `.#<name>` symlink whose target
+        # is user@host.pid. Such entries must neither break the wheel build nor put the
+        # developer's user and host names into the sdist.
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            source = self._source_copy(output)
+            (source / "datashoal" / "native" / ".#codec.c").symlink_to("dev@workstation.4242:1700000000")
+            (source / "datashoal" / ".scratch.py").write_text("SECRET = 1\n")
+            with patch.multiple("build_backend", ROOT=source, PACKAGE=source / "datashoal"):
+                sdist = output / build_sdist(output)
+                wheel = output / build_wheel(output)
+            with tarfile.open(sdist) as archive, zipfile.ZipFile(wheel) as w:
+                for names in (archive.getnames(), w.namelist()):
+                    self.assertFalse([n for n in names if "/." in n], names)
+                self.assertFalse([m.name for m in archive.getmembers() if not m.isfile()])
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_symlinked_sources_are_rejected_by_both_builds(self):
+        # A symlink would ship the target's bytes in the wheel but a link in the sdist,
+        # so the two distributions disagree and the wheel can carry any file the
+        # builder can read. Both builds refuse it and publish nothing.
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            source = self._source_copy(output)
+            outside = output / "credentials.txt"
+            outside.write_text("token\n")
+            (source / "datashoal" / "native" / "extra.h").symlink_to(outside)
+            dist = output / "dist"
+            dist.mkdir()
+            with patch.multiple("build_backend", ROOT=source, PACKAGE=source / "datashoal"):
+                for build in (build_sdist, build_wheel):
+                    with self.subTest(build=build.__name__):
+                        with self.assertRaisesRegex(ValueError, "symlink.*extra.h"):
+                            build(dist)
+            self.assertEqual(list(dist.iterdir()), [])
+
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_distributions_are_created_with_umask_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
