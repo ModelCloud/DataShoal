@@ -619,13 +619,15 @@ def _normalize(node, data):
         return [_normalize(child, item) for item in items]
     for child in node.children:
         if child.children:
-            value = data[child.name]
-            data[child.name] = (
-                [_normalize(child, item) for item in value]
-                if child.repetition == 2
-                else _normalize(child, value)
-            )
+            data[child.name] = _normalize_field(child, data[child.name])
     return data
+
+
+def _normalize_field(node, value):
+    """Normalize one field; an unannotated repeated field holds a list of its type."""
+    if node.repetition == 2:
+        return [_normalize(node, item) for item in value]
+    return _normalize(node, value)
 
 
 def _metadata(file, columns):
@@ -759,7 +761,7 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
             events = value
             _insert(row, leaf, value)
         for node in nested:
-            row[node.name] = _normalize(node, row[node.name])
+            row[node.name] = _normalize_field(node, row[node.name])
         yield [{name: row[name] for name in selected}]
     if row_limit is None and any(next(stream, sentinel) is not sentinel for _, _, stream, _ in streams):
         raise ValueError("Long Parquet column")
