@@ -161,10 +161,12 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
     data = buffer_span()
     values = None
     if kind == 2:
-        if data[1] != struct.calcsize("<" + fmt) * count:
+        fmt = "<" + fmt
+        size = struct.calcsize(fmt) * count
+        if data[1] < size:
             raise ValueError("Invalid Arrow integer buffer")
         if decode:
-            values = [v for (v,) in struct.iter_unpack("<" + fmt, read_body(*data))]
+            values = [v for (v,) in struct.iter_unpack(fmt, read_body(data[0], size))]
     elif kind == 3:
         if data[1] < struct.calcsize("<" + fmt) * count:
             raise ValueError("Invalid Arrow floating-point buffer")
