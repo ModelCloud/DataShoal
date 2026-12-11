@@ -9,7 +9,9 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from io import BytesIO, StringIO
@@ -151,6 +153,51 @@ class ShardTests(unittest.TestCase):
                 self.assertEqual(first.result(timeout=2), {"id": 1})
                 writer.write(b'{"id":2}]')
             self.assertEqual(list(rows), [{"id": 2}])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_compressed_pipes_release_complete_rows_before_the_writer_closes(self):
+        def gzip_parts(first, rest):
+            encoder = zlib.compressobj(wbits=31)
+            return encoder.compress(first) + encoder.flush(zlib.Z_SYNC_FLUSH), encoder.compress(rest) + encoder.flush()
+
+        codecs = {".gz": gzip_parts}
+        try:
+            from compression import zstd
+        except ImportError:
+            pass
+        else:
+            def zstd_parts(first, rest):
+                encoder = zstd.ZstdCompressor()
+                return (encoder.compress(first, zstd.ZstdCompressor.FLUSH_BLOCK),
+                        encoder.compress(rest, zstd.ZstdCompressor.FLUSH_FRAME))
+
+            codecs[".zst"] = zstd_parts
+        cases = [
+            (".json", b'[{"id":1},', b'{"id":2}]', [{"id": 1}, {"id": 2}]),
+            (".jsonl", b'{"id":1}\n', b'{"id":2}\n', [{"id": 1}, {"id": 2}]),
+            (".txt", "海\n".encode(), "次\n".encode(), [{"text": "海"}, {"text": "次"}]),
+            (".csv", b"id\r\n1\r\n", b"2\r\n", [{"id": "1"}, {"id": "2"}]),
+        ]
+        for codec, encode in codecs.items():
+            for kind, first, rest, expected in cases:
+                with self.subTest(suffix=kind + codec):
+                    path = self.root / f"rows{kind}{codec}"
+                    os.mkfifo(path)
+                    head_bytes, tail_bytes = encode(first, rest)
+                    rows = iter(load(path, type="dataset"))
+                    with ThreadPoolExecutor(1) as pool:
+                        head = pool.submit(next, rows)
+                        with open(path, "wb", buffering=0) as writer:
+                            # Short writes split the compressed header across pipe reads.
+                            for index in range(3):
+                                writer.write(head_bytes[index:index + 1])
+                                time.sleep(0.01)
+                            writer.write(head_bytes[3:])
+                            # A producer may wait for this row before it writes more.
+                            self.assertEqual(head.result(timeout=5), expected[0])
+                            writer.write(tail_bytes)
+                        self.assertEqual(list(rows), expected[1:])
+                    path.unlink()
 
     def test_json_pipe_gzip_decoder_handles_members_and_reports_truncation(self):
         from datashoal.dataset import _GzipBlocks

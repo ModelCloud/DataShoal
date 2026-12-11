@@ -275,7 +275,7 @@ class _AvailableJSONText:
         return iter(self.readline, "")
 
 
-class _GzipBlocks:
+class _GzipBlocks(io.RawIOBase):
     """Incrementally decode available gzip pipe blocks with bounded output."""
 
     def __init__(self, stream):
@@ -292,10 +292,10 @@ class _GzipBlocks:
                     data = self.member.decompress(b"", size)
                     if data:
                         return data
-                self.pending = self.stream.read1(65536)
+                self.pending = self.stream.read(65536)
                 if not self.pending:
                     if self.member is not None:
-                        raise EOFError("Compressed JSON ended before the gzip member finished")
+                        raise EOFError("Compressed shard ended before the gzip member finished")
                     return b""
             if self.member is None:
                 if self.completed:
@@ -316,11 +316,36 @@ class _GzipBlocks:
             if data:
                 return data
 
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        with memoryview(buffer) as view, view.cast("B") as destination:
+            if not destination:
+                # zlib treats a zero output limit as unlimited.
+                return 0
+            data = self.read1(len(destination))
+            destination[:len(data)] = data
+            return len(data)
+
 
 @contextmanager
-def _gzip_pipe_text(path, mode, *, encoding, newline):
-    with path.open("rb") as stream:
-        yield _AvailableJSONText(_GzipBlocks(stream), encoding)
+def _compressed_pipe_text(path, mode, *, encoding, newline, codec, short_reads):
+    # A buffered file waits for a full block on a pipe. Decoding unbuffered
+    # reads releases each complete row as soon as the writer flushes it.
+    with open(path, "rb", buffering=0) as raw:
+        if codec == ".gz":
+            decoded = io.BufferedReader(_GzipBlocks(raw))
+        else:
+            from compression import zstd
+
+            decoded = zstd.ZstdFile(raw)
+        with decoded:
+            if short_reads:
+                yield _AvailableJSONText(decoded, encoding)
+            else:
+                with io.TextIOWrapper(decoded, encoding=encoding, newline=newline) as stream:
+                    yield stream
 
 
 @contextmanager
@@ -337,14 +362,17 @@ def _mapped_text(path, mode, *, encoding, newline, short_reads=False):
 
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
     opener = partial(_mapped_text, short_reads=kind == ".json")
-    if path.suffix.lower() == ".gz":
-        opener = _gzip_pipe_text if kind == ".json" and path.is_fifo() else gzip.open
-    elif path.suffix.lower() == ".zst":
+    codec = path.suffix.lower()
+    if codec == ".gz":
+        opener = gzip.open
+    elif codec == ".zst":
         try:
             from compression import zstd
         except ImportError as exc:
             raise RuntimeError("Reading .zst shards requires Python 3.14+ with compression.zstd") from exc
         opener = zstd.open
+    if codec in {".gz", ".zst"} and path.is_fifo():
+        opener = partial(_compressed_pipe_text, codec=codec, short_reads=kind == ".json")
     encoding = "utf-8-sig" if kind == ".csv" else "utf-8"
     with opener(path, "rt", encoding=encoding, newline="" if kind == ".csv" else None) as stream:
         lines = stream
