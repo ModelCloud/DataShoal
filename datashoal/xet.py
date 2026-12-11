@@ -6,7 +6,9 @@ import io
 import json
 import os
 import time
-from email.parser import BytesParser
+from bisect import bisect_left, bisect_right
+from email.message import Message
+from email.parser import BytesHeaderParser
 from email.policy import default
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -129,34 +131,118 @@ def _chunk(reader):
     return data
 
 
+_RANGE_BYTES = 128 << 20
+_HEADER_BYTES = 4096
+_CONTENT_RANGE = pcre.compile(r"bytes ([0-9]{1,20})-([0-9]{1,20})/(?:[0-9]{1,20}|\*)")
+
+
+class _RangeReader:
+    def __init__(self, reader, length):
+        self.reader = reader
+        self.remaining = length
+
+    def read(self, count):
+        data = self.reader.read(min(self.remaining, count))
+        self.remaining -= len(data)
+        return data
+
+
+def _skip_bytes(reader, count):
+    while count:
+        count -= len(_exact(reader, min(count, 65536)))
+
+
+def _content_range(value):
+    match = _CONTENT_RANGE.fullmatch(value)
+    if match is None:
+        raise ValueError("Invalid Xet Content-Range")
+    start, end = int(match[1]), int(match[2])
+    if start > end:
+        raise ValueError("Invalid Xet Content-Range")
+    return start, end
+
+
+def _multipart_headers(response, boundary):
+    marker = b"--" + boundary
+    final = marker + b"--"
+
+    def line():
+        data = response.readline(_HEADER_BYTES + 1)
+        if not data.endswith(b"\n") or len(data) > _HEADER_BYTES:
+            raise ValueError("Invalid Xet multipart header line")
+        return data
+
+    remaining = _HEADER_BYTES
+    while (delimiter := line()).rstrip() not in (marker, final):
+        remaining -= len(delimiter)
+        if remaining <= 0:
+            raise ValueError("Oversized Xet multipart preamble")
+
+    while delimiter.rstrip() != final:
+        if delimiter.rstrip() != marker:
+            raise ValueError("Unexpected Xet multipart boundary")
+        header = bytearray()
+        while (row := line()).strip(b"\r\n"):
+            header.extend(row)
+            if len(header) > _HEADER_BYTES:
+                raise ValueError("Oversized Xet multipart headers")
+        yield BytesHeaderParser(policy=default).parsebytes(bytes(header))
+        if line().strip(b"\r\n"):
+            raise ValueError("Missing Xet multipart separator")
+        delimiter = line()
+
+
 def _ranges(entry):
     ranges = entry["ranges"]
     spans = [(r["bytes"]["start"], r["bytes"]["end"]) for r in ranges]
     count = sum(end - start + 1 for start, end in spans)
-    if not spans or any(not 0 <= start <= end for start, end in spans) or count > 128 << 20:
+    if not spans or any(not 0 <= start <= end for start, end in spans) or count > _RANGE_BYTES:
         raise ValueError("Invalid Xet byte ranges")
+    pending = {start: (end, spec) for (start, end), spec in zip(spans, ranges)}
+    starts = sorted(pending)
+    if len(starts) != len(spans) or any(pending[left][0] >= right for left, right in zip(starts, starts[1:])):
+        raise ValueError("Overlapping Xet byte ranges")
     header = "bytes=" + ",".join(f"{s}-{e}" for s, e in spans)
     with _request(entry["url"], headers={"Range": header}) as response:
         if response.status != 206:
             raise ValueError("Xet transfer server did not honor byte ranges")
-        if len(ranges) == 1:
-            parts = [_exact(response, count)]
+        content_type = Message()
+        content_type["Content-Type"] = response.headers.get("Content-Type", "application/octet-stream")
+        multipart = content_type.get_content_type() == "multipart/byteranges"
+        if multipart:
+            boundary = content_type.get_boundary()
+            if not boundary or not boundary.isascii() or len(boundary) > 70:
+                raise ValueError("Invalid Xet multipart boundary")
+            parts = _multipart_headers(response, boundary.encode("ascii"))
         else:
-            limit = count + 4096 * (1 + len(spans))
-            raw = response.read(limit + 1)
-            if len(raw) > limit:
-                raise ValueError("Oversized Xet multipart response")
-            mime = f"Content-Type: {response.headers['Content-Type']}\r\n\r\n".encode()
-            message = BytesParser(policy=default).parsebytes(mime + raw)
-            parts = [item.get_payload(decode=True) for item in message.iter_parts()]
-    for spec, (start, end), part in zip(ranges, spans, parts, strict=True):
-        if len(part) != end - start + 1:
-            raise ValueError("Truncated Xet byte range")
-        reader = io.BytesIO(part)
-        for index in range(spec["chunks"]["start"], spec["chunks"]["end"]):
-            yield index, _chunk(reader)
-        if reader.read(1):
-            raise ValueError("Trailing Xet chunk bytes")
+            parts = (response.headers,)
+        budget = _RANGE_BYTES
+        for part in parts:
+            content_range = part.get("Content-Range")
+            if content_range is None and not multipart and len(spans) == 1:
+                start, end = spans[0]
+            elif content_range is None:
+                raise ValueError("Missing Xet Content-Range")
+            else:
+                start, end = _content_range(content_range)
+            budget -= end - start + 1
+            if budget < 0:
+                raise ValueError("Oversized Xet byte ranges")
+            matching = starts[bisect_left(starts, start) : bisect_right(starts, end)]
+            if not matching or any(left not in pending or pending[left][0] > end for left in matching):
+                raise ValueError("Unexpected Xet Content-Range")
+            for left in matching:
+                right, spec = pending.pop(left)
+                _skip_bytes(response, left - start)
+                reader = _RangeReader(response, right - left + 1)
+                for index in range(spec["chunks"]["start"], spec["chunks"]["end"]):
+                    yield index, _chunk(reader)
+                if reader.remaining:
+                    raise ValueError("Trailing Xet chunk bytes")
+                start = right + 1
+            _skip_bytes(response, end - start + 1)
+        if pending:
+            raise ValueError("Incomplete Xet byte ranges")
 
 
 def reconstruct(repo, kind, commit, filename, size, file_id, token):
