@@ -13,6 +13,12 @@ from datashoal._jit import native
 _native = native()
 
 
+def _compact_varint(value):
+    from datashoal._compact import varint
+
+    return varint(value)
+
+
 def json_header(rng):
     import json
 
@@ -341,6 +347,90 @@ class NativeTests(unittest.TestCase):
         # The comparisons above must not pass vacuously at the size limit.
         self.assertIsNone(_native.wire_check_header(at_cap, 1, 1, 1))
         self.assertIs(outcome(lambda: _native.wire_check_header(at_cap + b" ", 1, 1, 1)), ValueError)
+
+    def test_parquet_oracles_enforce_native_argument_limits(self):
+        import datashoal._parquet_codec  # noqa: F401
+        from datashoal._jit import oracles
+
+        def plain(value):
+            # Compare structure, not container types: natives build tuples where oracles build lists.
+            if isinstance(value, (list, tuple, map)):
+                return [plain(item) for item in value]
+            return value
+
+        def outcome(fn):
+            try:
+                return plain(fn())
+            except Exception as exc:
+                # Truncated is the oracle's ValueError for a short stream.
+                return ValueError if isinstance(exc, ValueError) else type(exc)
+
+        cap = 1 << 24
+        # One RLE run of zeros covering cap + 1 levels or indices.
+        long_run = _compact_varint((cap + 1) * 2) + b"\x00"
+        cases = [
+            # Page decoders hold at most 2**24 values and require bytes.
+            ("unpack_bits", bytes(cap // 8), 1, cap),
+            ("unpack_bits", bytes(cap // 8 + 1), 1, cap + 1),
+            ("unpack_bits", b"", 0, cap + 1),
+            ("unpack_bits", bytearray(1), 1, 1),
+            ("byte_arrays", b"", -1, False),
+            ("byte_arrays", bytearray(4), 1, False),
+            ("binary_levels", long_run, cap + 1),
+            ("binary_levels", b"", -1),
+            ("binary_levels", bytearray(b"\x02\x00"), 1),
+            ("dictionary_values", b"\x01" + long_run, ("a",), cap + 1),
+            ("dictionary_values", b"\x00", ("a",), -1),
+            ("dictionary_values", bytearray(b"\x00\x02\x00"), ("a",), 1),
+            # Snappy pages decode to at most 256 MiB from a nonempty read-only region.
+            ("snappy", b"\x00", (256 << 20) + 1),
+            ("snappy", b"\x00", -1),
+            ("snappy", bytearray(b"\x00"), 0),
+            ("snappy_region", b"\x00", 0, 1, 0),
+            ("snappy_region", b"\x00", 0, 0, 0),
+            ("snappy_region", b"\x00", -1, 1, 0),
+            ("snappy_region", b"\x00", 0, 2, 0),
+            ("snappy_region", bytearray(b"\x00"), 0, 1, 0),
+            ("snappy_region", memoryview(b"\x00"), 0, 1, 0),
+            # Records slice equal-length column tuples, at most 2**24 rows.
+            ("records", ("a",), ((1, 2),), 0, 2),
+            ("records", ("a",), ((1, 2),), 1, 2),
+            ("records", ("a",), ((1, 2),), -1, 1),
+            ("records", ("a",), ((1, 2),), 0, -1),
+            ("records", ("a",), ([1, 2],), 0, 1),
+            ("records", ("a", "b"), ((1,),), 0, 1),
+            ("records", ["a"], ((1,),), 0, 1),
+            ("records", (), (), 0, cap + 1),
+            # Shredding takes parallel tuples of nonnegative integer levels.
+            ("split_list", ([1],), (0,), (0,), 0),
+            ("split_list", ([1],), (0,), (-1,), 0),
+            ("split_list", ([1],), (0,), (2**31 - 2,), 0),
+            ("split_list", ([1],), (0,), (1.0,), 0),
+            ("split_list", ([1],), (0,), (1 << 70,), 0),
+            ("split_list", ([1],), (0,), (0,), -1),
+            ("split_list", ([1],), (0,), (0,), 2**31 - 1),
+            ("split_list", ([1],), (0,), (0,), 2**31),
+            ("split_list", ([1],), (0,), (0, 1), 0),
+            ("split_list", ([1],), (0, 1), (0,), 0),
+            ("split_list", [[1]], (0,), (0,), 0),
+            ("split_struct", ({"a": 1},), (0,), ("a",)),
+            ("split_struct", ({"a": 1},), (-1,), ("a",)),
+            ("split_struct", ({"a": 1},), (2**31 - 1,), ("a",)),
+            ("split_struct", ({"a": 1},), (1.0,), ("a",)),
+            ("split_struct", ({"a": 1},), (1 << 70,), ("a",)),
+            ("split_struct", ({"z": 1}, {"a": 1}), (0, 1.0), ("a",)),
+            ("split_struct", ({"a": 1}, 7), (1.0, 0), ("a",)),
+            ("split_struct", ({"a": 1},), (0, 1), ("a",)),
+            ("split_struct", [{"a": 1}], (0,), ("a",)),
+        ]
+        for name, *args in cases:
+            with self.subTest(name=name, args=[a if isinstance(a, int) else type(a).__name__ for a in args]):
+                fast = outcome(lambda: getattr(_native, name)(*args))
+                self.assertEqual(outcome(lambda: getattr(oracles, name)(*args)), fast)
+        # The comparisons above must not pass vacuously at the count limits.
+        self.assertEqual(len(_native.unpack_bits(bytes(cap // 8), 1, cap)), cap)
+        self.assertEqual(_native.records((), (), 0, cap), [{}] * cap)
+        self.assertEqual(_native.split_list(([1],), (0,), (2**31 - 3,), 0)[2], [2**31 - 1])
 
     def test_xet_oracles_enforce_native_argument_limits(self):
         import datashoal._xet_upload
