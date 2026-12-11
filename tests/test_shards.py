@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 from datashoal import hf_compat, load
 from test_hub import COMMIT, Response
-from test_parquet import ARROW, ROWS
+from test_parquet import ARROW, ARROW_WITH_PADDED_INTEGERS, ROWS
 
 
 class ShardTests(unittest.TestCase):
@@ -399,6 +399,77 @@ class ShardTests(unittest.TestCase):
         )
         self.assertEqual(list(result), [{"id": 0}, {"id": 1}])
         self.assertEqual(reads, [source])
+
+    def test_percentage_slices_count_parquet_and_arrow_rows_from_metadata(self):
+        import datashoal.arrow
+        import datashoal.parquet
+        from datashoal import Parquet
+
+        parquet = self.root / "rows.parquet"
+        Parquet.save(parquet, ({"id": i} for i in range(8)), schema={"id": "int64"}, row_group_size=2)
+        arrow = self.root / "rows.arrow"
+        arrow.write_bytes(base64.b64decode(ARROW_WITH_PADDED_INTEGERS))
+        decode_groups = datashoal.parquet._group_batches
+        read_batches = datashoal.arrow._batches
+        decoded = []
+
+        def group_batches(file, group, *args, **kwargs):
+            decoded.append(("parquet", group[3]))
+            return decode_groups(file, group, *args, **kwargs)
+
+        def batches(*args, **kwargs):
+            for count, columns in read_batches(*args, **kwargs):
+                if columns:
+                    decoded.append(("arrow", count))
+                yield count, columns
+
+        cases = (
+            ("parquet", parquet, "train[:25%]", [0, 1], [("parquet", 2)]),
+            ("parquet", parquet, "train[:-75%]", [0, 1], [("parquet", 2)]),
+            ("parquet", [parquet, parquet], "train[:-75%]", [0, 1, 2, 3], [("parquet", 2)] * 2),
+            ("arrow", arrow, "train[:34%]", [41], [("arrow", 2)]),
+            ("arrow", arrow, "train[:-2]", [41], [("arrow", 2)]),
+        )
+        with patch("datashoal.parquet._group_batches", group_batches), patch("datashoal.arrow._batches", batches):
+            for builder, files, split, expected, reads in cases:
+                for streaming in (False, True):
+                    with self.subTest(builder=builder, split=split, files=files, streaming=streaming):
+                        decoded.clear()
+                        dataset = hf_compat.load_dataset(builder, data_files=files, split=split, streaming=streaming)
+                        self.assertEqual([row["id"] for row in dataset], expected)
+                        # Only the row groups or batches inside the range are decoded;
+                        # the split size comes from the footer or batch headers.
+                        self.assertEqual(decoded, reads)
+
+    def test_percentage_slices_count_mixed_shards(self):
+        from datashoal import Parquet
+
+        parquet = self.root / "rows.parquet"
+        Parquet.save(parquet, ({"id": i} for i in range(4)), schema={"id": "int64"}, row_group_size=3)
+        arrow = self.root / "rows.arrow"
+        arrow.write_bytes(base64.b64decode(ARROW_WITH_PADDED_INTEGERS))
+        text = self.root / "rows.jsonl.gz"
+        text.write_bytes(gzip.compress(b'{"id": 4}\n\n{"id": 5}\n'))
+        custom = self.root / "rows.custom"
+        custom.touch()
+
+        def reader(_):
+            yield from ({"id": i} for i in (6, 7))
+
+        files = {"train": [parquet, arrow, text, custom]}
+        everything = [0, 1, 2, 3, 41, 42, 43, 4, 5, 6, 7]
+        for split, expected in {
+            "train[:50%]": everything[:6],
+            "train[-30%:]": everything[-3:],
+            "train[10%:-10%]": everything[1:-1],
+            "train[-3:-1]": everything[-3:-1],
+        }.items():
+            for streaming in (False, True):
+                with self.subTest(split=split, streaming=streaming):
+                    dataset = hf_compat.load_dataset(
+                        self.root, data_files=files, split=split, streaming=streaming, readers={".custom": reader},
+                    )
+                    self.assertEqual([row["id"] for row in dataset], expected)
 
     def test_split_slices_select_hf_ranges(self):
         path = self.root / "rows.jsonl"

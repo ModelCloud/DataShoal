@@ -711,6 +711,12 @@ class _ParquetDataset(Dataset):
         self.columns = columns
         super().__init__(self._stream)
 
+    def _row_count(self):
+        """Read the row count from the footer; the reader checks it against every page."""
+        with mapped_file(self.path) as file:
+            groups = _metadata(file, self.columns)[3]
+        return sum(group[3] for group in groups)
+
     def _stream(self):
         with closing(self._chunks(streaming=True)) as chunks:
             yield from chain.from_iterable(chunks)

@@ -60,6 +60,14 @@ class Dataset:
         finally:
             _close_iterator(rows)
 
+    def _row_count(self) -> int:
+        """Count the rows of one pass. Formats that record row counts override this."""
+        rows = iter(self._rows())
+        try:
+            return sum(1 for _ in rows)
+        finally:
+            _close_iterator(rows)
+
     def _derive(self, operation):
         def rows():
             with closing(iter(self)) as cursor:
@@ -439,17 +447,31 @@ def _read(*paths: str | Path, readers=None) -> Dataset:
         from .parquet import _load as load_parquet
         return load_parquet(shards[0][0])
 
-    def rows() -> Iterator[Row]:
-        for path, kind in shards:
-            if kind in readers:
-                yield from readers[kind](path)
-            elif kind == ".parquet":
-                from .parquet import _load as load_parquet
-                yield from load_parquet(path)
-            elif kind == ".arrow":
-                from .arrow import _load as load_arrow
-                yield from load_arrow(path)
-            else:
-                yield from _read_shard(path, kind)
+    return _Shards(shards, readers)
 
-    return Dataset(rows)
+
+class _Shards(Dataset):
+    """Ordered shards, counted from Parquet and Arrow metadata without decoding rows."""
+
+    def __init__(self, shards, readers):
+        super().__init__(self._stream)
+        self._shards = shards
+        self._readers = readers
+
+    def _shard(self, path, kind):
+        if kind in self._readers:
+            return Dataset(partial(self._readers[kind], path))
+        if kind == ".parquet":
+            from .parquet import _load as load_parquet
+            return load_parquet(path)
+        if kind == ".arrow":
+            from .arrow import _load as load_arrow
+            return load_arrow(path)
+        return Dataset(partial(_read_shard, path, kind))
+
+    def _stream(self) -> Iterator[Row]:
+        for path, kind in self._shards:
+            yield from self._shard(path, kind)._rows()
+
+    def _row_count(self):
+        return sum(self._shard(path, kind)._row_count() for path, kind in self._shards)

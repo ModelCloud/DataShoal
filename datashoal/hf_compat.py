@@ -256,6 +256,30 @@ def _static_slice(start, stop, percent):
     return (first, last) if known_first and known_last else None
 
 
+class _DataFiles(RowStream):
+    """Shards named by data_files, resolved on the Hub when ``remote`` is set."""
+
+    def __init__(self, paths, readers, remote):
+        super().__init__(self._stream)
+        self._paths = paths
+        self._readers = readers
+        self._remote = remote
+
+    def _shards(self):
+        for item in self._paths:
+            if self._remote is not None:
+                repo, commit, token, offline = self._remote
+                item = hub._artifact(repo, "dataset", str(item), commit, token, not offline)
+            yield _read(item, readers=self._readers)
+
+    def _stream(self):
+        for shard in self._shards():
+            yield from shard._rows()
+
+    def _row_count(self):
+        return sum(shard._row_count() for shard in self._shards())
+
+
 def load_dataset(path, name=None, *, split=None, streaming=False, data_files=None, revision="main",
                  local_only=True, token=None, readers=None):
     """Load local or pinned Hub rows, optionally using per-call readers for additional formats."""
@@ -312,12 +336,9 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
                     )
                 paths = tuple(item.absolute() for item in paths)
 
-            def rows():
-                for item in paths:
-                    shard = hub._artifact(path, "dataset", str(item), commit, token, not offline) if remote else item
-                    yield from _read(shard, readers=readers)
-
-            return RowStream(rows), None if remote else paths
+            if remote:
+                return _DataFiles(paths, readers, (path, commit, token, offline)), None
+            return _DataFiles(paths, readers, None), paths
 
     def build(key):
         rows, paths = source(key)
@@ -345,9 +366,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
             return first, last
 
         def counted_rows():
-            with closing(iter(rows)) as cursor:
-                size = sum(1 for _ in cursor)
-            first, last = resolve(size)
+            first, last = resolve(rows._row_count())
             if first < last:
                 with closing(iter(rows)) as cursor:
                     yield from islice(cursor, first, last)
