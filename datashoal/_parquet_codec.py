@@ -116,6 +116,16 @@ def hybrid(data, width, count):
 
 def encode_levels(values, width):
     # A single padded packed run is efficient for mixed null/list levels.
+    if not 1 <= width <= 32:
+        raise ValueError("Invalid Parquet bit width")
+    values = tuple(values)
+    if len(values) > 1 << 24:
+        raise ValueError("Oversized Parquet run")
+    for value in values:
+        if not isinstance(value, int):
+            raise TypeError("Parquet levels must be integers")
+        if not 0 <= value < 1 << width:
+            raise ValueError("Invalid level value")
     groups = (len(values) + 7) // 8
     out = bytearray(groups * width)
     bits = acc = offset = 0

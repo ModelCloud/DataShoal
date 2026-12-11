@@ -494,8 +494,10 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
         if ((value == (unsigned long)-1 && PyErr_Occurred()) || value >= (UINT64_C(1) << width)) {
             Py_DECREF(result);
             Py_DECREF(items);
-            if (PyErr_Occurred())
+            // A negative or huge integer is an invalid level, like any other out-of-range value.
+            if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_OverflowError))
                 return NULL;
+            PyErr_Clear();
             return pq_invalid("Invalid level value");
         }
         acc |= (uint64_t)value << bits;
