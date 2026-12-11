@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
@@ -33,6 +34,19 @@ class ShardTests(unittest.TestCase):
             path.write_bytes(gzip.compress(bad.encode()))
             with self.assertRaises(ValueError, msg=bad):
                 list(load(path, type="dataset"))
+
+    def test_object_per_line_json_reads_nonseekable_stream(self):
+        path = self.root / "rows.json"
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader:
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(b' \r\n\n  {"id": 1}\n{"id": 2}\ninvalid\n')
+            with patch("datashoal.dataset.mapped_file", return_value=nullcontext(reader)):
+                rows = iter(hf_compat.load_dataset("json", data_files=path, split="train", streaming=True))
+                self.assertEqual(next(rows), {"id": 1})
+                self.assertEqual(next(rows), {"id": 2})
+                with self.assertRaisesRegex(ValueError, r"rows\.json:5: Expecting value"):
+                    next(rows)
 
     def test_ordered_files_and_percentage_prefix(self):
         one = self.root / "b.json.gz"
