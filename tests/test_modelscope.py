@@ -90,6 +90,33 @@ class ModelScopeTests(unittest.TestCase):
             self.assertEqual(load("demo/shoal", type="model", file="train.jsonl", provider="modelscope"),
                              cached / "train.jsonl")
 
+    def test_downloaded_files_are_not_rehashed_on_the_next_cached_read(self):
+        # A download already verifies each file's SHA-256 while writing it. The next
+        # cached read must not read and hash every published byte again.
+        cases = (
+            ("named file", "train.jsonl", True),
+            ("whole snapshot", None, True),
+            ("forced named refresh", "train.jsonl", DownloadConfig(force=True)),
+            ("forced whole refresh", None, DownloadConfig(force=True)),
+        )
+        for index, (label, file, download) in enumerate(cases):
+            with self.subTest(label):
+                repo = f"demo/rehash{index}"
+                with patch.object(modelscope, "_get", side_effect=self.response):
+                    fetched = load(repo, type="model", file=file, provider="modelscope", download=download)
+                with (
+                    patch.object(modelscope, "_get", side_effect=AssertionError("unexpected network")),
+                    patch("hashlib.file_digest", side_effect=AssertionError("re-hashed a verified download")),
+                ):
+                    self.assertEqual(load(repo, type="model", file=file, provider="modelscope"), fetched)
+                # The recorded check names the published file only: a rewrite is hashed again.
+                published = fetched if file is not None else fetched / "train.jsonl"
+                os.utime(published, ns=(0, 0))
+                with patch.object(modelscope, "_get", side_effect=AssertionError("unexpected network")), \
+                        patch("hashlib.file_digest", wraps=hashlib.file_digest) as digests:
+                    self.assertEqual(load(repo, type="model", file=file, provider="modelscope"), fetched)
+                self.assertEqual(digests.call_count, 1)
+
     def test_force_refreshes_complete_snapshot(self):
         def fetch(download):
             return load("demo/shoal", type="dataset", provider="modelscope", download=download)
