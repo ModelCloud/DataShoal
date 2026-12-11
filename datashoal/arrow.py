@@ -144,7 +144,43 @@ def _arrow_values(offsets, payload, width, text, validity=None):
 _arrow_values = native_call(_arrow_values, "arrow_values")
 
 
-def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=None):
+def _row_ranges(rows):
+    """Merge sorted, distinct row indices into half-open ``(start, stop)`` ranges."""
+    ranges = []
+    for row in rows:
+        if ranges and ranges[-1][1] == row:
+            ranges[-1][1] = row + 1
+        else:
+            ranges.append([row, row + 1])
+    return [tuple(span) for span in ranges]
+
+
+def _selected_validity(read_body, offset, ranges):
+    """Return validity bits for the rows in ``ranges``, packed from bit 0 in selection order."""
+    if len(ranges) == 1 and ranges[0][0] == 0:
+        return read_body(offset, (ranges[0][1] + 7) // 8)
+    bits = bytearray((sum(b - a for a, b in ranges) + 7) // 8)
+    position = 0
+    for a, b in ranges:
+        if a == b:
+            continue
+        first = a // 8
+        source = read_body(offset + first, (b - 1) // 8 - first + 1)
+        for i in range(a, b):
+            if source[i // 8 - first] & (1 << (i % 8)):
+                bits[position // 8] |= 1 << (position % 8)
+            position += 1
+    return bytes(bits)
+
+
+def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=None, rows=None):
+    """Validate one field's metadata and decode the selected rows.
+
+    ``rows`` holds sorted, disjoint ``(start, stop)`` ranges; without it the
+    first ``row_limit`` rows (default: all of them) are selected. Only the
+    selected values, offsets, payload bytes and validity bits are read, so a
+    sampled row costs the same whatever the record batch size.
+    """
     kind, fmt, children = field
     node = next(nodes, None)
     if node is None:
@@ -156,7 +192,12 @@ def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=N
         if nulls != count:
             raise ValueError("Invalid Arrow null field length")
         return None, count
-    used = count if row_limit is None else min(count, row_limit)
+    if rows is None:
+        rows = ((0, count if row_limit is None else min(count, row_limit)),)
+    elif any(not 0 <= a <= b <= count for a, b in rows) or any(
+        b > a for (_, b), (a, _) in zip(rows, islice(rows, 1, None))
+    ):
+        raise ValueError("Invalid Arrow offsets")
 
     def buffer_span():
         span = next(buffers, None)
@@ -178,7 +219,7 @@ def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=N
             if child_count != count:
                 raise ValueError("Arrow struct child length mismatch")
         return None, count
-    validity = read_body(valid[0], (used + 7) // 8) if decode and nulls else None
+    validity = _selected_validity(read_body, valid[0], rows) if decode and nulls else None
     data = buffer_span()
     values = None
     if kind == 2:
@@ -187,7 +228,11 @@ def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=N
         if data[1] < width * count:
             raise ValueError("Invalid Arrow integer buffer")
         if decode:
-            values = [v for (v,) in struct.iter_unpack(fmt, read_body(data[0], width * used))]
+            parts = [
+                [v for (v,) in struct.iter_unpack(fmt, read_body(data[0] + width * a, width * (b - a)))]
+                for a, b in rows
+            ]
+            values = parts[0] if len(parts) == 1 else [v for part in parts for v in part]
     elif kind == 3:
         if data[1] < struct.calcsize("<" + fmt) * count:
             raise ValueError("Invalid Arrow floating-point buffer")
@@ -198,29 +243,55 @@ def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=N
         width = 8 if kind in (19, 20, 21) else 4
         if data[1] < width * (count + 1):
             raise ValueError("Invalid Arrow offset buffer")
+        ofmt = "<q" if width == 8 else "<i"
+        spans = []
         if decode:
-            offsets = read_body(data[0], width * (used + 1))
-        if decode and used < count:
-            last = struct.unpack_from("<q" if width == 8 else "<i", offsets, used * width)[0]
-            if last < 0:
-                raise ValueError("Invalid Arrow offsets")
-        else:
-            last = None
+            for a, b in rows:
+                raw = read_body(data[0] + width * a, width * (b - a + 1))
+                first, last = struct.unpack_from(ofmt, raw)[0], struct.unpack_from(ofmt, raw, width * (b - a))[0]
+                # Selected ranges must map to ordered, disjoint child spans.
+                if first < 0 or first > last or (spans and first < spans[-1][2]):
+                    raise ValueError("Invalid Arrow offsets")
+                spans.append((raw, first, last))
         if kind in (12, 21):
             (child,) = children
-            payload, limit = _array(child, nodes, buffers, body_length, read_body, decode, row_limit=last)
+            prefix = len(rows) == 1 and rows[0][0] == 0
+            if not decode:
+                child_rows = None
+            elif prefix:
+                # Like a string prefix, a list prefix keeps its own offsets.
+                child_rows = ((0, spans[0][2]),)
+            else:
+                child_rows = tuple((first, last) for _, first, last in spans)
+            payload, limit = _array(child, nodes, buffers, body_length, read_body, decode, rows=child_rows)
             if decode:
-                values = [payload[a:b] for a, b in _offset_pairs(offsets, width, limit)]
+                parts = []
+                position = 0
+                for raw, first, last in spans:
+                    shift = 0 if prefix else position - first
+                    parts.append([payload[a + shift : b + shift] for a, b in _offset_pairs(raw, width, limit)])
+                    position += last - first
+                values = parts[0] if len(parts) == 1 else [v for part in parts for v in part]
         else:
             offset, length = buffer_span()
             if decode:
-                if last is not None and last > length:
+                if any(last > length for _, _, last in spans):
                     raise ValueError("Invalid Arrow offsets")
-                payload = read_body(offset, length if last is None else last)
-                values = _arrow_values(offsets, payload, width, kind in (5, 20), validity)
-                return values, count
+                if len(rows) == 1 and rows[0][0] == 0:
+                    # A prefix keeps its own offsets: the payload is read from 0.
+                    raw, _, last = spans[0]
+                    return _arrow_values(raw, read_body(offset, last), width, kind in (5, 20), validity), count
+                # Rebase the selected offsets onto one payload of the selected bytes.
+                rebased, parts, base = [0], [], 0
+                for raw, first, last in spans:
+                    shift = base - first
+                    rebased.extend(v + shift for (v,) in islice(struct.iter_unpack(ofmt, raw), 1, None))
+                    parts.append(read_body(offset + first, last - first))
+                    base += last - first
+                packed = struct.pack(f"<{len(rebased)}q", *rebased)
+                return _arrow_values(packed, b"".join(parts), 8, kind in (5, 20), validity), count
     if validity is not None:
-        for i in range(used):
+        for i in range(len(values)):
             if not validity[i // 8] & (1 << (i % 8)):
                 values[i] = None
     return values, count
@@ -279,14 +350,22 @@ def _batches(path, columns, *, wanted=None, row_limit=None, expected_identity=No
                 if row_limit is not None:
                     used = min(count, row_limit)
                     row_limit -= used
-                first = bisect_left(wanted, start) if wanted is not None else None
+                rows = None
+                if wanted is not None:
+                    # Decode only the sampled rows: selected values are yielded
+                    # in the order of ``wanted``, not by position in the batch.
+                    batch_start = start
+                    rows = _row_ranges(
+                        i - batch_start
+                        for i in wanted[bisect_left(wanted, start) : bisect_left(wanted, start + count)]
+                    )
                 start += count
-                if columns == () or (first is not None and (first == len(wanted) or wanted[first] >= start)):
+                if columns == () or rows == []:
                     stream.seek(length, 1)
                     yield used, {}
                     continue
                 body_start = stream.tell()
-                full_body = read_all and used == count
+                full_body = read_all and used == count and rows is None
                 if full_body:
                     body = memoryview(exact(stream, length))
 
@@ -311,7 +390,7 @@ def _batches(path, columns, *, wanted=None, row_limit=None, expected_identity=No
                 selected = {}
                 for name, decode, field in fields:
                     values, n = _array(
-                        field, nodes, buffers, length, read_body, decode, row_limit=used
+                        field, nodes, buffers, length, read_body, decode, row_limit=used, rows=rows
                     )
                     if n != count:
                         raise ValueError("Arrow record batch length mismatch")
@@ -367,7 +446,7 @@ def _load(path, *, columns=None):
 
 
 def _sample(paths, count, *, rng, columns=None):
-    """Sample rows in RNG order, reading bodies only for selected record batches."""
+    """Sample rows in RNG order, reading only the selected rows of the selected record batches."""
     if count < 0:
         raise ValueError("count must be nonnegative")
     if count == 0:
@@ -393,8 +472,8 @@ def _sample(paths, count, *, rng, columns=None):
                 for n, batch in batches:
                     end = start + n
                     stop = bisect_left(local, end, lo=first)
-                    for i in local[first:stop]:
-                        found[offset + i] = {name: values[i - start] for name, values in batch.items()}
+                    for k, i in enumerate(local[first:stop]):
+                        found[offset + i] = {name: values[k] for name, values in batch.items()}
                     if stop == len(local):
                         break
                     start, first = end, stop

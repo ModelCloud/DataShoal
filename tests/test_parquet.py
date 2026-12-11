@@ -448,6 +448,53 @@ def int8_stream(rows, *, columns=1, shared=False):
 
 
 
+def token_stream(rows):
+    """Return one Arrow IPC record batch with a list<int32> ``ids`` and a nullable utf8 ``text`` column.
+
+    Row r holds ``ids`` [3r, 3r + 1, 3r + 2] (empty when r % 5 == 0) and
+    ``text`` f"t{r}" (null when r % 3 == 2).
+    """
+    expected = [
+        {"ids": [] if r % 5 == 0 else [3 * r, 3 * r + 1, 3 * r + 2], "text": None if r % 3 == 2 else f"t{r}"}
+        for r in range(rows)
+    ]
+    schema = _Flatbuffer()
+    schema.table("message", [("h", 4), ("B", 1), ("ref", "schema"), ("q", 0)])
+    schema.table("schema", [("h", 0), ("ref", "fields")])
+    schema.vector("fields", 2, refs=["ids", "text"])
+    schema.table("ids", [("ref", "ids_name"), ("B", 1), ("B", 12), None, None, ("ref", "ids_children")])
+    schema.table("text", [("ref", "text_name"), ("B", 1), ("B", 5), None, None, ("ref", "leaf")])
+    schema.vector("ids_children", 1, refs=["item"])
+    schema.table("item", [("ref", "item_name"), ("B", 1), ("B", 2), ("ref", "int"), None, ("ref", "leaf")])
+    schema.table("int", [("i", 32), ("B", 1)])
+    schema.vector("leaf", 0)
+    for label, name in (("ids_name", b"ids"), ("text_name", b"text"), ("item_name", b"item")):
+        schema.vector(label, len(name), name + b"\0")
+
+    offsets, items, text_offsets, payload, valid = [0], [], [0], bytearray(), bytearray((rows + 7) // 8)
+    for r, row in enumerate(expected):
+        items.extend(row["ids"])
+        offsets.append(len(items))
+        if row["text"] is not None:
+            valid[r // 8] |= 1 << (r % 8)
+            payload.extend(row["text"].encode())
+        text_offsets.append(len(payload))
+    nulls = sum(row["text"] is None for row in expected)
+    body, spans = bytearray(), []
+    for buffer in (b"", pack(f"<{rows + 1}i", *offsets), b"", pack(f"<{len(items)}i", *items),
+                   bytes(valid), pack(f"<{rows + 1}i", *text_offsets), bytes(payload)):
+        spans.append((len(body), len(buffer)))
+        body.extend(buffer)
+        body.extend(bytes(-len(body) % 8))
+    batch = _Flatbuffer()
+    batch.table("message", [("h", 4), ("B", 3), ("ref", "batch"), ("q", len(body))])
+    batch.table("batch", [("q", rows), ("ref", "nodes"), ("ref", "buffers")])
+    nodes = pack("<qq", rows, 0) + pack("<qq", len(items), 0) + pack("<qq", rows, nulls)
+    batch.vector("nodes", 3, nodes)
+    batch.vector("buffers", len(spans), b"".join(pack("<qq", *span) for span in spans))
+    return schema.frame() + batch.frame() + bytes(body) + b"\xff\xff\xff\xff" + bytes(4), expected
+
+
 class ParquetTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -841,6 +888,54 @@ class ParquetTests(unittest.TestCase):
             actual = ArrowIPC.sample([path], 1, rng=random.Random(1))
         self.assertEqual(actual, ROWS[:1])
         self.assertEqual(calls, [None, None, [0]])
+
+    def test_arrow_sample_decodes_only_the_selected_rows_of_a_batch(self):
+        path = self.path.with_suffix(".arrow")
+        wire, expected = token_stream(20_000)
+        path.write_bytes(wire)
+        self.assertEqual(ArrowIPC.load(path).collect(), expected)
+
+        # One sampled row of a 20,000-row batch must not read or decode the
+        # whole batch body, which is up to 256 MiB per batch.
+        read = MappedReader.read
+        for name, backend in backends():
+            with backend:
+                for count, seed in ((1, 3), (5, 11)):
+                    reads = []
+
+                    def record_read(reader, size):
+                        data = read(reader, size)
+                        reads.append(len(data))
+                        return data
+
+                    with self.subTest(backend=name, count=count):
+                        with patch.object(MappedReader, "read", record_read), \
+                                patch.object(arrow, "_arrow_values", wraps=arrow._arrow_values) as decode:
+                            actual = ArrowIPC.sample([path], count, rng=random.Random(seed))
+                        self.assertEqual(actual, random.Random(seed).sample(expected, count))
+                        self.assertLess(sum(reads), 4096)
+                        decoded = sum(len(call.args[0]) // call.args[2] - 1 for call in decode.call_args_list)
+                        self.assertLessEqual(decoded, count)
+
+        # Every selection pattern, including adjacent rows, both batch edges
+        # and null strings, matches the rows streamed in order.
+        small = self.path.with_name("small.arrow")
+        wire, expected = token_stream(37)
+        small.write_bytes(wire)
+        for name, backend in backends():
+            with backend:
+                for count in (1, 2, 7, 36, 37):
+                    for seed in range(6):
+                        with self.subTest(backend=name, count=count, seed=seed):
+                            self.assertEqual(
+                                ArrowIPC.sample([small, small], count, rng=random.Random(seed),
+                                                columns=["text", "ids"]),
+                                random.Random(seed).sample(expected * 2, count),
+                            )
+                            self.assertEqual(
+                                ArrowIPC.sample([small], count, rng=random.Random(seed), columns=["ids"]),
+                                [{"ids": row["ids"]} for row in random.Random(seed).sample(expected, count)],
+                            )
 
     def test_arrow_prefix_reads_only_required_offsets_and_payload(self):
         path = self.path.with_suffix(".arrow")
