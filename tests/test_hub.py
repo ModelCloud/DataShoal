@@ -134,7 +134,8 @@ class HubTests(unittest.TestCase):
         source = Path(self.home) / "weights.bin"
         source.write_bytes(b"x")
         for value in ("1", "on", "YES", "true"):
-            with self.subTest(value=value), patch.dict(os.environ, {"TRANSFORMERS_OFFLINE": value, "HF_TOKEN": "t"}), \
+            with self.subTest(value=value), patch.dict(os.environ, {"TRANSFORMERS_OFFLINE": value, "HF_TOKEN": "t",
+                                                                     "MODELSCOPE_CACHE": str(Path(self.home) / "modelscope")}), \
                     patch.object(hub._OPENER, "open", side_effect=AssertionError("unexpected network")), \
                     patch("datashoal.modelscope.urlopen", side_effect=AssertionError("unexpected network")):
                 with self.assertRaises(FileNotFoundError):
