@@ -58,9 +58,13 @@ def _offline(local_only):
     return local_only or os.getenv("HF_HUB_OFFLINE", "").upper() in {"1", "YES", "TRUE", "ON"}
 
 
+def _read_token(token):
+    return None if token is False else token or os.getenv("HF_TOKEN")
+
+
 def _open(url, token):
     request = Request(url)
-    token = token or os.getenv("HF_TOKEN")
+    token = _read_token(token)
     if token:
         # Redirects to storage/CDN origins carry their own signed URLs.
         request.add_unredirected_header("Authorization", f"Bearer {token}")
