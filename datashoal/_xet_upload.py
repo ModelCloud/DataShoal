@@ -6,6 +6,7 @@ import hashlib
 import json
 import struct
 from collections import OrderedDict
+from operator import index
 
 from ._blake3 import keyed
 from ._gear import TABLE
@@ -92,6 +93,12 @@ def _chunks(reader):
 
 
 def _boundary(data, start):
+    # Like native chunk_boundary, scan immutable bytes from a start inside them or at their end.
+    if not isinstance(data, bytes):
+        raise TypeError(f"chunk_boundary() argument 1 must be bytes, not {type(data).__name__}")
+    start = index(start)
+    if not 0 <= start <= len(data):
+        raise ValueError("Invalid chunk start")
     end = min(start + 131072, len(data))
     state = 0
     for i in range(start + 8192 - 64, end):

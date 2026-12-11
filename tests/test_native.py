@@ -271,6 +271,67 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(oracles.compact_fields(compact), _native.compact_fields(compact))
         self.assertEqual(_compact.fields(io.BytesIO(compact)), _native.compact_fields(compact)[0])
 
+    def test_xet_oracles_enforce_native_argument_limits(self):
+        import datashoal._xet_upload
+        import datashoal.xet  # noqa: F401
+        from datashoal._jit import oracles
+
+        def outcome(fn):
+            try:
+                return fn()
+            except Exception as exc:
+                return type(exc)
+
+        def frame(payload):
+            # One uncompressed block in a linked-block, 64 KiB-maximum frame.
+            return (
+                bytes.fromhex("04224d18604082")
+                + ((1 << 31) | len(payload)).to_bytes(4, "little")
+                + payload
+                + bytes(4)
+            )
+
+        def checksummed(tail):
+            # 1-byte uncompressed blocks with block checksums: 9 frame bytes per
+            # output byte, so the frame outgrows its 129 KiB cap before the output does.
+            blocks = [b"\x01"] * 14675 + [b"\x02" * tail]
+            body = b"".join(((1 << 31) | len(b)).to_bytes(4, "little") + b + bytes(4) for b in blocks)
+            return bytes.fromhex("04224d18504082") + body + bytes(4), b"".join(blocks)
+
+        small, large = checksummed(2), checksummed(3)
+        data = random.Random(11).randbytes(20000)
+        cases = [
+            # Xet chunks decode to at most 128 KiB from at most 129 KiB.
+            ("lz4", frame(bytes(131072)), 131072),
+            ("lz4", frame(bytes(131073)), 131073),
+            ("lz4", small[0], len(small[1])),
+            ("lz4", large[0], len(large[1])),
+            ("lz4", frame(b"a"), -1),
+            ("lz4", bytearray(frame(b"a")), 1),
+            # A chunk starts inside the buffer or at its end, never before or past it.
+            ("chunk_boundary", data, 0),
+            ("chunk_boundary", data, len(data)),
+            ("chunk_boundary", data, len(data) + 1),
+            ("chunk_boundary", data, -1),
+            ("chunk_boundary", data, -5000),
+            ("chunk_boundary", bytearray(data), 0),
+            ("blake3_keyed", data, bytes(32)),
+            ("blake3_keyed", data, bytes(31)),
+            ("blake3_keyed", data, bytes(33)),
+            ("blake3_keyed", bytearray(data), bytes(32)),
+            ("blake3_keyed", data, bytearray(32)),
+        ]
+        for name, *args in cases:
+            with self.subTest(name=name, args=[a if isinstance(a, int) else len(a) for a in args]):
+                fast = outcome(lambda: getattr(_native, name)(*args))
+                self.assertEqual(outcome(lambda: getattr(oracles, name)(*args)), fast)
+        # The comparisons above must not pass vacuously at the size limit.
+        self.assertEqual(_native.lz4(frame(bytes(131072)), 131072), bytes(131072))
+        self.assertIs(outcome(lambda: _native.lz4(frame(bytes(131073)), 131073)), ValueError)
+        self.assertEqual((len(small[0]), len(large[0])), (132096, 132097))
+        self.assertEqual(_native.lz4(small[0], len(small[1])), small[1])
+        self.assertIs(outcome(lambda: _native.lz4(large[0], len(large[1]))), ValueError)
+
     def test_blake3_lane_boundaries(self):
         data = random.Random(5).randbytes(70000)
         key = bytes(range(32))

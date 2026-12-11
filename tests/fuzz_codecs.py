@@ -127,6 +127,31 @@ def check_case(rng, root, native, pool):
     with python_oracles():
         assert fast == outcome(lambda: _lz4(damaged_frame, len(payload)))
 
+    # Both Xet entry points and their oracles share the chunk and start bounds.
+    from datashoal._xet_upload import _boundary
+
+    size = rng.choice([131072, 131073, rng.randrange(131075)])
+    payload = rng.randbytes(size)
+    frame = bytes.fromhex("04224d18604082") + ((1 << 31) | size).to_bytes(4, "little") + payload + bytes(4)
+    # One-byte blocks with block checksums take 9 frame bytes each: 14676 fit
+    # the 132096-byte frame cap and 14677 exceed it.
+    blocks = rng.choice([14676, 14677, rng.randrange(14600, 14700)])
+    checksummed = bytes.fromhex("04224d18504082") + b"\x01\x00\x00\x80\x07\x00\x00\x00\x00" * blocks + bytes(4)
+    for frame, size, want in ((frame, size, payload), (checksummed, blocks, b"\x07" * blocks)):
+        fast = outcome(lambda: native.lz4(frame, size))
+        assert fast == ((True, want) if size <= 131072 and len(frame) <= 132096 else (False, None))
+        with python_oracles():
+            assert fast == outcome(lambda: _lz4(frame, size)), (size, len(frame))
+    data = rng.randbytes(rng.randrange(20000))
+    start = rng.randrange(-3, len(data) + 4)
+    fast = outcome(lambda: native.chunk_boundary(data, start))
+    with python_oracles():
+        assert fast == outcome(lambda: _boundary(data, start)), (len(data), start)
+    key = rng.randbytes(rng.choice([31, 32, 32, 33]))
+    fast = outcome(lambda: native.blake3_keyed(data, key))
+    with python_oracles():
+        assert fast == outcome(lambda: _jit.oracles.blake3_keyed(data, key)), len(key)
+
     path = root / "weights.safetensors"
     limits = st.TensorLimits(
         max_header_bytes=2048,
