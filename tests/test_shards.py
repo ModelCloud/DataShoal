@@ -75,6 +75,43 @@ class ShardTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 list(load(path, type="dataset"))
 
+    def test_json_whitespace_padding_is_skipped_in_blocks(self):
+        # A character loop took 3-5 s (12-40x the time to gunzip the shard)
+        # for 50-100 MB of padding that gzip packs into 48-100 KB.
+        padding = 50_000_000
+        cases = {
+            "leading": b" " * padding + b'{"id":1}\n',
+            "leading newlines": b"\n" * padding + b'{"id":1}\n',
+            "leading array": b" " * padding + b'[{"id":1}]',
+            "between rows": b'[{"id":0},' + b"\r\n\t " * (padding // 2) + b'{"id":1}' + b" " * 17 + b"]",
+        }
+        path = self.root / "rows.json.gz"
+        for name, data in cases.items():
+            with self.subTest(name):
+                wire = gzip.compress(data, 1)
+                path.write_bytes(wire)
+                started = time.perf_counter()
+                gzip.decompress(wire)
+                inflate = time.perf_counter() - started
+                expected = [{"id": 0}, {"id": 1}] if name == "between rows" else [{"id": 1}]
+                started = time.perf_counter()
+                self.assertEqual(load(path, type="dataset").collect(), expected)
+                self.assertLess(time.perf_counter() - started, 4 * inflate + 0.25)
+
+    def test_json_rows_after_leading_whitespace_keep_lines_and_block_boundaries(self):
+        path = self.root / "rows.json"
+        rows = [{"id": i, "text": "海" * 3000} for i in range(60)]
+        body = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        path.write_text(" \n\t\n" + body + "{bad\n", encoding="utf-8")
+        dataset = load(path, type="dataset")
+        self.assertEqual(dataset.take(60), rows)
+        with self.assertRaisesRegex(ValueError, r"rows\.json:63: "):
+            dataset.collect()
+        path.write_text("\n" * 70000 + "[\n" + " " * 70000 + json.dumps(rows[0]) + "\n]", encoding="utf-8")
+        self.assertEqual(load(path, type="dataset").collect(), rows[:1])
+        path.write_text(" \n" * 3, encoding="utf-8")
+        self.assertEqual(load(path, type="dataset").collect(), [])
+
     def test_json_array_stops_reading_at_definite_syntax_error(self):
         path = self.root / "rows.json"
         for bad_row, message in (

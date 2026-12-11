@@ -142,6 +142,27 @@ def _incomplete_json(error):
 
 
 _JSON_MARKS = pcre.compile(rb'["{}\\]')
+_JSON_SPACE = " \t\n\r"
+
+
+def _skip_json_space(stream):
+    """Return the first text block that starts with JSON content, and the newlines skipped before it."""
+    newlines = 0
+    while block := stream.read(65536):
+        if content := block.lstrip(_JSON_SPACE):
+            return content, newlines + block.count("\n", 0, len(block) - len(content))
+        newlines += block.count("\n")
+    return "", newlines
+
+
+def _skip_space_at(text, pos):
+    """Return the first non-whitespace offset, copying at most twice the whitespace run."""
+    window = 64
+    while pos < len(text) and text[pos] in _JSON_SPACE:
+        part = text[pos:pos + window]
+        pos += len(part) - len(part.lstrip(_JSON_SPACE))
+        window = min(window * 2, 65536)
+    return pos
 
 
 class _ObjectEnd:
@@ -189,17 +210,26 @@ def _resume_pipe_row(stream, tail):
     return "".join(pieces)
 
 
-def _array_rows(stream, path):
-    """Read a top-level JSON array one object at a time, after the opening bracket."""
+def _array_rows(stream, path, buf=""):
+    """Read a top-level JSON array one object at a time, after the opening bracket.
+
+    ``buf`` holds text already read past the bracket.
+    """
     decoder = json.JSONDecoder()
-    buf = ""
     pos = 0
 
     def peek():
         nonlocal buf, pos
         while True:
-            while pos < len(buf) and buf[pos] in " \r\t\n":
+            # Step over the usual short separators directly, then skip long
+            # padding in growing slices: a character loop over 50 MB of
+            # decompressed whitespace takes seconds.
+            start = pos
+            while pos < len(buf) and buf[pos] in _JSON_SPACE:
                 pos += 1
+                if pos - start == 16:
+                    pos = _skip_space_at(buf, pos)
+                    break
             if pos < len(buf):
                 return buf[pos]
             buf = stream.read(65536)
@@ -391,17 +421,18 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
         lines = stream
         first_line = 1
         if kind == ".json":
-            for char in iter(lambda: stream.read(1), ""):
-                if char not in " \t\n\r":
-                    break
-                if char == "\n":
-                    first_line += 1
-            else:
+            head, skipped = _skip_json_space(stream)
+            if not head:
                 return
-            if char == "[":
-                yield from _array_rows(stream, path)
+            first_line += skipped
+            if head[0] == "[":
+                yield from _array_rows(stream, path, head[1:])
                 return
-            lines = chain((char + stream.readline(),), stream)
+            if not head.endswith("\n"):
+                # Complete the line the block ends in, without waiting for
+                # the next row from a pipe.
+                head += stream.readline()
+            lines = chain(io.StringIO(head, newline="\n"), stream)
         if kind == ".csv":
             from ._csv_shard import read_rows
 
