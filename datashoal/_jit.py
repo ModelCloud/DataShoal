@@ -48,6 +48,31 @@ def _compiler_identity(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _build_args(include, build, source, out, target):
+    """Return compiler arguments targeting the running interpreter's ABI."""
+    if os.name == "nt":
+        args = ["/nologo", "/LD", "/MD", "/O2", "/std:c11"]
+        # Windows installs one pyconfig.h for the default and free-threaded builds,
+        # leaving the free-threaded ABI and its import library to the extension build.
+        if sysconfig.get_config_var("Py_GIL_DISABLED"):
+            args.append("/DPy_GIL_DISABLED=1")
+        return [
+            *args,
+            "/I" + include,
+            "/I" + str(build),
+            str(source),
+            "/link",
+            "/OUT:" + str(out),
+            "/LIBPATH:" + str(Path(sys.base_prefix) / "libs"),
+        ]
+    args = ["-std=c11", "-O3", "-fPIC", "-shared", "-I" + include, "-I" + str(build), str(source), "-o", str(out)]
+    if sys.platform == "darwin":
+        args.extend(["-undefined", "dynamic_lookup", "-arch", platform.machine()])
+        if target:
+            args.append("-mmacosx-version-min=" + target)
+    return args
+
+
 def _compile_or_load():
     if sys.implementation.name != "cpython":
         raise RuntimeError("the C11 accelerator requires CPython")
@@ -99,36 +124,7 @@ def _compile_or_load():
                 with tempfile.TemporaryDirectory(dir=directory) as tmp:
                     out = Path(tmp) / library.name
                     (Path(tmp) / "gear.h").write_text(gear, encoding="ascii")
-                    if os.name == "nt":
-                        args = [
-                            "/nologo",
-                            "/LD",
-                            "/MD",
-                            "/O2",
-                            "/std:c11",
-                            "/I" + include,
-                            "/I" + tmp,
-                            str(sources / "codec.c"),
-                            "/link",
-                            "/OUT:" + str(out),
-                            "/LIBPATH:" + str(Path(sys.base_prefix) / "libs"),
-                        ]
-                    else:
-                        args = [
-                            "-std=c11",
-                            "-O3",
-                            "-fPIC",
-                            "-shared",
-                            "-I" + include,
-                            "-I" + tmp,
-                            str(sources / "codec.c"),
-                            "-o",
-                            str(out),
-                        ]
-                        if sys.platform == "darwin":
-                            args.extend(["-undefined", "dynamic_lookup", "-arch", platform.machine()])
-                            if target:
-                                args.append("-mmacosx-version-min=" + target)
+                    args = _build_args(include, tmp, sources / "codec.c", out, target)
                     result = subprocess.run(
                         [*compiler, *args], cwd=tmp, capture_output=True, text=True, errors="replace"
                     )
