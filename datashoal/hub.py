@@ -235,11 +235,17 @@ def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=Fa
                 prefix = "datasets/" if kind == "dataset" else ""
                 url = f"{_HUB}/{prefix}{quote(repo)}/resolve/{commit}/{quote(filename)}"
                 def git_chunks():
+                    # Read at most one byte past the declared size so an oversized
+                    # response is rejected before it can fill the disk.
+                    remaining = size + 1
                     with _open(url, token) as response:
-                        while chunk := response.read(1024 * 1024):
+                        while remaining and (chunk := response.read(min(remaining, 1024 * 1024))):
+                            remaining -= len(chunk)
                             yield chunk
                 chunks = git_chunks()
             for chunk in chunks:
+                if len(chunk) > size - tmp.tell():
+                    raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
                 tmp.write(chunk)
                 checksum.update(chunk)
             if tmp.tell() != size or checksum.hexdigest() != digest:
@@ -294,6 +300,8 @@ def _artifact(repo, kind, filename, revision, token, allow_download, *, force=Fa
         tree = {}
         for item in info["siblings"]:
             path = _relative(item["rfilename"])
+            if type(item["size"]) is not int or item["size"] < 0:
+                raise ValueError(f"Invalid file size in Hub metadata for {path}")
             entry = {"blob_id": item["blobId"], "size": item["size"]}
             if item.get("lfs"):
                 entry.update(lfs_sha256=item["lfs"]["sha256"], lfs_size=item["size"])

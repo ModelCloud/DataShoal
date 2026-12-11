@@ -159,6 +159,45 @@ class HubTests(unittest.TestCase):
         with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")):
             self.assertEqual(fetch(), snapshot)
 
+    def test_git_download_stops_at_declared_size(self):
+        data = b"{}"
+        blob_id = hashlib.sha1(b"blob 2\0" + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "blobId": blob_id, "size": len(data)},
+        ]}).encode()
+
+        class Endless:
+            # A server that keeps streaming past the declared size.
+            served = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, count=-1):
+                if count < 0 or self.served >= 64 << 20:
+                    raise AssertionError("unbounded read of the blob response")
+                self.served += count
+                return b"x" * count
+
+        body = Endless()
+        with patch("datashoal.hub._open", side_effect=[Response(listing), body]), \
+                self.assertRaisesRegex(ValueError, "do not match"):
+            load("demo/model", type="model", file="config.json", download=True)
+        self.assertLessEqual(body.served, len(data) + 1)
+        self.assertEqual(list((Path(self.home) / "hub/models--demo--model/blobs").iterdir()), [])
+
+    def test_hub_listing_rejects_invalid_sizes(self):
+        for size in (-1, True, 1.5, "2", None):
+            listing = json.dumps({"sha": COMMIT, "siblings": [
+                {"rfilename": "config.json", "blobId": "b" * 40, "size": size},
+            ]}).encode()
+            with self.subTest(size=size), patch("datashoal.hub._open", side_effect=[Response(listing)]), \
+                    self.assertRaisesRegex(ValueError, "Invalid file size"):
+                load("demo/model", type="model", file="config.json", download=True)
+
     def test_unrelated_symlink_error_is_propagated(self):
         data = b"{}"
         blob_id = hashlib.sha1(b"blob 2\0" + data).hexdigest()
