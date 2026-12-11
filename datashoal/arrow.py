@@ -91,8 +91,9 @@ def _offset_pairs(data, width, limit):
     return zip(offsets, islice(offsets, 1, None))
 
 
-def _arrow_values(offsets, payload, width, text):
-    for buffer in (offsets, payload):
+def _arrow_values(offsets, payload, width, text, validity=None):
+    buffers = (offsets, payload) if validity is None else (offsets, payload, validity)
+    for buffer in buffers:
         if type(buffer) is not bytes and (
             type(buffer) is not memoryview or type(buffer.obj) is not bytes or not buffer.c_contiguous
         ):
@@ -101,8 +102,21 @@ def _arrow_values(offsets, payload, width, text):
     payload = memoryview(payload).cast("B")
     if width not in (4, 8) or len(offsets) < width or len(offsets) % width or max(len(offsets), len(payload)) > 256 << 20:
         raise ValueError("Invalid Arrow offset buffer")
-    pairs = _offset_pairs(offsets, width, len(payload))
-    return [bytes(payload[a:b]).decode() if text else bytes(payload[a:b]) for a, b in pairs]
+    if validity is None:
+        pairs = _offset_pairs(offsets, width, len(payload))
+        return [bytes(payload[a:b]).decode() if text else bytes(payload[a:b]) for a, b in pairs]
+    count = len(offsets) // width - 1
+    validity = memoryview(validity).cast("B")
+    if len(validity) < (count + 7) // 8:
+        raise ValueError("Missing Arrow validity bits")
+    values = []
+    for i, (a, b) in enumerate(_offset_pairs(offsets, width, len(payload))):
+        if not validity[i // 8] & (1 << (i % 8)):
+            values.append(None)
+        else:
+            value = bytes(payload[a:b])
+            values.append(value.decode() if text else value)
+    return values
 
 
 _arrow_values = accelerate(_arrow_values, "arrow_values")
@@ -147,7 +161,8 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
         else:
             payload = buffer_span()
             if decode:
-                values = _arrow_values(read_body(*data), read_body(*payload), width, kind in (5, 20))
+                values = _arrow_values(read_body(*data), read_body(*payload), width, kind in (5, 20), validity)
+                return values, count
     if validity is not None:
         for i in range(count):
             if not validity[i // 8] & (1 << (i % 8)):
