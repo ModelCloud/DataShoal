@@ -59,6 +59,54 @@ class HubTests(unittest.TestCase):
             path = hf_compat.hf_hub_download("demo/test", "config.json", local_files_only=False, token=False)
         self.assertEqual(Path(path).read_bytes(), data)
 
+    def test_token_true_sends_the_configured_hub_token(self):
+        # HF semantics: token=True means "use the configured token", never the literal string.
+        data = b"fixture"
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "size": len(data), "blobId": blob},
+        ]}).encode()
+        sent = []
+
+        def response(request, **kwargs):
+            sent.append(request.get_header("Authorization"))
+            return Response(listing if "/api/" in request.full_url else data)
+
+        with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), patch.object(hub, "urlopen", side_effect=response):
+            path = hf_compat.hf_hub_download("demo/test", "config.json", local_files_only=False, token=True)
+        self.assertEqual(Path(path).read_bytes(), data)
+        self.assertEqual(sent, ["Bearer fixture-token"] * 2)
+
+        with patch.object(hub, "urlopen", side_effect=AssertionError("unexpected network")):
+            with self.assertRaisesRegex(ValueError, "HF_TOKEN"):
+                hf_compat.hf_hub_download("demo/other", "config.json", local_files_only=False, token=True)
+            for token in (1, b"fixture-token"):
+                with self.subTest(token=token), self.assertRaises(TypeError):
+                    hf_compat.hf_hub_download("demo/other", "config.json", local_files_only=False, token=token)
+
+    def test_upload_token_follows_hub_token_semantics(self):
+        from datashoal import upload
+
+        source = Path(self.home) / "weights.bin"
+        source.write_bytes(b"x")
+        with patch.object(hub, "_info", side_effect=AssertionError("unexpected network")):
+            # token=False is an explicit anonymous request even when HF_TOKEN is set.
+            with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), \
+                    self.assertRaisesRegex(ValueError, "write token"):
+                upload(source, "demo/test", type="model", token=False)
+            with self.assertRaisesRegex(ValueError, "HF_TOKEN"):
+                upload(source, "demo/test", type="model", token=True)
+        sent = []
+
+        def info(repo, revision, token, **kwargs):
+            sent.append(token)
+            raise RuntimeError("stop after authentication")
+
+        with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), patch.object(hub, "_info", side_effect=info), \
+                self.assertRaisesRegex(RuntimeError, "stop after"):
+            upload(source, "demo/test", type="model", token=True)
+        self.assertEqual(sent, ["fixture-token"])
+
     def test_download_and_force_refresh_without_symlinks(self):
         data = b"checkpoint metadata"
         name = "nested/config.json"
