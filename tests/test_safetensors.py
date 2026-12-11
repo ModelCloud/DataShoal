@@ -378,6 +378,54 @@ class SafeTensorsTests(unittest.TestCase):
             hf_compat.safe_open(self.path, framework="np")
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_single_tensor_reads_map_tensors_larger_than_the_default_window(self):
+        import torch
+
+        from datashoal import hf_compat, torch_ranges
+
+        # A sparse shard whose one weight exceeds the default 256 MiB grouping
+        # window, like a large model's embedding. safetensors.safe_open returns
+        # it as a view; a single-tensor CPU read must not become a budgeted copy.
+        page = mmap.ALLOCATIONGRANULARITY
+        rows, width = torch_ranges.DEFAULT_WINDOW_BYTES // page + 2, page
+        nbytes = rows * width
+        header, total = st.wire.encode_header([("embed", "U8", (rows, width), nbytes)])
+        with open(self.path, "wb") as file:
+            file.write(len(header).to_bytes(8, "little") + header + b"\x11")
+            file.seek(8 + len(header) + total - 1)
+            file.write(b"\x22")
+        data_start = 8 + len(header)
+        tight = st.TensorLimits(max_materialized_bytes=1 << 20)
+
+        def check(value, first):
+            self.assertEqual(value.dtype, torch.uint8)
+            self.assertEqual((value[0, 0].item(), value[-1, -1].item()), (first, 0x22))
+            mapped = torch_ranges.mapped_bytes(self.path)
+            if mapped >= 0:
+                self.assertGreaterEqual(mapped, value.numel())
+            # A private view: writes never reach the checkpoint.
+            value[-1, -1] = 0x33
+            with open(self.path, "rb") as file:
+                file.seek(data_start + nbytes - 1)
+                self.assertEqual(file.read(1), b"\x22")
+
+        with hf_compat.safe_open(self.path, framework="pt", limits=tight) as handle:
+            value = handle.get_tensor("embed")
+            self.assertEqual(tuple(value.shape), (rows, width))
+            check(value, 0x11)
+            del value
+            value = handle.get_slice("embed")[1:]
+            self.assertEqual(tuple(value.shape), (rows - 1, width))
+            check(value, 0)
+            del value
+        value = st.index(self.path, limits=tight)["embed"].load()
+        check(value, 0x11)
+        del value
+        # Owning copies remain subject to the copy budget.
+        with self.assertRaisesRegex(ValueError, "max_materialized_bytes"):
+            next(st.index(self.path, limits=tight).load(zero_copy=False))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_index_tensor_limit_applies_per_shard(self):
         import torch
 

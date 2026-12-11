@@ -488,8 +488,15 @@ def _load_one(
             ref.layout,
         )
     zero_copy = ref.wire.nbytes >= SMALL_TENSOR_BYTES
+    window_bytes = DEFAULT_WINDOW_BYTES
+    if zero_copy and torch.device(device).type == "cpu":
+        # The window bounds how many adjacent tensors share one mapping. A
+        # single CPU view needs exactly its own pages; a smaller window would
+        # turn it into a streamed, budgeted copy.
+        window_bytes = max(window_bytes, ref.wire.end - (ref.wire.begin - ref.wire.begin % _PAGE))
     for _ref, tensor in _load_refs(
-        [ref], device=device, granularity="tensor", zero_copy=zero_copy, limits=limits
+        [ref], device=device, granularity="tensor", zero_copy=zero_copy, window_bytes=window_bytes,
+        limits=limits,
     ):
         return tensor
     raise AssertionError("unreachable")
