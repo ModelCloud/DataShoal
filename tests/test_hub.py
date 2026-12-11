@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+import errno
 import hashlib
 import io
 import json
@@ -11,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from datashoal import DownloadConfig, hf_compat, load
+from datashoal import DownloadConfig, hf_compat, hub, load
 
 COMMIT = "a" * 40
 
@@ -42,6 +43,83 @@ class HubTests(unittest.TestCase):
                 load("demo/fish", type="dataset", file="data/train.csv", revision=COMMIT, download=True).collect(),
                 rows.collect(),
             )
+
+    def test_download_and_force_refresh_without_symlinks(self):
+        data = b"checkpoint metadata"
+        name = "nested/config.json"
+        blob_id = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": name, "blobId": blob_id, "size": len(data)},
+        ]}).encode()
+
+        def server(url, token):
+            return Response(listing if "/api/" in url else data)
+
+        def fetch(download=False):
+            return load("demo/model", type="model", file=name, download=download)
+
+        with patch("datashoal.hub._open", side_effect=server), patch.object(
+            Path, "symlink_to", side_effect=PermissionError(errno.EPERM, "symlinks unavailable"),
+        ):
+            path = fetch(True)
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(path.read_bytes(), data)
+            previous = b"x" * len(data)
+            path.write_bytes(previous)
+            replacing, release = Event(), Event()
+            replace = hub._replace
+
+            def monitor(source, destination):
+                if destination == path:
+                    self.assertEqual(source.read_bytes(), data)
+                    replacing.set()
+                    self.assertTrue(release.wait(timeout=5))
+                replace(source, destination)
+
+            with patch.object(hub, "_replace", side_effect=monitor), ThreadPoolExecutor(1) as pool:
+                refresh = pool.submit(fetch, DownloadConfig(force=True))
+                try:
+                    self.assertTrue(replacing.wait(timeout=5))
+                    self.assertEqual(fetch().read_bytes(), previous)
+                finally:
+                    release.set()
+                self.assertEqual(refresh.result(timeout=5), path)
+            self.assertEqual(path.read_bytes(), data)
+
+        with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")):
+            self.assertEqual(fetch(), path)
+            self.assertEqual(load("demo/model", type="model"), path.parent.parent)
+
+    def test_snapshot_copy_rejects_a_corrupt_cached_blob(self):
+        data = b"{}"
+        blob_id = hashlib.sha1(b"blob 2\0" + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "blobId": blob_id, "size": len(data)},
+        ]}).encode()
+        repo = Path(self.home) / "hub/models--demo--model"
+        blob = repo / "blobs" / blob_id
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(b"[]")
+        with patch("datashoal.hub._open", return_value=Response(listing)) as request, patch.object(
+            Path, "symlink_to", side_effect=OSError(errno.ENOTSUP, "symlinks unavailable"),
+        ), self.assertRaisesRegex(ValueError, "Cached bytes do not match"):
+            load("demo/model", type="model", file="config.json", download=True)
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(list((repo / "snapshots" / COMMIT).iterdir()), [])
+        self.assertFalse((repo / "refs" / "main").exists())
+
+    def test_unrelated_symlink_error_is_propagated(self):
+        data = b"{}"
+        blob_id = hashlib.sha1(b"blob 2\0" + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "blobId": blob_id, "size": len(data)},
+        ]}).encode()
+        failure = OSError(errno.ENOSPC, "disk full")
+        with patch("datashoal.hub._open", side_effect=[Response(listing), Response(data)]), patch.object(
+            Path, "symlink_to", side_effect=failure,
+        ), self.assertRaises(OSError) as exc:
+            load("demo/model", type="model", file="config.json", download=True)
+        self.assertIs(exc.exception, failure)
 
     def test_force_refresh_and_offline_read_during_transfer(self):
         data = b"checkpoint"

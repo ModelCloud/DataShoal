@@ -2,6 +2,7 @@
 
 """Hugging Face dataset files and split rows, using the shared HF caches."""
 
+import errno
 import hashlib
 import json
 import os
@@ -139,25 +140,73 @@ def _save_ref(root, revision, commit):
         _write(root / "refs" / revision, commit.encode("ascii"))
 
 
+def _blob_checksum(size, lfs):
+    if lfs:
+        return hashlib.sha256()
+    return hashlib.sha1(f"blob {size}\0".encode(), usedforsecurity=False)
+
+
+def _try_symlink(path, target):
+    try:
+        path.symlink_to(target)
+    except (NotImplementedError, PermissionError):
+        return False
+    except OSError as error:
+        if (error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+                and getattr(error, "winerror", None) not in (50, 1314)):
+            raise
+        return False
+    return True
+
+
+def _publish_snapshot(snapshot, blob, size, lfs, *, force):
+    target = os.path.relpath(blob, snapshot.parent)
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if _try_symlink(snapshot, target):
+            return
+    except FileExistsError:
+        if force and not (snapshot.is_file() and snapshot.samefile(blob)):
+            with TemporaryDirectory(dir=snapshot.parent) as tmp:
+                link = Path(tmp) / "link"
+                if _try_symlink(link, target):
+                    _replace(link, snapshot)
+                    return
+        else:
+            if not snapshot.is_file() or snapshot.stat().st_size != size:
+                raise ValueError(f"Conflicting cache entry at {snapshot}")
+            return
+
+    checksum = _blob_checksum(size, lfs)
+    with blob.open("rb") as source, _atomic(snapshot) as output:
+        remaining = size
+        while remaining and (chunk := source.read(min(remaining, 1 << 20))):
+            output.write(chunk)
+            checksum.update(chunk)
+            remaining -= len(chunk)
+        if remaining or source.read(1) or checksum.hexdigest() != blob.name:
+            raise ValueError(f"Cached bytes do not match {blob}")
+
+
 def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=False):
     snapshot = root / "snapshots" / commit / filename
     size = entry["size"]
     if not force and snapshot.is_file() and snapshot.stat().st_size == size:
         return snapshot
     digest = entry.get("lfs_sha256") or entry["blob_id"]
-    if not pcre.fullmatch(r"[0-9a-f]{64}" if "lfs_sha256" in entry else r"[0-9a-f]{40}", digest):
+    lfs = "lfs_sha256" in entry
+    if not pcre.fullmatch(r"[0-9a-f]{64}" if lfs else r"[0-9a-f]{40}", digest):
         raise ValueError("Invalid blob digest in Hub metadata")
     blob = root / "blobs" / digest
     if force or not blob.is_file() or blob.stat().st_size != size:
         with _atomic(blob) as tmp:
-            if "lfs_sha256" in entry:
+            checksum = _blob_checksum(size, lfs)
+            if lfs:
                 from .xet import reconstruct
                 chunks = reconstruct(repo, kind, commit, filename, size, entry.get("xet_hash"), token)
-                checksum = hashlib.sha256()
             else:
                 prefix = "datasets/" if kind == "dataset" else ""
                 url = f"{_HUB}/{prefix}{quote(repo)}/resolve/{commit}/{quote(filename)}"
-                checksum = hashlib.sha1(f"blob {size}\0".encode(), usedforsecurity=False)
                 def git_chunks():
                     with _open(url, token) as response:
                         while chunk := response.read(1024 * 1024):
@@ -168,17 +217,7 @@ def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=Fa
                 checksum.update(chunk)
             if tmp.tell() != size or checksum.hexdigest() != digest:
                 raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
-    snapshot.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        snapshot.symlink_to(os.path.relpath(blob, snapshot.parent))
-    except FileExistsError:
-        if force and not (snapshot.is_file() and snapshot.samefile(blob)):
-            with TemporaryDirectory(dir=snapshot.parent) as tmp:
-                link = Path(tmp) / "link"
-                link.symlink_to(os.path.relpath(blob, snapshot.parent))
-                os.replace(link, snapshot)
-        elif not snapshot.is_file() or snapshot.stat().st_size != size:
-            raise ValueError(f"Conflicting cache entry at {snapshot}")
+    _publish_snapshot(snapshot, blob, size, lfs, force=force)
     return snapshot
 
 
