@@ -510,6 +510,11 @@ def rss_kib(pid):
     return int(result.stdout.strip() or 0)
 
 
+def peak_kib(usage):
+    """Peak RSS from a child's rusage; macOS reports bytes and Linux KiB."""
+    return usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int)
@@ -550,13 +555,21 @@ def main():
             deadline = time.monotonic() + args.timeout
             reason = None
             try:
-                while child.poll() is None:
+                while True:
+                    # Reap the worker here: wait4 reports its peak RSS, which
+                    # also covers allocations made and freed between samples.
+                    pid, status, usage = os.wait4(child.pid, os.WNOHANG)
+                    if pid:
+                        child.returncode = os.waitstatus_to_exitcode(status)
+                        if peak_kib(usage) > args.memory_mib * 1024:
+                            reason = "exceeded RSS budget"
+                        break
                     if time.monotonic() >= deadline or rss_kib(child.pid) > args.memory_mib * 1024:
                         reason = "exceeded time or RSS budget"
                         break
                     time.sleep(0.05)
             finally:
-                if child.poll() is None:
+                if child.returncode is None:
                     child.kill()
                 child.wait()
             if reason or child.returncode:
