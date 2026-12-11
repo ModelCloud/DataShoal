@@ -2,14 +2,14 @@
 
 """``safetensors.safe_open`` spelling over DataShoal's targeted, validated mappings."""
 
-import os
+import sys
 from typing import Dict, List, Optional
 
 import torch
 
 from .safetensors import _DEFAULT_LIMITS, TensorLimits
 from .tensor_layout import layout as parse_safetensors
-from .torch_ranges import CheckpointIndex, TensorRef, _load_one
+from .torch_ranges import TensorRef, _load_one
 
 
 class _SafeTensorsSlice:
@@ -64,9 +64,9 @@ class SafeTensorsHandle:
             device = torch.device("cuda", device)
         self._device = torch.device(device)
         self._limits = _DEFAULT_LIMITS if limits is None else limits
-        self._index = CheckpointIndex([os.fspath(path)], limits=self._limits)
-
-        self._metadata = parse_safetensors(os.fspath(path), limits=self._limits).wire.metadata
+        if sys.byteorder != "little":
+            raise RuntimeError("safetensors data is little-endian; big-endian hosts are not supported.")
+        self._layout = parse_safetensors(path, limits=self._limits)
 
     def __enter__(self) -> "SafeTensorsHandle":
         return self
@@ -75,13 +75,18 @@ class SafeTensorsHandle:
         return None
 
     def keys(self) -> List[str]:
-        return list(self._index.keys())
+        return list(self._layout.wire.tensors)
 
     def metadata(self) -> Optional[Dict[str, str]]:
-        return None if self._metadata is None else dict(self._metadata)
+        metadata = self._layout.wire.metadata
+        return None if metadata is None else dict(metadata)
+
+    def _ref(self, name: str) -> TensorRef:
+        layout = self._layout
+        return TensorRef(name, layout.path, layout.wire.tensors[name], layout.identity, self._limits)
 
     def get_tensor(self, name: str) -> torch.Tensor:
-        return _load_one(self._index[name], self._device, limits=self._limits)
+        return _load_one(self._ref(name), self._device, limits=self._limits)
 
     def get_slice(self, name: str) -> _SafeTensorsSlice:
-        return _SafeTensorsSlice(self._index[name], self._device, limits=self._limits)
+        return _SafeTensorsSlice(self._ref(name), self._device, limits=self._limits)
