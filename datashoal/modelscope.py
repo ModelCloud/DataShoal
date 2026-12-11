@@ -22,6 +22,8 @@ from . import hub
 from ._file_lock import file_lock
 
 _ENDPOINT = "https://www.modelscope.cn"
+_ANY_REF = object()
+_DATASET_PAGE_SIZE = 100
 
 
 def _get(url, token):
@@ -32,48 +34,67 @@ def _get(url, token):
     return urlopen(request, timeout=90)
 
 
-def _entries(base, kind, revision, token):
-    def page(endpoint, **params):
-        query = urlencode({"Revision": revision, **params})
-        with _get(f"{base}/{endpoint}?{query}", token) as response:
-            payload = json.load(response)
-        if payload.get("Code") != 200:
-            raise ValueError(f"ModelScope listing failed: {payload.get('Message')}")
-        return payload["Data"]["Files"]
+def _listing(base, endpoint, revision, token, **params):
+    query = urlencode({"Revision": revision, **params})
+    with _get(f"{base}/{endpoint}?{query}", token) as response:
+        payload = json.load(response)
+    if payload.get("Code") != 200:
+        raise ValueError(f"ModelScope listing failed: {payload.get('Message')}")
+    return payload["Data"]
 
-    if kind == "dataset":
-        number = 1
-        while True:
-            files = page("tree", Recursive="True", PageNumber=number, PageSize=100)
-            yield from files
-            if len(files) < 100:
-                return
-            number += 1
-    else:
-        files = page("files", Recursive="True")
-        if len(files) < 3000:
-            yield from files
+
+def _dataset_pages(base, revision, token):
+    pinned = revision if pcre.fullmatch("[0-9a-f]{40}", revision) else None
+    for number in count(1):
+        page = _listing(
+            base, "tree", pinned or revision, token, Recursive="True",
+            PageNumber=number, PageSize=_DATASET_PAGE_SIZE,
+        )
+        files = page["Files"]
+        marker = (page.get("LatestCommitter") or {}).get("ShortId")
+        if marker and (not isinstance(marker, str) or not pcre.fullmatch("[0-9a-f]{4,40}", marker)):
+            raise ValueError("Invalid ModelScope inventory revision")
+        if pinned and marker and not (pinned.startswith(marker) or marker.startswith(pinned)):
+            raise ValueError("ModelScope inventory revision changed between pages")
+        complete = len(files) < _DATASET_PAGE_SIZE
+        yield files, complete
+        if complete:
             return
-        pending = [""]
-        while pending:
-            root = pending.pop()
-            children = page("files", Recursive="False", Root=root)
-            if len(children) >= 3000:
-                raise ValueError("ModelScope truncated a directory listing")
-            for item in children:
-                path = hub._relative(item["Path"])
-                if path.rpartition("/")[0] != root:
-                    raise ValueError("Invalid ModelScope directory listing")
-                if item["Type"] == "tree":
-                    pending.append(path)
-                else:
-                    yield item
+        if pinned is None:
+            if not marker:
+                raise ValueError("ModelScope dataset listing continued without a pinned revision")
+            pinned = marker
 
 
-def _inventory(base, kind, revision, token):
+def _entries(base, kind, revision, token):
+    if kind == "dataset":
+        for page, _ in _dataset_pages(base, revision, token):
+            yield from page
+        return
+    files = _listing(base, "files", revision, token, Recursive="True")["Files"]
+    if len(files) < 3000:
+        yield from files
+        return
+    pending = [""]
+    while pending:
+        root = pending.pop()
+        children = _listing(base, "files", revision, token, Recursive="False", Root=root)["Files"]
+        if len(children) >= 3000:
+            raise ValueError("ModelScope truncated a directory listing")
+        for item in children:
+            path = hub._relative(item["Path"])
+            if path.rpartition("/")[0] != root:
+                raise ValueError("Invalid ModelScope directory listing")
+            if item["Type"] == "tree":
+                pending.append(path)
+            else:
+                yield item
+
+
+def _parse_inventory(entries):
     files = {}
     seen = set()
-    for item in _entries(base, kind, revision, token):
+    for item in entries:
         path = hub._relative(item["Path"])
         if path in seen:
             raise ValueError("ModelScope returned a duplicate entry")
@@ -88,6 +109,26 @@ def _inventory(base, kind, revision, token):
             raise ValueError(f"Incomplete ModelScope integrity metadata for {path}")
         files[path] = [size, digest, commit]
     return files
+
+
+def _inventory(base, kind, revision, token):
+    return _parse_inventory(_entries(base, kind, revision, token))
+
+
+def _named_inventory(base, kind, revision, token, filename):
+    if kind != "dataset":
+        return _inventory(base, kind, revision, token), True
+    complete = False
+
+    def entries():
+        nonlocal complete
+        for page, complete in _dataset_pages(base, revision, token):
+            yield from page
+            if complete or any(item["Path"] == filename and item["Type"] == "blob" for item in page):
+                return
+
+    files = _parse_inventory(entries())
+    return files, complete
 
 
 def _identity(stat):
@@ -122,11 +163,16 @@ def _matches(path, entry, checks):
     return True
 
 
-def _read_ref(path):
+def _ref_contents(path):
     try:
-        return json.loads(path.read_bytes())
+        return path.read_bytes()
     except FileNotFoundError:
         return None
+
+
+def _read_ref(path):
+    data = _ref_contents(path)
+    return None if data is None else json.loads(data)
 
 
 def _establish_inventory(manifest, entries):
@@ -216,7 +262,7 @@ def _install_generation(staged, generations, address, entries, checks):
         return path
 
 
-def _publish_generation(base, token, generations, ref, entries, checks, *, whole=False):
+def _publish_generation(base, token, generations, ref, entries, checks, *, whole=False, previous=_ANY_REF):
     try:
         state = _read_ref(ref)
         existing = _generation_path(generations, state["snapshot"]) if state and state["files"] == entries else None
@@ -247,7 +293,10 @@ def _publish_generation(base, token, generations, ref, entries, checks, *, whole
     if whole:
         # Even an unchanged whole refresh supersedes earlier named-file lookups.
         state["generation"] = uuid4().hex
-    hub._write(ref, json.dumps(state).encode())
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(ref.with_suffix(".lock")):
+        if previous is _ANY_REF or _ref_contents(ref) == previous:
+            hub._write(ref, json.dumps(state).encode())
     return existing
 
 
@@ -298,28 +347,36 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
         raise ValueError("Expected an official HTTPS ModelScope endpoint")
     base = f"{endpoint}/api/v1/{kind}s/{quote(repo)}/repo"
     if force:
-        entries = _inventory(base, kind, revision, token)
-        if filename is not None and filename not in entries:
-            raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
+        target_ref = file_ref if filename is not None else current
+        previous = _ref_contents(target_ref)
         if filename is not None:
-            refreshed = _publish_generation(base, token, generations, file_ref,
-                                            {filename: entries[filename]}, checks)
+            entries, _ = _named_inventory(base, kind, revision, token, filename)
+            if filename not in entries:
+                raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
+            refreshed = _publish_generation(base, token, generations, target_ref,
+                                            {filename: entries[filename]}, checks, previous=previous)
             return refreshed / filename
-        return _publish_generation(base, token, generations, current, entries, checks, whole=True)
+        entries = _inventory(base, kind, revision, token)
+        return _publish_generation(
+            base, token, generations, target_ref, entries, checks, whole=True, previous=previous,
+        )
 
     if filename is not None and file_entries is not None and filename in file_entries:
         _download_files(base, token, file_snapshot, file_entries, (filename,), checks, force=False)
         return file_snapshot / filename
 
     if files is None or filename is not None and filename not in files:
-        entries = _inventory(base, kind, revision, token)
-        if filename is not None and filename not in entries:
-            raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
-        if files is None:
+        if filename is None:
+            entries, complete = _inventory(base, kind, revision, token), True
+        else:
+            entries, complete = _named_inventory(base, kind, revision, token, filename)
+            if filename not in entries:
+                raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
+        if files is None and complete:
             files = _establish_inventory(manifest, entries)
         # The inventory another worker published while this request was reading
         # metadata can differ. Keep its established cache intact.
-        if filename is not None and files.get(filename) != entries[filename]:
+        if filename is not None and (files is None or files.get(filename) != entries[filename]):
             refreshed = _publish_generation(base, token, generations, file_ref,
                                             {filename: entries[filename]}, checks)
             return refreshed / filename
