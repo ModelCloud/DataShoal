@@ -42,7 +42,20 @@ class Node:
     width: int = 0
 
 
+def _struct(value, label, ints=(), optional=()):
+    """Check the compact fields a reader uses before indexing or comparing them."""
+    if (
+        not isinstance(value, dict)
+        or any(type(value.get(key)) is not int for key in ints)
+        or any(key in value and type(value[key]) is not int for key in optional)
+    ):
+        raise ValueError(f"Invalid Parquet {label}")
+    return value
+
+
 def _schema(entries):
+    if not isinstance(entries, list):
+        raise ValueError("Invalid Parquet schema")
     items = iter(entries)
 
     def branch(depth):
@@ -51,7 +64,12 @@ def _schema(entries):
         entry = next(items, None)
         if entry is None:
             raise ValueError("Incomplete Parquet schema")
+        _struct(entry, "schema", optional=(1, 2, 3, 5, 6))
         logical = entry.get(10, {})
+        if not isinstance(entry.get(4), bytes) or not isinstance(logical, dict) or (
+            10 in logical and not (isinstance(logical[10], dict) and isinstance(logical[10].get(2), bool))
+        ):
+            raise ValueError("Invalid Parquet schema")
         converted = entry.get(6)
         annotation = ""
         if 1 in logical or converted == 0:
@@ -142,18 +160,19 @@ def _dictionary_values(payload, dictionary, present, module, *, padded=False):
     return map(dictionary.__getitem__, indices)
 
 
-def _decode_frames(data, size, decoder, open_tail, label):
-    decoded = decoder.decompress(data, size + 1)
-    if not decoder.eof or len(decoded) > size:
-        raise ValueError(f"Invalid {label} page")
-    tail = decoder.unused_data
-    if tail:
-        # Stream any remaining frames under the same aggregate page limit.
-        try:
+def _decode_frames(data, size, decoder, open_tail, label, error):
+    try:
+        decoded = decoder.decompress(data, size + 1)
+        if not decoder.eof or len(decoded) > size:
+            raise ValueError(f"Invalid {label} page")
+        tail = decoder.unused_data
+        if tail:
+            # Stream any remaining frames under the same aggregate page limit.
             with open_tail(io.BytesIO(tail)) as remaining:
                 decoded += remaining.read(size - len(decoded) + 1)
-        except (EOFError, OSError) as exc:
-            raise ValueError(f"Invalid {label} page") from exc
+    except (EOFError, OSError, error) as exc:
+        # Corrupt codec streams raise zlib.error or ZstdError, not ValueError.
+        raise ValueError(f"Invalid {label} page") from exc
     return decoded
 
 
@@ -164,14 +183,15 @@ def _decompress(data, compression, size):
         return codec.snappy(data, size)
     if compression == 2:
         data = _decode_frames(
-            data, size, zlib.decompressobj(31), lambda source: gzip.GzipFile(fileobj=source), "gzip"
+            data, size, zlib.decompressobj(31), lambda source: gzip.GzipFile(fileobj=source),
+            "gzip", zlib.error,
         )
     elif compression == 6:
         try:
             from compression import zstd
         except ImportError as exc:
             raise ValueError("Zstandard Parquet requires CPython 3.14+ with compression.zstd") from exc
-        data = _decode_frames(data, size, zstd.ZstdDecompressor(), zstd.ZstdFile, "Zstandard")
+        data = _decode_frames(data, size, zstd.ZstdDecompressor(), zstd.ZstdFile, "Zstandard", zstd.ZstdError)
     elif compression != 0:
         raise ValueError(f"Unsupported Parquet compression {compression}")
     if len(data) != size:
@@ -242,7 +262,13 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
             else:
                 file.seek(pos)
                 head = thrift.fields(_HeaderReader(file, end))
+        _struct(head, "page header", (1, 2, 3), (4,))
         page, size, packed = head[1], head[2], head[3]
+        if page in (0, 2, 3):
+            field, required = {0: (5, (1, 2, 3, 4)), 2: (7, (1, 2)), 3: (8, (1, 4, 5, 6))}[page]
+            info = _struct(head.get(field), "page header", required)
+            if page == 3 and not isinstance(info.get(7, True), bool):
+                raise ValueError("Invalid Parquet page header")
         if not 0 <= packed <= min(_MAX_PAGE_BYTES, end - file.tell()) or not 0 <= size <= min(
             _MAX_PAGE_BYTES, decoded_budget
         ):
@@ -260,15 +286,14 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         if page == 1:  # INDEX_PAGE
             continue
         if page == 2:
-            count = head[7][1]
-            if dictionary is not None or head[7][2] not in (0, 2) or not 0 <= count <= 1 << 24:
+            count = info[1]
+            if dictionary is not None or info[2] not in (0, 2) or not 0 <= count <= 1 << 24:
                 raise ValueError("Invalid Parquet dictionary")
             dictionary = tuple(_plain(data, count, path[-1]))
             continue
         if page not in (0, 3):
             raise ValueError(f"Unsupported Parquet page {page}")
         v2 = page == 3
-        info = head[8 if v2 else 5]
         count = info[1]
         if not 0 <= count <= min(remaining, 1 << 24):
             raise ValueError("Invalid Parquet page value count")
@@ -465,14 +490,30 @@ def _metadata(file, columns):
     file.seek(footer)
     raw = thrift.exact(file, size)
     module = native()
-    metadata = module.compact_fields(raw)[0] if module is not None else thrift.fields(io.BytesIO(raw))
-    root = _schema(metadata[2])
+    if module is None:
+        metadata = thrift.fields(io.BytesIO(raw))
+    else:
+        try:
+            metadata = module.compact_fields(raw)[0]
+        except EOFError as exc:
+            # The Python reader reports the same truncation as ValueError.
+            raise ValueError("Truncated Parquet metadata") from exc
+    groups = _struct(metadata, "metadata", (3,)).get(4)
+    if not isinstance(groups, list):
+        raise ValueError("Invalid Parquet row groups")
+    for group in groups:
+        if not isinstance(_struct(group, "row group", (2, 3)).get(1), list):
+            raise ValueError("Invalid Parquet row group")
+        for chunk in group[1]:
+            meta = _struct(chunk, "column chunk").get(3)
+            if not isinstance(_struct(meta, "column metadata", (1, 4, 5, 6, 7, 9), (11,)).get(3), list):
+                raise ValueError("Invalid Parquet column metadata")
+    root = _schema(metadata.get(2))
     names = [n.name for n in root.children]
     selected = names if columns is None else columns
     if set(selected) - set(names):
         raise ValueError("Unknown projected Parquet column")
     leaves = list(_paths(root))
-    groups = metadata[4]
     if any(
         g[3] < 0
         or len(g[1]) != len(leaves)
