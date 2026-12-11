@@ -350,11 +350,18 @@ def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=Fa
                             remaining -= len(chunk)
                             yield chunk
                 chunks = git_chunks()
-            for chunk in chunks:
-                if len(chunk) > size - tmp.tell():
-                    raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
-                tmp.write(chunk)
-                checksum.update(chunk)
+            # Close the source on every exit, so a rejected or failed write does not
+            # leave the Hub response or the Xet window open in the suspended generator
+            # for as long as the caller keeps the exception and its frames.
+            try:
+                for chunk in chunks:
+                    if len(chunk) > size - tmp.tell():
+                        raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
+                    tmp.write(chunk)
+                    checksum.update(chunk)
+            finally:
+                if close := getattr(chunks, "close", None):
+                    close()
             if tmp.tell() != size or checksum.hexdigest() != digest:
                 raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
     reused_blob = not force and blob.is_file() and blob.stat().st_size == size
