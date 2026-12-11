@@ -107,13 +107,15 @@ def _lz4(frame, expected):
 _lz4 = accelerate(_lz4, "lz4")
 
 
-def _chunk(reader):
+def _chunk(reader, window=None):
     header = _exact(reader, 8)
     size = int.from_bytes(header[1:4], "little")
     expected = int.from_bytes(header[5:], "little")
     mode = header[4]
     if header[0] or mode > 2 or expected > 131072 or size > 132096:
         raise ValueError("Unsupported Xet chunk header")
+    if window is not None:
+        window.decode(expected)
     data = _exact(reader, size)
     if mode:
         data = _lz4(data, expected)
@@ -131,8 +133,34 @@ def _chunk(reader):
 
 
 _RANGE_BYTES = 128 << 20
+_WINDOW_BYTES = 8 << 20
+_MIN_CHUNK_BYTES = 8192
 _HEADER_BYTES = 4096
 _CONTENT_RANGE = pcre.compile(r"bytes ([0-9]{1,20})-([0-9]{1,20})/(?:[0-9]{1,20}|\*)")
+
+
+class _Window:
+    """Charge one reconstruction window's transfer and retained chunks before use.
+
+    A plan may list any number of fetch entries, and LZ4 expands a small range
+    into many full chunks. Both totals share one budget across the window. A
+    chunk costs at least the Xet minimum chunk size so empty chunks are charged.
+    """
+
+    def __init__(self):
+        self.fetched = 0
+        self.decoded = 0
+
+    def fetch(self, count):
+        if count > _RANGE_BYTES - self.fetched:
+            raise ValueError("Oversized Xet byte ranges")
+        self.fetched += count
+
+    def decode(self, count):
+        count = max(count, _MIN_CHUNK_BYTES)
+        if count > _RANGE_BYTES - self.decoded:
+            raise ValueError("Oversized Xet reconstruction window")
+        self.decoded += count
 
 
 class _RangeReader:
@@ -192,12 +220,16 @@ def _multipart_headers(response, boundary):
         delimiter = line(allow_final=True)
 
 
-def _ranges(entry):
+def _ranges(entry, window=None):
+    if window is None:
+        window = _Window()
     ranges = entry["ranges"]
     spans = [(r["bytes"]["start"], r["bytes"]["end"]) for r in ranges]
     count = sum(end - start + 1 for start, end in spans)
     if not spans or any(not 0 <= start <= end for start, end in spans) or count > _RANGE_BYTES:
         raise ValueError("Invalid Xet byte ranges")
+    if count > _RANGE_BYTES - window.fetched:
+        raise ValueError("Oversized Xet byte ranges")
     pending = {start: (end, spec) for (start, end), spec in zip(spans, ranges)}
     starts = sorted(pending)
     if len(starts) != len(spans) or any(pending[left][0] >= right for left, right in zip(starts, starts[1:])):
@@ -216,7 +248,6 @@ def _ranges(entry):
             parts = _multipart_headers(response, boundary.encode("ascii"))
         else:
             parts = (response.headers,)
-        budget = _RANGE_BYTES
         for part in parts:
             content_range = part.get("Content-Range")
             if content_range is None and not multipart and len(spans) == 1:
@@ -225,9 +256,7 @@ def _ranges(entry):
                 raise ValueError("Missing Xet Content-Range")
             else:
                 start, end = _content_range(content_range)
-            budget -= end - start + 1
-            if budget < 0:
-                raise ValueError("Oversized Xet byte ranges")
+            window.fetch(end - start + 1)
             matching = starts[bisect_left(starts, start) : bisect_right(starts, end)]
             if not matching or any(left not in pending or pending[left][0] > end for left in matching):
                 raise ValueError("Unexpected Xet Content-Range")
@@ -236,7 +265,7 @@ def _ranges(entry):
                 _skip_bytes(response, left - start)
                 reader = _RangeReader(response, right - left + 1)
                 for index in range(spec["chunks"]["start"], spec["chunks"]["end"]):
-                    yield index, _chunk(reader)
+                    yield index, _chunk(reader, window)
                 if reader.remaining:
                     raise ValueError("Trailing Xet chunk bytes")
                 start = right + 1
@@ -254,14 +283,15 @@ def reconstruct(repo, kind, commit, filename, size, file_id, token):
     if not isinstance(file_id, str) or not pcre.fullmatch("[a-f0-9]{64}", file_id):
         raise ValueError(f"Hub has no Xet file ID for {filename}")
     session = _Session(repo, kind, commit, "read", token)
-    for start in range(0, size, 8 << 20):
-        end = min(size, start + (8 << 20))
+    for start in range(0, size, _WINDOW_BYTES):
+        end = min(size, start + _WINDOW_BYTES)
         with session.request(f"/v2/reconstructions/{file_id}", headers={"Range": f"bytes={start}-{end-1}"}) as r:
             plan = json.load(r)
         chunks = {}
+        window = _Window()
         for digest, entries in plan["xorbs"].items():
             for entry in entries:
-                for index, data in _ranges(entry):
+                for index, data in _ranges(entry, window):
                     chunks[digest, index] = data
         skip = plan["offset_into_first_range"]
         remaining = end - start

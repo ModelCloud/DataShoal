@@ -1,14 +1,25 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import io
+import json
+import struct
 import unittest
 from unittest.mock import patch
 
+from datashoal import xet
 from datashoal.xet import _ranges
 
 
 def pack(payload):
     return (b"\0" + len(payload).to_bytes(3, "little")) * 2 + payload
+
+
+def lz4_zeros(size):
+    # One zero literal followed by one overlapping match expands a ~530-byte frame to `size` bytes.
+    extension = size - 20
+    block = b"\x1f\x00\x01\x00" + b"\xff" * (extension // 255) + bytes([extension % 255])
+    frame = b"\x04\x22\x4d\x18\x60\x70\x00" + struct.pack("<I", len(block)) + block + bytes(4)
+    return b"\0" + len(frame).to_bytes(3, "little") + b"\x01" + size.to_bytes(3, "little") + frame
 
 
 class Response(io.BytesIO):
@@ -67,3 +78,63 @@ class XetRangesTests(unittest.TestCase):
         entry = {"url": self.url, "ranges": self.entry["ranges"][:1]}
         with patch("datashoal.xet._request", return_value=response):
             self.assertEqual(list(_ranges(entry)), [(0, self.first), (1, self.first)])
+
+
+class XetReconstructionWindowTests(unittest.TestCase):
+    file_id = "ab" * 32
+
+    def reconstruct(self, entries, *, size=131072):
+        plan = {
+            "offset_into_first_range": 0,
+            "terms": [{"hash": "x0", "range": {"start": 0, "end": 1}, "unpacked_length": size}],
+            "xorbs": {f"x{i}": [entry] for i, (entry, _) in enumerate(entries)},
+        }
+        wires = {entry["url"]: wire for entry, wire in entries}
+        decoded = []
+        lz4 = xet._lz4
+
+        def counted(frame, expected):
+            data = lz4(frame, expected)
+            decoded.append(len(data))
+            return data
+
+        def transfer(url, *, headers):
+            wire = wires[url]
+            return Response(wire, {"Content-Range": f"bytes 0-{len(wire) - 1}/{len(wire)}"})
+
+        with (
+            patch.object(xet._Session, "request", return_value=io.BytesIO(json.dumps(plan).encode())),
+            patch.object(xet, "_request", side_effect=transfer),
+            patch.object(xet, "_lz4", side_effect=counted),
+            patch.object(xet, "_RANGE_BYTES", 1 << 20),
+        ):
+            try:
+                return b"".join(xet.reconstruct("org/demo", "model", "a" * 40, "w.bin", size, self.file_id, None))
+            finally:
+                self.decoded = sum(decoded)
+
+    @staticmethod
+    def entry(url, chunks):
+        wire = b"".join(chunks)
+        spec = {"bytes": {"start": 0, "end": len(wire) - 1}, "chunks": {"start": 0, "end": len(chunks)}}
+        return {"url": url, "ranges": [spec]}, wire
+
+    def test_window_within_budget_reconstructs_referenced_chunk(self):
+        entry = self.entry("https://example.invalid/0", [lz4_zeros(131072)])
+        self.assertEqual(self.reconstruct([entry]), bytes(131072))
+
+    def test_compressed_expansion_is_charged_before_decoding(self):
+        # 64 frames fit well inside the 1 MiB transfer budget but expand to 8 MiB.
+        entry = self.entry("https://example.invalid/0", [lz4_zeros(131072)] * 64)
+        self.assertLess(len(entry[1]), 1 << 16)
+        with self.assertRaisesRegex(ValueError, "Oversized Xet reconstruction window"):
+            self.reconstruct([entry])
+        self.assertLessEqual(self.decoded, 1 << 20)
+
+    def test_transfer_budget_is_shared_by_every_fetch_entry(self):
+        # Each entry is within the per-request budget; together they exceed it.
+        raw = b"\0" + (100000).to_bytes(3, "little") + b"\0" + (100000).to_bytes(3, "little") + bytes(100000)
+        entries = [self.entry(f"https://example.invalid/{i}", [raw] * 4) for i in range(4)]
+        entries[0] = self.entry("https://example.invalid/0", [lz4_zeros(131072)] + [raw] * 3)
+        with self.assertRaisesRegex(ValueError, "Oversized Xet byte ranges"):
+            self.reconstruct(entries)
