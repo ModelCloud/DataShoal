@@ -9,7 +9,7 @@ import sys
 from array import array
 from concurrent.futures import ThreadPoolExecutor, wait
 from collections import deque
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import lru_cache
 import struct
 import zlib
@@ -1014,7 +1014,6 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     path = Path(path).absolute()
     root = _writer_node("schema", schema, 0)
     leaves = tuple(_paths(root))
-    iterator = iter(rows)
     groups = []
     footer_fields = [
         (1, I32, 1),
@@ -1025,7 +1024,11 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     ]
     budget = thrift.remaining_items(footer_fields, thrift.MAX_METADATA_ITEMS)
     total = 0
-    with _atomic(path) as file:
+    # Close a pass opened here before the error reaches the caller: a Dataset
+    # source holds its file and mapping until then. A caller's iterator stays open.
+    iterator = iter(rows)
+    owned = closing(iterator) if iterator is not rows and hasattr(iterator, "close") else nullcontext()
+    with owned, _atomic(path) as file:
         file.write(b"PAR1")
         while batch := list(islice(iterator, row_group_size)):
             if any(not isinstance(row, dict) for row in batch):
