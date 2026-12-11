@@ -117,6 +117,9 @@ class Dataset(Sequence):
         if num_proc not in (None, 1) or load_from_cache_file:
             raise ValueError("DataShoal transforms run in one process and in memory")
         removed = {remove_columns} if isinstance(remove_columns, str) else set(remove_columns or ())
+        unknown = removed.difference(self._names)
+        if unknown:
+            raise ValueError(f"Unknown columns in remove_columns: {sorted(unknown, key=repr)}")
         if not self:
             return Dataset.from_dict({name: [] for name in self._names if name not in removed})
 

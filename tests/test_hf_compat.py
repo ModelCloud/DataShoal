@@ -30,6 +30,17 @@ class CompatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "equal lengths"):
             ds.map(lambda batch: {"mismatch": [1]}, batched=True)
 
+    def test_materialized_map_rejects_unknown_removed_columns_before_callback(self):
+        def unexpected(_):
+            self.fail("map called the callback before validating remove_columns")
+
+        for values in ([], ["hello"]):
+            dataset = hf_compat.Dataset.from_dict({"text": values})
+            for batched in (False, True):
+                with self.subTest(values=values, batched=batched):
+                    with self.assertRaisesRegex(ValueError, "unknown_text"):
+                        dataset.map(unexpected, batched=batched, remove_columns="unknown_text")
+
     def test_materialized_map_preserves_known_columns_on_empty_dataset(self):
         ds = hf_compat.Dataset.from_dict({"x": [], "text": []})
 
