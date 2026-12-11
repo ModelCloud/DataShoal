@@ -212,11 +212,12 @@ def check_case(rng, root, native, pool):
         )
         assert path.read_bytes() == saved
 
-    from test_parquet import DUCKDB_PADDED_LEVELS, FASTPARQUET_PADDED_PLAIN
+    from test_parquet import DUCKDB_PADDED_LEVELS, FASTPARQUET_PADDED_DICTIONARY, FASTPARQUET_PADDED_PLAIN
 
     for fixture, expected in (
         (DUCKDB_PADDED_LEVELS, [{"names": None}, {"names": ["a", "b"]}]),
         (FASTPARQUET_PADDED_PLAIN, [{"id": 1, "text": "a"}, {"id": 2, "text": "bb"}]),
+        (FASTPARQUET_PADDED_DICTIONARY, [{"tag": t} for t in ("a", "bb", "a", None, "ccc")]),
     ):
         path.write_bytes(base64.b64decode(fixture))
         assert Parquet.load(path).collect() == expected
