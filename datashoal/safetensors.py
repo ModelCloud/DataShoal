@@ -353,9 +353,14 @@ class _Archive:
             chunk = min(_IO_CHUNK, self._limits.max_chunk_bytes)
             if not mutable and size <= min(_CHUNK, chunk) and hasattr(os, "pread"):
                 data = os.pread(file.fileno(), size, offset)
-                if len(data) != size:
+                if len(data) == size:
+                    return data
+                if not data:
                     raise ValueError("Truncated SafeTensors tensor")
-                return data
+                result = bytearray(size)
+                result[:len(data)] = data
+                self._fill(file, offset + len(data), memoryview(result)[len(data):])
+                return bytes(result)
             module = native()
             if hasattr(module, "wire_read"):
                 return module.wire_read(
@@ -417,8 +422,6 @@ class _Archive:
 
     def _torch(self, name, *, device="cpu"):
         """Materialize an independently writable PyTorch tensor on the requested device."""
-        if self.wire.tensors[name].nbytes > self._limits.max_materialized_bytes:
-            raise ValueError("Tensor exceeds max_materialized_bytes. Use chunks() or readinto().")
         from ._torch_tensors import load_tensor
 
         return load_tensor(self, name, device)
@@ -564,6 +567,8 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
     """Atomically write named TensorData buffers or PyTorch tensors to a local file."""
     from .tensor_layout import StoredTensor, file_identity, layout
 
+    if path is not None:
+        path = Path(path).absolute()
     if not isinstance(limits, TensorLimits):
         raise TypeError("limits must be a TensorLimits instance")
     if len(tensors) > limits.max_tensors:
@@ -612,7 +617,7 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
     if path is None and 8 + len(encoded) + total > limits.max_materialized_bytes:
         raise ValueError("Serialized archive exceeds max_materialized_bytes")
     length_prefix = len(encoded).to_bytes(8, "little")
-    with io.BytesIO() if path is None else _atomic(Path(path)) as file, ExitStack() as sources:
+    with io.BytesIO() if path is None else _atomic(path) as file, ExitStack() as sources:
         if path is not None and hasattr(os, "writev") and all(isinstance(entry[3], memoryview) for entry in entries):
             fd = file.fileno()
             buffers = chain((length_prefix, encoded), (entry[3] for entry in entries))

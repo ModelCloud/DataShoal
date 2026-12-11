@@ -98,6 +98,7 @@ def _replace(temporary, path):
 
 @contextmanager
 def _atomic(path):
+    path = path.absolute()
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         temporary = Path(tmp.name)
