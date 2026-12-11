@@ -22,6 +22,7 @@ def _metadata():
         f"Name: {PROJECT['name']}\nVersion: {PROJECT['version']}\n"
         f"Summary: {PROJECT['description']}\nRequires-Python: {PROJECT['requires-python']}\n"
         + "".join(f"Requires-Dist: {dep}\n" for dep in PROJECT["dependencies"])
+        + "".join(f"Classifier: {item}\n" for item in PROJECT["classifiers"])
         + "Description-Content-Type: text/markdown\n\n"
         + (ROOT / PROJECT["readme"]).read_text(encoding="utf-8")
     ).encode("utf-8")
