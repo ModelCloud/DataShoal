@@ -1153,8 +1153,8 @@ class ParquetTests(unittest.TestCase):
         self.assertEqual(Parquet.load(self.path).collect(), [{"a": 1, "b": 2}])
         for name, edit in (("row groups", repeat_group), ("columns", share_column), ("overlap", widen_column)):
             self.path.write_bytes(build(edit))
-            for backend in (_jit.native(), None):
-                with self.subTest(name, native=backend is not None), patch.object(_jit, "_module", backend):
+            for label, backend in backends():
+                with self.subTest(name, backend=label), backend:
                     # The footer is rejected before the first page is decoded.
                     with patch.object(parquet, "_pages", side_effect=AssertionError("decoded")):
                         for read in (

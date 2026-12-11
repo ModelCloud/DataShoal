@@ -248,8 +248,8 @@ def check_case(rng, root, native, pool):
         footer[4][target][1][0][3].update({7: shared[7], 9: shared[9]})
         raw = _compact.encode(entries(footer))
         path.write_bytes(saved[: -8 - size] + raw + struct.pack("<I4s", len(raw), b"PAR1"))
-        for backend in (native, None):
-            with patch.object(_jit, "_module", backend):
+        for _, backend in backends():
+            with backend:
                 assert outcome(lambda: Parquet.load(path).collect()) == (False, None)
                 assert outcome(lambda: Parquet.load(path).take(group_count)) == (False, None)
 
