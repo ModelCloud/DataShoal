@@ -180,6 +180,11 @@ class IterableDatasetDict(_SplitMap):
     """Named streaming splits."""
 
 
+def _revision(revision):
+    # HF APIs default revision to None, meaning the main branch.
+    return "main" if revision is None else revision
+
+
 def _directory_files(root, config, split, extensions):
     # A name from the API or a saved HF manifest must stay inside the dataset.
     directory = root / hub._relative(config) if config else root
@@ -208,6 +213,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
     """Load local or pinned Hub rows, optionally using per-call readers for additional formats."""
     from .api import load
 
+    revision = _revision(revision)
     offline = hub._offline(local_only)
     readers = dict(readers or {})
     formats = {"arrow": {".arrow"}, "parquet": {".parquet"}, "json": {".json", ".jsonl"}, "csv": {".csv"}, "text": {".txt"}}
@@ -301,12 +307,14 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
 
 def hf_hub_download(repo_id, filename, *, repo_type="model", revision="main", local_files_only=True, token=None):
     """HF-style file resolver. Explicit local_files_only=False permits a download."""
-    return str(hub._artifact(repo_id, repo_type or "model", filename, revision, token, not hub._offline(local_files_only)))
+    return str(hub._artifact(repo_id, repo_type or "model", filename, _revision(revision), token,
+                             not hub._offline(local_files_only)))
 
 
 def snapshot_download(repo_id, *, repo_type="model", revision="main", local_files_only=True, token=None):
     """HF-style whole-repository resolver."""
-    return str(hub._artifact(repo_id, repo_type or "model", None, revision, token, not hub._offline(local_files_only)))
+    return str(hub._artifact(repo_id, repo_type or "model", None, _revision(revision), token,
+                             not hub._offline(local_files_only)))
 
 
 def upload_file(*, path_or_fileobj, path_in_repo, repo_id, repo_type="model", revision="main", token=None,

@@ -44,6 +44,26 @@ class HubTests(unittest.TestCase):
                 rows.collect(),
             )
 
+    def test_hf_compat_revision_none_means_main(self):
+        # HF APIs default revision to None and treat it as the main branch;
+        # consumers forward an optional revision unchanged.
+        data = b'id\n1\n'
+        blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        info = {"sha": COMMIT, "siblings": [{"rfilename": "data/train.csv", "blobId": blob, "size": len(data)}]}
+        with patch("datashoal.hub._open", side_effect=[Response(json.dumps(info).encode()), Response(data)]):
+            load("demo/fish", type="dataset", file="data/train.csv", download=True)
+        with patch("datashoal.hub._open", side_effect=AssertionError):
+            expected = hf_compat.hf_hub_download("demo/fish", "data/train.csv", repo_type="dataset")
+            self.assertEqual(
+                hf_compat.hf_hub_download("demo/fish", "data/train.csv", repo_type="dataset", revision=None), expected
+            )
+            self.assertEqual(
+                hf_compat.snapshot_download("demo/fish", repo_type="dataset", revision=None),
+                hf_compat.snapshot_download("demo/fish", repo_type="dataset"),
+            )
+            rows = hf_compat.load_dataset("demo/fish", data_files="data/train.csv", split="train", revision=None)
+            self.assertEqual(rows["id"], ["1"])
+
     def test_explicit_anonymous_hub_download_ignores_environment_token(self):
         data = b"fixture"
         blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
