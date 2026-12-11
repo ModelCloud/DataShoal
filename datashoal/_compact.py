@@ -83,10 +83,14 @@ def _value(stream, kind, depth, budget):
         if budget[0] < 0 or count > _MAX_LIST_ITEMS:
             raise ValueError("Oversized Parquet metadata list")
         if head & 15 in (1, 2):
-            values = exact(stream, count)
-            if any(v not in (1, 2) for v in values):
-                raise ValueError("Invalid compact boolean")
-            return [v == 1 for v in values]
+            # Each element is a one-byte boolean value one level below the
+            # list, as in native/compact.h, so it shares the nesting limit.
+            values = []
+            for v in exact(stream, count):
+                if v not in (1, 2):
+                    raise ValueError("Invalid compact boolean")
+                values.append(_value(stream, v, depth + 1, budget))
+            return values
         return [_value(stream, head & 15, depth + 1, budget) for _ in range(count)]
     if kind == STRUCT:
         return fields(stream, depth, budget)
