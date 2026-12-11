@@ -371,20 +371,13 @@ static PyObject *pq_snappy_region(PyObject *self, PyObject *args) {
     return result;
 }
 
-/* A final bit-packed run can have whole zero groups after its logical values. */
-static const uint8_t *pq_packed_run_end(const uint8_t *p, const uint8_t *end,
-                                        uint64_t groups, unsigned width, Py_ssize_t remaining) {
+/* A final bit-packed run can have whole groups after its logical values. Writers
+   such as DuckDB leave stale bits there, so only the padding length is checked. */
+static const uint8_t *pq_packed_run_end(const uint8_t *p, const uint8_t *end, uint64_t groups,
+                                        unsigned width) {
     if (groups > INT32_MAX / 8 || (width && groups > (uint64_t)(end - p) / width))
         return NULL;
-    const uint8_t *next = p + groups * width;
-    uint64_t needed = ((uint64_t)remaining + 7) / 8;
-    if (groups > needed) {
-        for (const uint8_t *padding = p + needed * width; padding < next; ++padding) {
-            if (*padding)
-                return NULL;
-        }
-    }
-    return next;
+    return p + groups * width;
 }
 
 // Expand one-bit Parquet repetition levels directly into owned bytes.
@@ -415,7 +408,7 @@ static PyObject *pq_binary_levels(PyObject *self, PyObject *args) {
         if (n == 0)
             goto invalid;
         if (header & 1) {
-            const uint8_t *next = pq_packed_run_end(p, end, n, 1, count - pos);
+            const uint8_t *next = pq_packed_run_end(p, end, n, 1);
             if (!next)
                 goto invalid;
             while (p < next && pos < count) {
@@ -751,7 +744,7 @@ static PyObject *pq_dictionary_values(PyObject *self, PyObject *args) {
         if (!run)
             goto invalid;
         if (header & 1) {
-            const uint8_t *next = pq_packed_run_end(p, end, run, width, count - pos);
+            const uint8_t *next = pq_packed_run_end(p, end, run, width);
             if (!next)
                 goto invalid;
             uint64_t acc = 0;

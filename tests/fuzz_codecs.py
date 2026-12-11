@@ -52,6 +52,14 @@ def check_case(rng, root, native, pool):
     bits = [rng.randrange(2) for _ in range(count)]
     encoded = native.encode_levels(bits, 1)
     assert native.binary_levels(encoded, count) == bytes(bits)
+    # Writers such as DuckDB leave arbitrary bits after the last logical value,
+    # including in whole trailing groups of the run. Only the length counts.
+    groups = (count + 7) // 8 + rng.randrange(3)
+    padded = native.encode_levels(bits + [rng.randrange(2) for _ in range(groups * 8 - count)], 1)
+    assert native.binary_levels(padded, count) == bytes(bits)
+    assert native.dictionary_values(b"\x01" + padded, ("a", "b"), count) == tuple("ab"[b] for b in bits)
+    with patch.object(_jit, "_module", None):
+        assert _parquet_codec.hybrid(padded, 1, count) == bits
     mutated = mutate(rng, encoded)
     assert outcome(lambda: native.binary_levels(mutated, count)) == outcome(
         lambda: bytes(_parquet_codec.hybrid(mutated, 1, count))

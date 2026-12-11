@@ -181,6 +181,15 @@ ARROW_LOGICAL_PREFIX = (
     "LXRleHQAAAAAAAAAAgAAAAMAAAAEAAAAAAAAAAEAAAABAAAAAwAAAAMAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAMAAAAAAAAA"
     "/////wAAAAA="
 )
+# DuckDB 2.0.1 reuses its level buffer, so the padding after the final logical
+# value of a bit-packed run holds stale bits: v = None if r % 3 == 0 else r % 2.
+DUCKDB_STALE_PADDING = (
+    "UEFSMRUEFRAVFEwVBBUAAAAIHAEAAAAAAAAAFQAV0AEVTCwViAQVBBUGFQYAAGgcQgAAAEG2bdtyAwAEQbt6IQAIAUFmTgEA"
+    "KAYAAAAAAAAAAAAAFUAcHAAAHBwAABwcAAAABAAAIAAAAAwIQAAABgAAAAAgAAQQIAAAAAgAAgAIQAAVAhksNQAYDWR1Y2tk"
+    "Yl9zY2hlbWEVAgAVAiUCGAF2JR4AFogEGRwZHCYAHBUCGRUEGRgBdhUCFogEFqACFqABJjYmCBwYBAEAAAAYBAAAAAAWrgEW"
+    "BBgEAQAAABgEAAAAABERABksFQQVABUCABUAFQQVAgAWqAEVXgAAFqACFogEJggWoAEAKChEdWNrREIgdmVyc2lvbiB2Mi4w"
+    "LjEgKGJ1aWxkIDhkNzgxMTRlOTApGRwcAAAAuAAAAFBBUjE="
+)
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
@@ -227,22 +236,32 @@ class ParquetTests(unittest.TestCase):
 
     def test_parquet_padded_runs_validate_whole_group_and_expose_logical_values(self):
         # Two logical one-bit values, another filled slot within the same byte,
-        # and a complete trailing zero byte.
-        valid = b"\x05\x05\x00"
-        bad = (valid[:-1], valid[:-1] + b"\x01")
-        self.assertEqual(parquet.codec.hybrid(valid, 1, 2), [1, 0])
-        for raw in bad:
-            with self.assertRaises(ValueError):
-                parquet.codec.hybrid(raw, 1, 2)
+        # and a complete trailing padding group. Writers leave arbitrary bits in
+        # padding, so its content is ignored while its length is still checked.
+        for padding in (b"\x00", b"\x01", b"\xff"):
+            valid = b"\x05\x05" + padding
+            self.assertEqual(parquet.codec.hybrid(valid, 1, 2), [1, 0])
+            native = _jit.native()
+            if native is not None:
+                self.assertEqual(native.binary_levels(valid, 2), b"\x01\x00")
+                self.assertEqual(native.dictionary_values(b"\x01" + valid, ("a", "b"), 2), ("b", "a"))
+        truncated = b"\x05\x05"
+        with self.assertRaises(ValueError):
+            parquet.codec.hybrid(truncated, 1, 2)
         native = _jit.native()
         if native is not None:
-            self.assertEqual(native.binary_levels(valid, 2), b"\x01\x00")
-            self.assertEqual(native.dictionary_values(b"\x01" + valid, ("a", "b"), 2), ("b", "a"))
-            for raw in bad:
-                with self.assertRaises(ValueError):
-                    native.binary_levels(raw, 2)
-                with self.assertRaises(ValueError):
-                    native.dictionary_values(b"\x01" + raw, ("a", "b"), 2)
+            with self.assertRaises(ValueError):
+                native.binary_levels(truncated, 2)
+            with self.assertRaises(ValueError):
+                native.dictionary_values(b"\x01" + truncated, ("a", "b"), 2)
+
+    def test_duckdb_parquet_stale_level_padding(self):
+        self.path.write_bytes(base64.b64decode(DUCKDB_STALE_PADDING))
+        expected = [{"v": None if r % 3 == 0 else r % 2} for r in range(260)]
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+                self.assertEqual(list(Parquet.load(self.path)), expected)
 
     def test_external_pages(self):
         self.path.write_bytes(base64.b64decode(PARQUET))
