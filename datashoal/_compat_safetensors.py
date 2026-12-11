@@ -31,7 +31,9 @@ class _SafeTensorsSlice:
         rest = index[1:] if isinstance(index, tuple) else ()
         shape = self._ref.shape
         if shape and all(isinstance(part, slice) and part == slice(None) for part in rest):
-            if type(leading) is int and len(rest) < len(shape):
+            if len(rest) >= len(shape) and (type(leading) is int or isinstance(leading, slice)):
+                raise IndexError(f"too many indices for tensor of dimension {len(shape)}")
+            if type(leading) is int:
                 start = leading + shape[0] if leading < 0 else leading
                 if not 0 <= start < shape[0]:
                     raise IndexError(f"index {leading} is out of bounds for dimension 0 with size {shape[0]}")
