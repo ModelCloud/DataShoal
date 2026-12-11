@@ -5,6 +5,7 @@
 import hashlib
 import json
 import struct
+from collections import OrderedDict
 
 from ._blake3 import keyed
 from ._gear import TABLE
@@ -15,10 +16,45 @@ _NODE = bytes.fromhex("017ec5c7a5472996fd946666b48a02e65ddd536f37c76dd2f86352e64
 _VERIFY = bytes.fromhex("7f1857d6ce56ed66127ff913e7a5c3f3a4cd26d5b5db49e64124987f28fb94c3")
 _HEADER = bytes.fromhex("48465265706f4d6574614461746100556967456a7b815783a5bdd95ccdd14aa9") + struct.pack("<QQ", 2, 0)
 _END = b"\xff" * 32 + bytes(16)
+_XORB_BYTES = 64 << 20
+_RECENT_XORBS = 256
 
 
 def _hex(digest):
     return "".join(f"{word:016x}" for word in struct.unpack("<4Q", digest))
+
+
+def _parent(group):
+    description = "".join(f"{_hex(h)} : {n}\n" for h, n in group)
+    return keyed(description.encode(), _NODE), sum(n for _, n in group)
+
+
+class _FileRoot:
+    """Retain only the pending group at each level of the Xet tree."""
+
+    def __init__(self):
+        self.levels = []
+
+    def add(self, node, level=0):
+        while True:
+            if level == len(self.levels):
+                self.levels.append([])
+            group = self.levels[level]
+            group.append(node)
+            if len(group) < 9 and (len(group) < 3 or node[0][24] & 3):
+                return
+            node = _parent(group)
+            group.clear()
+            level += 1
+
+    def digest(self):
+        for level, group in enumerate(self.levels):
+            if group:
+                if level == len(self.levels) - 1 and len(group) == 1:
+                    return group[0][0]
+                self.add(_parent(group), level + 1)
+                group.clear()
+        return bytes(32)
 
 
 def _root(nodes):
@@ -32,8 +68,7 @@ def _root(nodes):
                     stop = i + 1
                     break
             group = nodes[start:stop]
-            description = "".join(f"{_hex(h)} : {n}\n" for h, n in group)
-            parents.append((keyed(description.encode(), _NODE), sum(n for _, n in group)))
+            parents.append(_parent(group))
             start = stop
         nodes = parents
     return nodes[0][0] if nodes else bytes(32)
@@ -70,11 +105,17 @@ _boundary = accelerate(_boundary, "chunk_boundary")
 keyed = accelerate(keyed, "blake3_keyed")
 
 
-def _pack_xorb(session, packed, nodes):
+def _pack_xorb(session, packed, nodes, recent):
     digest = _root(nodes)
-    with session.request("/v1/xorbs/default/" + _hex(digest), body=packed,
-                         headers={"Content-Type": "application/octet-stream"}):
-        pass
+    if digest in recent:
+        recent.move_to_end(digest)
+    else:
+        with session.request("/v1/xorbs/default/" + _hex(digest), body=packed,
+                             headers={"Content-Type": "application/octet-stream"}):
+            pass
+        recent[digest] = None
+        if len(recent) > _RECENT_XORBS:
+            recent.popitem(last=False)
     length = sum(n for _, n in nodes)
     index = bytearray(digest + struct.pack("<4I", 0, len(nodes), length, len(packed)))
     offset = 0
@@ -101,14 +142,16 @@ def _send_shard(session, file_info, indexes):
 
 def store(reader, session):
     sha256 = hashlib.sha256()
-    leaves, terms, checks, indexes = [], [], [], []
+    root = _FileRoot()
+    recent = OrderedDict()
+    terms, checks, indexes = [], [], []
     index_size = 0
     packed = bytearray()
     nodes = []
     size = 0
     def flush():
         nonlocal index_size
-        term, check, index = _pack_xorb(session, packed, nodes)
+        term, check, index = _pack_xorb(session, packed, nodes, recent)
         terms.append(term)
         checks.append(check)
         indexes.append(index)
@@ -123,17 +166,17 @@ def store(reader, session):
     for chunk in _chunks(reader):
         n = len(chunk)
         node = (keyed(chunk, _DATA), n)
-        if packed and len(packed) + n + 8 > 64 << 20:
+        if packed and len(packed) + n + 8 > _XORB_BYTES:
             flush()
         nodes.append(node)
-        leaves.append(node)
+        root.add(node)
         sha256.update(chunk)
         size += n
         packed.extend((b"\0" + n.to_bytes(3, "little")) * 2)
         packed.extend(chunk)
     if nodes:
         flush()
-    file_id = keyed(_root(leaves), bytes(32)) if leaves else bytes(32)
+    file_id = keyed(root.digest(), bytes(32)) if size else bytes(32)
     record = file_id + struct.pack("<IIQ", 0xc0000000, len(terms), 0)
     record += b"".join(terms) + b"".join(checks) + struct.pack("<4Q", *struct.unpack(">4Q", sha256.digest())) + bytes(16)
     _send_shard(session, record, indexes)
