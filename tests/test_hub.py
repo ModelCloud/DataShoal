@@ -92,12 +92,12 @@ class HubTests(unittest.TestCase):
             sent.append(request.get_header("Authorization"))
             return Response(listing if "/api/" in request.full_url else data)
 
-        with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), patch.object(hub, "urlopen", side_effect=response):
+        with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), patch.object(hub._OPENER, "open", side_effect=response):
             path = hf_compat.hf_hub_download("demo/test", "config.json", local_files_only=False, token=True)
         self.assertEqual(Path(path).read_bytes(), data)
         self.assertEqual(sent, ["Bearer fixture-token"] * 2)
 
-        with patch.object(hub, "urlopen", side_effect=AssertionError("unexpected network")):
+        with patch.object(hub._OPENER, "open", side_effect=AssertionError("unexpected network")):
             with self.assertRaisesRegex(ValueError, "HF_TOKEN"):
                 hf_compat.hf_hub_download("demo/other", "config.json", local_files_only=False, token=True)
             for token in (1, b"fixture-token"):
