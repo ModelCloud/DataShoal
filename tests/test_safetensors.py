@@ -457,6 +457,36 @@ class SafeTensorsTests(unittest.TestCase):
             self.assertEqual(handle.metadata(), {"format": "pt"})
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_compat_safe_open_keeps_keys_and_metadata_from_one_layout(self):
+        from datashoal import hf_compat
+        from datashoal.tensor_layout import UnsafeCheckpointError, layout
+
+        tensor = st.wire.TensorData("U8", (1,), b"x")
+        replacement = self.path.with_name("replacement.safetensors")
+        st.save(self.path, {"old": tensor}, metadata={"revision": "old"})
+        st.save(replacement, {"new": tensor}, metadata={"revision": "new"})
+
+        def read_then_replace(path, *, limits):
+            snapshot = layout(path, limits=limits)
+            if replacement.exists():
+                replacement.replace(path)
+            return snapshot
+
+        with (
+            patch("datashoal.torch_ranges.parse_safetensors", side_effect=read_then_replace),
+            patch("datashoal._compat_safetensors.parse_safetensors", side_effect=read_then_replace),
+        ):
+            with hf_compat.safe_open(self.path) as handle:
+                self.assertEqual(handle.keys(), ["old"])
+                self.assertEqual(handle.metadata(), {"revision": "old"})
+                with self.assertRaises(UnsafeCheckpointError):
+                    handle.get_tensor("old")
+
+        with hf_compat.safe_open(self.path) as handle:
+            self.assertEqual(handle.keys(), ["new"])
+            self.assertEqual(handle.metadata(), {"revision": "new"})
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_compat_safe_open_reads_integer_rows_within_budget(self):
         import torch
 
