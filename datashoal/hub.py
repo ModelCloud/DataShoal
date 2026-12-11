@@ -55,12 +55,17 @@ def _relative(name):
     return name
 
 
+def _env_true(*names):
+    """Read a huggingface_hub boolean setting from the first non-empty variable."""
+    setting = next((value for name in names if (value := os.getenv(name))), "")
+    return setting.upper() in {"1", "YES", "TRUE", "ON"}
+
+
 def _offline(local_only):
     if type(local_only) is not bool:
         raise TypeError("local_only must be a boolean")
     # huggingface_hub falls back to TRANSFORMERS_OFFLINE when HF_HUB_OFFLINE is unset or empty.
-    setting = os.getenv("HF_HUB_OFFLINE") or os.getenv("TRANSFORMERS_OFFLINE") or ""
-    return local_only or setting.upper() in {"1", "YES", "TRUE", "ON"}
+    return local_only or _env_true("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
 
 
 def _clean_token(token):
@@ -84,6 +89,7 @@ def _read_token(token):
 
     ``False`` requests anonymous access, ``None`` uses ``HF_TOKEN`` or the stored
     login when present, ``True`` requires one of them and a string is sent as given.
+    As in huggingface_hub, ``HF_HUB_DISABLE_IMPLICIT_TOKEN`` makes ``None`` anonymous.
     """
     if token is False:
         return None
@@ -91,6 +97,8 @@ def _read_token(token):
         raise TypeError("token must be a string, True, False or None")
     if isinstance(token, str) and token:
         return token
+    if token is not True and _env_true("HF_HUB_DISABLE_IMPLICIT_TOKEN"):
+        return None
     configured = _configured_token()
     if token is True and not configured:
         raise ValueError("token=True requires the HF_TOKEN environment variable or a stored `hf auth login` token")

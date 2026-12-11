@@ -104,6 +104,47 @@ class HubTests(unittest.TestCase):
                 with self.subTest(token=token), self.assertRaises(TypeError):
                     hf_compat.hf_hub_download("demo/other", "config.json", local_files_only=False, token=token)
 
+    def test_disable_implicit_token_keeps_token_none_anonymous(self):
+        # huggingface_hub sends no credential for token=None when HF_HUB_DISABLE_IMPLICIT_TOKEN
+        # is set; token=True and an explicit string still authenticate.
+        from datashoal import upload
+
+        data = b"fixture"
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "size": len(data), "blobId": blob},
+        ]}).encode()
+        sent = []
+
+        def response(request, **kwargs):
+            sent.append(request.get_header("Authorization"))
+            return Response(listing if "/api/" in request.full_url else data)
+
+        (Path(self.home) / "token").write_text("stored-token\n")
+        source = Path(self.home) / "weights.bin"
+        source.write_bytes(b"x")
+        for value in ("1", "true", "ON", "yes"):
+            sent.clear()
+            with self.subTest(value=value), patch.dict(os.environ, {"HF_HUB_DISABLE_IMPLICIT_TOKEN": value}), \
+                    patch.object(hub._OPENER, "open", side_effect=response):
+                hf_compat.hf_hub_download(f"demo/implicit{value}", "config.json", local_files_only=False)
+                with patch.dict(os.environ, {"HF_TOKEN": "env-token"}):
+                    hf_compat.hf_hub_download(f"demo/env{value}", "config.json", local_files_only=False)
+                    hf_compat.hf_hub_download(f"demo/required{value}", "config.json", local_files_only=False,
+                                              token=True)
+                hf_compat.hf_hub_download(f"demo/explicit{value}", "config.json", local_files_only=False,
+                                          token="explicit-token")
+                self.assertEqual(sent, [None] * 4 + ["Bearer env-token"] * 2 + ["Bearer explicit-token"] * 2)
+                with patch.object(hub, "_info", side_effect=AssertionError("unexpected network")), \
+                        self.assertRaisesRegex(ValueError, "write token"):
+                    upload(source, "demo/test", type="model")
+        for value in ("0", "", "false"):
+            sent.clear()
+            with self.subTest(value=value), patch.dict(os.environ, {"HF_HUB_DISABLE_IMPLICIT_TOKEN": value}), \
+                    patch.object(hub._OPENER, "open", side_effect=response):
+                hf_compat.hf_hub_download(f"demo/enabled{value}", "config.json", local_files_only=False)
+                self.assertEqual(sent, ["Bearer stored-token"] * 2)
+
     def test_upload_token_follows_hub_token_semantics(self):
         from datashoal import upload
 
