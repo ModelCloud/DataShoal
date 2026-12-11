@@ -51,13 +51,15 @@ class XetRangesTests(unittest.TestCase):
         for start, end in reversed(self.spans):
             headers = f"Content-Range: bytes {start}-{end}/{len(self.wire)}\r\n\r\n".encode()
             parts.append(b"--" + boundary + b"\r\n" + headers + self.wire[start:end+1] + b"\r\n")
-        response = Response(
-            b"\r\n" + b"".join(parts) + b"--" + boundary + b"--\r\n",
-            {"Content-Type": 'multipart/byteranges; boundary="range-boundary"'},
-        )
-        with patch("datashoal.xet._request", return_value=response):
-            results = dict(_ranges(self.entry))
-        self.assertEqual(results, {0: self.first, 1: self.first, 3: self.last, 4: self.last, 5: self.last})
+        for ending in (b"", b"\r\n"):
+            with self.subTest(ending=ending):
+                response = Response(
+                    b"\r\n" + b"".join(parts) + b"--" + boundary + b"--" + ending,
+                    {"Content-Type": 'multipart/byteranges; boundary="range-boundary"'},
+                )
+                with patch("datashoal.xet._request", return_value=response):
+                    results = dict(_ranges(self.entry))
+                self.assertEqual(results, {0: self.first, 1: self.first, 3: self.last, 4: self.last, 5: self.last})
 
     def test_single_response_retains_direct_range_support(self):
         start, end = self.spans[0]
