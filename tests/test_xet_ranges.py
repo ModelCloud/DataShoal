@@ -171,3 +171,52 @@ class XetReconstructionWindowTests(unittest.TestCase):
         entry = self.entry("https://example.invalid/0", [pack(payload)])
         terms = [{"hash": "x0", "range": {"start": 0, "end": 1}, "unpacked_length": len(payload)}] * 4
         self.assertEqual(self.reconstruct([entry], size=4 * len(payload), terms=terms), payload * 4)
+
+
+class BoundedBody(io.BytesIO):
+    def __init__(self, data, limit):
+        super().__init__(data)
+        self.limit = limit
+        self.reads = []
+
+    def read(self, size=-1):
+        self.reads.append(size)
+        if size is None or not 0 <= size <= self.limit:
+            raise AssertionError(f"Unbounded response read of {size} bytes")
+        return super().read(size)
+
+
+class XetControlResponseTests(unittest.TestCase):
+    file_id = "b" * 64
+
+    def token(self, body):
+        response = BoundedBody(body, (64 << 10) + 1)
+        session = xet._Session("org/demo", "model", "main", "read", None)
+        with patch.object(xet.hub, "_open", return_value=response), \
+                patch.object(xet, "_request", return_value=io.BytesIO()) as request:
+            session.request("/v1/demo")
+        return response, request
+
+    def test_access_token_within_limit_is_used(self):
+        auth = {"casUrl": "https://cas.invalid/", "accessToken": "t" * ((64 << 10) - 128), "exp": 2 ** 40}
+        response, request = self.token(json.dumps(auth).encode())
+        request.assert_called_once_with("https://cas.invalid/v1/demo", token=auth["accessToken"])
+        self.assertTrue(response.reads)
+
+    def test_access_token_is_read_within_its_limit(self):
+        with self.assertRaisesRegex(ValueError, "Oversized Xet access token"):
+            self.token(b'{"casUrl":"' + b"x" * (1 << 20) + b'"}')
+
+    def paths_info(self, body):
+        response = BoundedBody(body, (1 << 20) + 1)
+        with patch.object(xet, "_request", return_value=response):
+            return list(xet.reconstruct("org/demo", "model", "a" * 40, "w.bin", 0, None, None))
+
+    def test_paths_info_within_limit_resolves_file_id(self):
+        entries = [{"path": "w.bin", "xetHash": self.file_id, "pad": "p" * ((1 << 20) - 256)}]
+        self.assertEqual(self.paths_info(json.dumps(entries).encode()), [])
+
+    def test_paths_info_is_read_within_its_limit(self):
+        entries = [{"path": "w.bin", "xetHash": self.file_id, "pad": "p" * (2 << 20)}]
+        with self.assertRaisesRegex(ValueError, "Oversized Hub paths-info response"):
+            self.paths_info(json.dumps(entries).encode())
