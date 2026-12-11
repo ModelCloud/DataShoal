@@ -78,9 +78,15 @@ def _field(table, decode, depth=0):
         fmt = {0: "e", 1: "f", 2: "d"}.get(precision)
         if fmt is None:
             raise ValueError("Invalid Arrow floating-point precision")
-    elif kind not in (4, 5, 12, 19, 20, 21):
+    elif kind not in (4, 5, 12, 19, 20, 21) and (decode or kind not in (6, 13)):
         raise ValueError(f"Unsupported Arrow IPC fixture field type {kind}")
-    return kind, fmt, [_field(c, decode, depth + 1) for c in table.children(5)]
+    children = table.children(5)
+    if kind in (12, 21):
+        if len(children) != 1:
+            raise ValueError("Arrow list fields require one child")
+    elif kind != 13 and children:
+        raise ValueError("Arrow scalar fields cannot have children")
+    return kind, fmt, [_field(child, decode, depth + 1) for child in children]
 
 
 def _offset_pairs(data, width, limit):
@@ -124,12 +130,18 @@ _arrow_values = accelerate(_arrow_values, "arrow_values")
 
 def _array(field, nodes, buffers, body_length, read_body, decode):
     kind, fmt, children = field
-    count, nulls = next(nodes)
+    node = next(nodes, None)
+    if node is None:
+        raise ValueError("Missing Arrow field node")
+    count, nulls = node
     if not 0 <= nulls <= count <= (1 << 26):
         raise ValueError("Invalid Arrow field length")
 
     def buffer_span():
-        offset, length = next(buffers)
+        span = next(buffers, None)
+        if span is None:
+            raise ValueError("Missing Arrow buffer")
+        offset, length = span
         if offset < 0 or length < 0 or offset > body_length or length > body_length - offset:
             raise ValueError("Invalid Arrow buffer")
         return offset, length
@@ -137,6 +149,14 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
     valid = buffer_span()
     if nulls and valid[1] < (count + 7) // 8:
         raise ValueError("Missing Arrow validity bits")
+    if kind == 13:
+        # An unselected struct owns only its validity buffer. Its children
+        # occupy the following field nodes and buffers in depth-first order.
+        for child in children:
+            _, child_count = _array(child, nodes, buffers, body_length, read_body, False)
+            if child_count != count:
+                raise ValueError("Arrow struct child length mismatch")
+        return None, count
     validity = read_body(*valid) if decode and nulls else None
     data = buffer_span()
     values = None
@@ -148,6 +168,9 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
     elif kind == 3:
         if data[1] < struct.calcsize("<" + fmt) * count:
             raise ValueError("Invalid Arrow floating-point buffer")
+    elif kind == 6:
+        if data[1] < (count + 7) // 8:
+            raise ValueError("Invalid Arrow boolean buffer")
     else:
         width = 8 if kind in (19, 20, 21) else 4
         if data[1] != width * (count + 1):
@@ -230,6 +253,8 @@ def _batches(path, columns, *, wanted=None):
                         raise ValueError("Arrow record batch length mismatch")
                     if decode:
                         selected[name] = values
+                if next(nodes, None) is not None or next(buffers, None) is not None:
+                    raise ValueError("Unexpected Arrow field nodes or buffers")
                 if read_all:
                     del body
                 else:

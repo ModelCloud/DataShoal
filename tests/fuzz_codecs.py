@@ -202,7 +202,7 @@ def check_case(rng, root, native, pool):
         assert path.read_bytes() == saved
 
     # Alter a Parquet payload byte while preserving its index and page structure.
-    from test_parquet import ARROW, ARROW_WITH_FLOATS, ARROW_WITH_NULL_UTF8, PARQUET, ROWS
+    from test_parquet import ARROW, ARROW_WITH_BOOL_STRUCT, ARROW_WITH_FLOATS, ARROW_WITH_NULL_UTF8, PARQUET, ROWS
 
     encoded = bytearray(base64.b64decode(PARQUET))
     encoded[28] ^= 1 << rng.randrange(8)
@@ -245,6 +245,7 @@ def check_case(rng, root, native, pool):
         (ARROW, ["ids"], [{"ids": row["ids"]} for row in ROWS]),
         (ARROW_WITH_FLOATS, ["text"], [{"text": "a"}, {"text": "海"}]),
         (ARROW_WITH_NULL_UTF8, ["text"], [{"text": None}, {"text": "a"}]),
+        (ARROW_WITH_BOOL_STRUCT, ["id"], [{"id": 41}, {"id": 42}, {"id": 43}]),
     ):
         wire = base64.b64decode(fixture)
         arrow.write_bytes(wire)

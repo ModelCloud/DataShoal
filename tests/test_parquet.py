@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from datashoal import ArrowIPC, Parquet, hf_compat, load
 from datashoal import _compact, _jit
-from datashoal.arrow import _arrow_values
+from datashoal.arrow import _array, _arrow_values
 from datashoal._mapped import MappedReader
 
 # Independent PyArrow 26 fixtures. The Parquet has V2 pages, Snappy,
@@ -43,6 +43,32 @@ ARROW_WITH_NULL_UTF8 = (
     "GAAAAAAAAAACAAAAAAAAACAAAAAAAAAAAQAAAAAAAAAoAAAAAAAAABgAAAAAAAAAQAAAAAAAAAACAAAAAAAAAAAAAAACAAAA"
     "AgAAAAAAAAABAAAAAAAAAAIAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAAAAAABAAAAAgAAAAAAAAD/YQAAAAAAAAIAAAAAAAAA"
     "AAAAAAAAAAABAAAAAAAAAAIAAAAAAAAA/2EAAAAAAAD/////AAAAAA=="
+)
+ARROW_WITH_BOOL_STRUCT = (
+    "/////+gBAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAMAAACIAQAAPAAAAAQAAACU/v//"
+    "AAABAhAAAAAcAAAABAAAAAAAAAACAAAAaWQAAAgADAAIAAcACAAAAAAAAAFAAAAAyP7//wAAAQ0cAAAAJAAAAAQAAAADAAAA"
+    "+AAAAKAAAAAUAAAABwAAAHByb2ZpbGUAxP7///z+//8AAAENGAAAACAAAAAEAAAAAgAAAEAAAAAUAAAABQAAAGlubmVyAAAA"
+    "9P7//yz///8AAAENEAAAABgAAAAEAAAAAAAAAAUAAABlbXB0eQAAABz///9U////AAABAxAAAAAcAAAABAAAAAAAAAAFAAAA"
+    "c2NvcmUABgAIAAYABgAAAAAAAgCE////AAABDBQAAAAcAAAABAAAAAEAAAAUAAAABQAAAGZsYWdzAAAAeP///7D///8AAAEG"
+    "EAAAABgAAAAEAAAAAAAAAAQAAABpdGVtAAAAAKD////Y////AAABBRAAAAAYAAAABAAAAAAAAAAFAAAAbGFiZWwAAADI////"
+    "EAAUAAgABgAHAAwAAAAQABAAAAAAAAEGEAAAABwAAAAEAAAAAAAAAAYAAABhY3RpdmUAAAQABAAEAAAAAAAAAP/////oAQAA"
+    "FAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABgAAACIAAAAAAAAAAAACgAYAAwABAAIAAoAAAAcAQAAEAAAAAIAAAAAAAAA"
+    "AAAAABAAAAAAAAAAAAAAAAEAAAAAAAAACAAAAAAAAAABAAAAAAAAABAAAAAAAAAAAQAAAAAAAAAYAAAAAAAAAAAAAAAAAAAA"
+    "GAAAAAAAAAAMAAAAAAAAACgAAAAAAAAAGgAAAAAAAABIAAAAAAAAAAAAAAAAAAAASAAAAAAAAAAMAAAAAAAAAFgAAAAAAAAA"
+    "AQAAAAAAAABgAAAAAAAAAAEAAAAAAAAAaAAAAAAAAAAAAAAAAAAAAGgAAAAAAAAAAAAAAAAAAABoAAAAAAAAABAAAAAAAAAA"
+    "eAAAAAAAAAAAAAAAAAAAAHgAAAAAAAAAAAAAAAAAAAB4AAAAAAAAABAAAAAAAAAAAAAAAAkAAAACAAAAAAAAAAEAAAAAAAAA"
+    "AgAAAAAAAAABAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAABAAAAAAAAAAIAAAAAAAAA"
+    "AAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAAAAAA"
+    "AQAAAAAAAAAAAAAAGgAAABoAAAAAAAAAdW5zZWxlY3RlZCBJUEMgY2hpbGQgYnl0ZXMAAAAAAAAAAAAAAgAAAAIAAAAAAAAA"
+    "AgAAAAAAAAACAAAAAAAAAAAAAAAAAPg/AAAAAAAAAAApAAAAAAAAACoAAAAAAAAA/////+gBAAAUAAAAAAAAAAwAFgAGAAUA"
+    "CAAMAAwAAAAAAwQAGAAAADgAAAAAAAAAAAAKABgADAAEAAgACgAAABwBAAAQAAAAAQAAAAAAAAAAAAAAEAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAA"
+    "EAAAAAAAAAAGAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAYAAAAAAAAAAgAAAAAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAA"
+    "AAAAAAAAAAAgAAAAAAAAAAEAAAAAAAAAKAAAAAAAAAAAAAAAAAAAACgAAAAAAAAACAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAA"
+    "MAAAAAAAAAAAAAAAAAAAADAAAAAAAAAACAAAAAAAAAAAAAAACQAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA"
+    "AQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAA"
+    "AAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYAAABzZWNvbmQAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAACsAAAAAAAAA/////wAAAAA="
 )
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
@@ -170,6 +196,47 @@ class ParquetTests(unittest.TestCase):
                     ArrowIPC.load(path, columns=["half"]).collect()
                 with self.assertRaisesRegex(ValueError, "Unsupported Arrow IPC fixture field type 3"):
                     ArrowIPC.load(path).collect()
+
+    def test_arrow_projects_past_boolean_and_struct_columns(self):
+        path = self.path.with_suffix(".arrow")
+        wire = base64.b64decode(ARROW_WITH_BOOL_STRUCT)
+        path.write_bytes(wire)
+        rows = [{"id": 41}, {"id": 42}, {"id": 43}]
+        payload = b"unselected IPC child bytes"
+        offset = wire.index(payload)
+        read = MappedReader.read
+
+        def read_selected(reader, size):
+            start = reader.tell()
+            data = read(reader, size)
+            self.assertTrue(start >= offset + len(payload) or start + len(data) <= offset)
+            return data
+
+        with patch.object(MappedReader, "read", read_selected):
+            self.assertEqual(ArrowIPC.load(path, columns=["id"]).collect(), rows)
+            rng = random.Random(91)
+            self.assertEqual(
+                ArrowIPC.sample([path], 3, rng=rng, columns=["id"]),
+                random.Random(91).sample(rows, 3),
+            )
+        for name, kind in (("active", 6), ("profile", 13)):
+            with self.assertRaisesRegex(ValueError, f"Unsupported Arrow IPC fixture field type {kind}"):
+                ArrowIPC.load(path, columns=[name]).collect()
+
+    def test_arrow_skipped_boolean_and_struct_metadata_is_validated(self):
+        def unexpected_read(*args):
+            self.fail("Projection tried to read an unselected payload")
+
+        boolean = (6, "", ())
+        struct_field = (13, "", (boolean,))
+        with self.assertRaisesRegex(ValueError, "Invalid Arrow boolean buffer"):
+            _array(boolean, iter([(9, 0)]), iter([(0, 0), (0, 1)]), 1, unexpected_read, False)
+        with self.assertRaisesRegex(ValueError, "Arrow struct child length mismatch"):
+            _array(struct_field, iter([(1, 0), (0, 0)]), iter([(0, 0)] * 3), 0, unexpected_read, False)
+        with self.assertRaisesRegex(ValueError, "Missing Arrow field node"):
+            _array(struct_field, iter([(1, 0)]), iter([(0, 0)]), 0, unexpected_read, False)
+        with self.assertRaisesRegex(ValueError, "Missing Arrow buffer"):
+            _array(boolean, iter([(1, 0)]), iter([(0, 0)]), 0, unexpected_read, False)
 
     def test_read_write(self):
         schema = {"turns": [{"content": "string", "ids": ["int32"]}], "done": "bool", "raw": "binary"}
