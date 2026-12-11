@@ -64,7 +64,7 @@ class SafeTensorsHandle:
         self._limits = _DEFAULT_LIMITS if limits is None else limits
         self._index = CheckpointIndex([os.fspath(path)], limits=self._limits)
 
-        self._metadata = parse_safetensors(os.fspath(path)).wire.metadata
+        self._metadata = parse_safetensors(os.fspath(path), limits=self._limits).wire.metadata
 
     def __enter__(self) -> "SafeTensorsHandle":
         return self

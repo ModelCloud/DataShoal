@@ -423,6 +423,22 @@ class SafeTensorsTests(unittest.TestCase):
             hf_compat.safe_open(self.path, framework="pt", limits=object())
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_compat_safe_open_uses_custom_rank_limit_for_metadata(self):
+        from datashoal import hf_compat
+
+        from datashoal.tensor_layout import UnsafeCheckpointError
+
+        rank = 33
+        budget = st.TensorLimits(max_rank=rank)
+        tensor = st.wire.TensorData("U8", (1,) * rank, b"x")
+        st.save(self.path, {"x": tensor}, metadata={"format": "pt"}, limits=budget)
+        with self.assertRaises(UnsafeCheckpointError):
+            hf_compat.safe_open(self.path, limits=st.TensorLimits(max_rank=rank - 1))
+        with hf_compat.safe_open(self.path, limits=budget) as handle:
+            self.assertEqual(handle.keys(), ["x"])
+            self.assertEqual(handle.metadata(), {"format": "pt"})
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_compat_safe_open_reads_integer_rows_within_budget(self):
         import torch
 
