@@ -21,6 +21,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
 
+import datashoal
 from datashoal import hf_compat, load
 from test_hub import COMMIT, Response
 from test_parquet import ARROW, ARROW_WITH_PADDED_INTEGERS, ROWS
@@ -150,7 +151,7 @@ class ShardTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-c", script, str(path), kind],
                     capture_output=True, text=True, timeout=120,
-                    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                    env={**os.environ, "PYTHONPATH": str(Path(datashoal.__file__).resolve().parents[1])},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertLess(int(result.stdout), 4096)
