@@ -232,6 +232,15 @@ class ParquetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Unsupported Arrow IPC fixture field type 3"):
                     ArrowIPC.load(path).collect()
 
+    def test_arrow_sample_validates_count_before_opening_shards(self):
+        missing = self.path.with_suffix(".arrow")
+        rng = random.Random(91)
+        state = rng.getstate()
+        self.assertEqual(ArrowIPC.sample([missing], 0, rng=rng), [])
+        with self.assertRaisesRegex(ValueError, "count must be nonnegative"):
+            ArrowIPC.sample([missing], -1, rng=rng)
+        self.assertEqual(rng.getstate(), state)
+
     def test_arrow_projects_past_boolean_and_struct_columns(self):
         path = self.path.with_suffix(".arrow")
         wire = base64.b64decode(ARROW_WITH_BOOL_STRUCT)

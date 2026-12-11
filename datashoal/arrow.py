@@ -280,6 +280,10 @@ def _load(path, *, columns=None):
 
 def _sample(paths, count, *, rng, columns=None):
     """Sample rows in RNG order, reading bodies only for selected record batches."""
+    if count < 0:
+        raise ValueError("count must be nonnegative")
+    if count == 0:
+        return []
     columns = None if columns is None else tuple(columns)
     files = [(p, sum(n for n, _ in _batches(p, ()))) for p in paths]
     total = sum(n for _, n in files)
