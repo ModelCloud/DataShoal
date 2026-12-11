@@ -442,6 +442,27 @@ class SafeTensorsTests(unittest.TestCase):
                 handle.get_tensor("x")
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_compat_safe_open_rejects_excess_full_slice_indices(self):
+        import torch
+
+        from datashoal import hf_compat
+
+        vector = torch.arange(3, dtype=torch.uint8)
+        matrix = torch.arange(6, dtype=torch.uint8).reshape(3, 2)
+        st.save(self.path, {"vector": vector, "matrix": matrix})
+        with hf_compat.safe_open(self.path, limits=st.TensorLimits(max_materialized_bytes=2)) as handle:
+            vector_view = handle.get_slice("vector")
+            matrix_view = handle.get_slice("matrix")
+            torch.testing.assert_close(vector_view[:1], vector[:1])
+            torch.testing.assert_close(matrix_view[:1, :], matrix[:1, :])
+            with self.assertRaises(IndexError):
+                vector_view[:1, :]
+            with self.assertRaises(IndexError):
+                matrix_view[:1, :, :]
+            with self.assertRaises(IndexError):
+                matrix_view[0, :, :]
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_packed_ref_metadata_matches_reads(self):
         import torch
 
