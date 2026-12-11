@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Lock
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -335,7 +336,8 @@ def _resolve_commit(repo, revision, offline, token, *, force=False):
             if offline:
                 raise
     commit = _info(repo, revision, token)["sha"]
-    _save_ref(root, revision, commit)
+    if not force:
+        _save_ref(root, revision, commit)
     return commit
 
 
@@ -351,8 +353,14 @@ def _splits(repo, config, commit, token, offline):
     return [entry["split"] for entry in response["splits"]]
 
 
-def _split_rows(repo, config, split, commit, token, offline, *, force=False):
+def _split_rows(repo, config, split, commit, token, offline, *, force=False, refresh_revision=None):
+    publish = refresh_revision is not None and refresh_revision != commit
+    if publish:
+        ref_root = _repo_dir(repo)
+        ref_lock = Lock()
+
     def rows():
+        nonlocal publish
         offset = 0
         while True:
             params = dict(config=config, split=split, offset=offset, length=100)
@@ -361,6 +369,11 @@ def _split_rows(repo, config, split, commit, token, offline, *, force=False):
                 yield item["row"]
             offset += len(page["rows"])
             if offset == page["num_rows_total"]:
+                if refresh_revision is not None and refresh_revision != commit:
+                    with ref_lock:
+                        if publish:
+                            _save_ref(ref_root, refresh_revision, commit)
+                            publish = False
                 return
 
     return Dataset(rows)

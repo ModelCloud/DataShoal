@@ -195,6 +195,50 @@ class HubTests(unittest.TestCase):
         with patch("datashoal.hub._open", side_effect=metadata), patch("datashoal.xet.reconstruct", return_value=[data]):
             self.assertEqual(fetch(DownloadConfig(force=True)).read_bytes(), data)
 
+    def test_forced_split_refresh_publishes_branch_after_complete_iteration(self):
+        repo = "demo/rows"
+        new_commit = "b" * 40
+        ref = Path(self.home) / "hub/datasets--demo--rows/refs/main"
+        phase = COMMIT
+        fail_last_page = False
+
+        def server(url, token):
+            if "/revision/" in url:
+                return Response(json.dumps({"sha": phase}).encode())
+            if phase == COMMIT:
+                offset, total, value = 0, 1, 1
+            elif "offset=0" in url:
+                offset, total, value = 0, 2, 2
+            elif fail_last_page:
+                raise OSError("unavailable final page")
+            else:
+                offset, total, value = 1, 2, 3
+            response = Response(json.dumps({
+                "rows": [{"row_idx": offset, "row": {"id": value}}],
+                "num_rows_total": total,
+            }).encode())
+            response.headers = {"X-Revision": phase}
+            return response
+
+        def fetch(download=False):
+            return load(repo, type="dataset", split="train", download=download)
+
+        with patch("datashoal.hub._open", side_effect=server):
+            self.assertEqual(fetch(True).collect(), [{"id": 1}])
+            phase = new_commit
+            refresh = fetch(DownloadConfig(force=True))
+            self.assertEqual(ref.read_text(), COMMIT)
+            self.assertEqual(refresh.take(1), [{"id": 2}])
+            self.assertEqual(fetch().collect(), [{"id": 1}])
+            fail_last_page = True
+            with self.assertRaisesRegex(OSError, "unavailable final page"):
+                refresh.collect()
+            self.assertEqual(fetch().collect(), [{"id": 1}])
+            fail_last_page = False
+            self.assertEqual(refresh.collect(), [{"id": 2}, {"id": 3}])
+            self.assertEqual(ref.read_text(), new_commit)
+            self.assertEqual(fetch().collect(), [{"id": 2}, {"id": 3}])
+
     def test_force_refreshes_viewer_page(self):
         def page(value):
             return Response(json.dumps({"rows": [{"row_idx": 0, "row": {"id": value}}],
