@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -241,6 +242,42 @@ def _cached_commit(root, revision):
     return commit
 
 
+# Parsed tree manifests, keyed by path and file identity. Loading every shard of a
+# large repository looks each one up in the same manifest, so re-parsing it per
+# lookup made the loop quadratic. Callers must treat returned trees as read-only.
+_TREE_CACHE_SIZE = 4
+_TREES = OrderedDict()
+_TREES_LOCK = Lock()
+
+
+def _cached_tree(root, commit):
+    """Return the file inventory recorded for ``commit``, or None when absent or unknown."""
+    listing = root / "trees" / f"{commit}.json"
+    if not listing.is_file():
+        return None
+    try:
+        handle = listing.open("rb")
+    except FileNotFoundError:
+        return None
+    with handle:
+        key = os.fspath(listing.absolute()), _file_identity(os.fstat(handle.fileno()))
+        with _TREES_LOCK:
+            if key in _TREES:
+                _TREES.move_to_end(key)
+                return _TREES[key]
+        manifest = json.loads(handle.read())
+        # Cache only bytes read from the object the key identifies.
+        unchanged = _file_identity(os.fstat(handle.fileno())) == key[1]
+    tree = manifest["files"] if manifest.get("format_version") == 1 else None
+    if unchanged:
+        with _TREES_LOCK:
+            _TREES[key] = tree
+            _TREES.move_to_end(key)
+            while len(_TREES) > _TREE_CACHE_SIZE:
+                _TREES.popitem(last=False)
+    return tree
+
+
 def _info(repo, revision, token, blobs=False, kind="dataset"):
     url = f"{_HUB}/api/{kind}s/{quote(repo)}/revision/{quote(revision, safe='')}"
     with _open(url + ("?blobs=true" if blobs else ""), token) as response:
@@ -394,11 +431,7 @@ def _artifact(repo, kind, filename, revision, token, allow_download, *, force=Fa
     tree = None
     if commit:
         snap = root / "snapshots" / commit
-        listing = root / "trees" / f"{commit}.json"
-        if listing.is_file():
-            manifest = json.loads(listing.read_bytes())
-            if manifest.get("format_version") == 1:
-                tree = manifest["files"]
+        tree = _cached_tree(root, commit)
         if filename is not None and (snap / filename).is_file():
             if tree is None or (filename in tree and (snap / filename).stat().st_size == tree[filename]["size"]):
                 return snap / filename

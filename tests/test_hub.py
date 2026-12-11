@@ -713,6 +713,47 @@ class HubTests(unittest.TestCase):
                 self.assertEqual(os.stat(published).st_mode & 0o777, expected)
 
 
+    def test_cached_file_lookups_parse_the_tree_manifest_once(self):
+        # Opening each shard of a large cached repository must not re-parse the
+        # whole tree manifest per shard, which made loading every shard quadratic.
+        repo = Path(self.home) / "hub/datasets--demo--many"
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs/main").write_text(COMMIT)
+        snapshot = repo / "snapshots" / COMMIT
+        (snapshot / "data").mkdir(parents=True)
+        names = [f"data/train-{index:05d}-of-00040.jsonl" for index in range(40)]
+        for name in names:
+            (snapshot / name).write_bytes(b'{"a": 1}\n')
+        manifest = repo / "trees" / f"{COMMIT}.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"format_version": 1, "files": {
+            name: {"blob_id": "b" * 40, "size": 9} for name in names}}))
+        listing = manifest.read_bytes()
+        decode = json.loads
+        parses = []
+
+        def counting_loads(data, *args, **kwargs):
+            if data == listing:
+                parses.append(data)
+            return decode(data, *args, **kwargs)
+
+        with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")), \
+                patch("json.loads", side_effect=counting_loads):
+            for name in names:
+                self.assertEqual(load("demo/many", type="dataset", file=name).collect(), [{"a": 1}])
+            self.assertEqual(len(load("demo/many", type="dataset", split="train").collect()), 40)
+            self.assertEqual(hf_compat.snapshot_download("demo/many", repo_type="dataset"), str(snapshot))
+        self.assertEqual(len(parses), 1)
+
+        # A rewritten manifest is a different file and is read again: the cached
+        # shard no longer matches its recorded size, so the offline lookup fails.
+        manifest.write_text(json.dumps({"format_version": 1, "files": {
+            name: {"blob_id": "b" * 40, "size": 10} for name in names}}))
+        with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")):
+            with self.assertRaises(FileNotFoundError):
+                load("demo/many", type="dataset", file=names[0])
+
+
 class HubRedirectTests(unittest.TestCase):
     """Run the real urllib transport against local servers standing in for the Hub."""
 
