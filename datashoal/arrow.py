@@ -75,7 +75,9 @@ def _field(table, decode, depth=0):
     fmt = ""
     if kind == 2:
         integer = table.child(3)
-        fmt = {8: "b", 16: "h", 32: "i", 64: "q"}[integer.scalar(0, "i")]
+        fmt = {8: "b", 16: "h", 32: "i", 64: "q"}.get(integer.scalar(0, "i"))
+        if fmt is None:
+            raise ValueError("Invalid Arrow integer width")
         if not integer.scalar(1, "B"):
             fmt = fmt.upper()
     elif kind == 3 and not decode:
@@ -228,7 +230,8 @@ def _batches(path, columns, *, wanted=None, row_limit=None, expected_identity=No
         end = stream.source.size
         while (row_limit is None or row_limit > 0) and (prefix := stream.read(4)):
             size = int.from_bytes(exact(stream, 4) if prefix == b"\xff" * 4 else prefix, "little")
-            if len(prefix) != 4 or size > 16 << 20:
+            # A metadata frame begins with its 4-byte root table offset.
+            if len(prefix) != 4 or size > 16 << 20 or 0 < size < 4:
                 raise ValueError("Invalid Arrow stream frame")
             if size == 0:
                 break

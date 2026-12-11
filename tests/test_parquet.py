@@ -329,6 +329,30 @@ class ParquetTests(unittest.TestCase):
         path.write_bytes(wire[:schema_end])
         self.assertEqual(ArrowIPC.load(path).collect(), [])
 
+    def test_arrow_rejects_malformed_frames_and_integer_widths_as_value_errors(self):
+        path = self.path.with_suffix(".arrow")
+        # A metadata frame shorter than its 4-byte root offset.
+        for size in (1, 2, 3):
+            with self.subTest(frame_size=size):
+                path.write_bytes(b"\xff\xff\xff\xff" + pack("<I", size) + bytes(size) + bytes(8))
+                with self.assertRaisesRegex(ValueError, "Invalid Arrow stream frame"):
+                    ArrowIPC.load(path).collect()
+
+        # Rewrite the schema's Int.bitWidth to values Arrow does not define.
+        wire = bytearray(base64.b64decode(ARROW_WITH_PADDED_INTEGERS))
+        metadata = bytes(wire[8 : 8 + int.from_bytes(wire[4:8], "little")])
+        message = arrow._Table(metadata, int.from_bytes(metadata[:4], "little"))
+        (field,) = message.child(2).children(1)
+        width = 8 + field.child(3).field(0)
+        self.assertEqual(int.from_bytes(wire[width : width + 4], "little", signed=True), 64)
+        for bits in (0, 7, 12, 128, -1):
+            wire[width : width + 4] = pack("<i", bits)
+            path.write_bytes(wire)
+            for columns in (None, ["id"]):
+                with self.subTest(bits=bits, columns=columns):
+                    with self.assertRaisesRegex(ValueError, "Invalid Arrow integer width"):
+                        ArrowIPC.load(path, columns=columns).collect()
+
     def test_arrow_rejects_duplicate_selected_names(self):
         path = self.path.with_suffix(".arrow")
         path.write_bytes(base64.b64decode(ARROW_DUPLICATE_NAMES))
