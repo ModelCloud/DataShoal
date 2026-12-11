@@ -1,73 +1,60 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
-"""Independent cursors over bounded, read-only regions of one open file."""
+"""Independent cursors over one open binary shard.
+
+Cursors use positional reads instead of memory mappings. Another process can
+truncate or rewrite a shard while it is open. A mapped page past the new end of
+file raises SIGBUS and kills the interpreter. A short read raises ValueError.
+"""
 
 import io
-import mmap
 import os
 import stat
-import sys
 from contextlib import contextmanager
 from threading import Lock
 
-# Round to a mapping boundary on every supported platform.
-_WINDOW = max(8 << 20, mmap.ALLOCATIONGRANULARITY)
-_UNTRACKED_MMAP = os.name == "posix" and sys.implementation.name == "cpython" and sys.version_info >= (3, 13)
-
 
 class _Source:
-    def __init__(self, file, window=None):
+    def __init__(self, file):
         self.file = file
         self.fd = file.fileno()
         self.size = os.fstat(self.fd).st_size
-        self.window = _WINDOW if window is None else max(window, mmap.ALLOCATIONGRANULARITY)
-        self.lock = Lock()
-        self.windows = {}
+        # Without pread (Windows), seek and read must not interleave across cursors.
+        self.lock = None if hasattr(os, "pread") else Lock()
 
-    def acquire(self, offset):
-        with self.lock:
-            entry = self.windows.get(offset)
-            if entry is None:
-                length = min(self.window, self.size - offset)
-                options = {"trackfd": False} if _UNTRACKED_MMAP else {}
-                region = mmap.mmap(self.fd, length, access=mmap.ACCESS_READ, offset=offset, **options)
-                entry = self.windows[offset] = [region, 0]
-            entry[1] += 1
-            return entry[0]
-
-    def release(self, offset):
-        with self.lock:
-            entry = self.windows[offset]
-            entry[1] -= 1
-            if entry[1] == 0:
-                entry[0].close()
-                del self.windows[offset]
+    def read(self, size, offset):
+        """Read up to size bytes at offset; a file truncated since opening returns fewer."""
+        parts = []
+        while size:
+            if self.lock is None:
+                piece = os.pread(self.fd, size, offset)
+            else:
+                with self.lock:
+                    os.lseek(self.fd, offset, os.SEEK_SET)
+                    piece = os.read(self.fd, size)
+            if not piece:
+                break
+            if not parts and len(piece) == size:
+                return piece
+            parts.append(piece)
+            size -= len(piece)
+            offset += len(piece)
+        return b"".join(parts)
 
 
 class MappedReader(io.RawIOBase):
-    """One window per cursor. Returned bytes never borrow a mapping."""
+    """One position per cursor over a shared descriptor. Returned bytes are owned copies."""
 
     def __init__(self, source):
         super().__init__()
         self.source = source
         self.pos = 0
-        self.offset = 0
-        self.region = None
 
     def fileno(self):
         return self.source.fd
 
     def fork(self):
         return MappedReader(self.source)
-
-    def release(self):
-        if self.region is not None:
-            self.source.release(self.offset)
-            self.region = None
-
-    def close(self):
-        self.release()
-        super().close()
 
     def readable(self):
         return True
@@ -89,38 +76,8 @@ class MappedReader(io.RawIOBase):
             raise ValueError("Invalid seek mode")
         if offset < 0:
             raise ValueError("Negative seek offset")
-        if self.region is not None and not self.offset <= offset < self.offset + len(self.region):
-            self.release()
         self.pos = offset
         return offset
-
-    def _map(self):
-        if self.closed:
-            raise ValueError("Read from closed mapped cursor")
-        if self.region is None:
-            self.offset = (self.pos // self.source.window) * self.source.window
-            self.region = self.source.acquire(self.offset)
-        return self.pos - self.offset
-
-    def decode_snappy(self, length, size, codec):
-        if length > 0 and length <= self.source.size - self.pos:
-            start = self._map()
-            if length <= len(self.region) - start:
-                data = codec.snappy_region(self.region, start, length, size)
-                self.pos += length
-                if start + length == len(self.region):
-                    self.release()
-                return data
-        return codec.snappy(self.read(length), size)
-
-    def _piece(self, count):
-        start = self._map()
-        stop = min(start + count, len(self.region))
-        piece = self.region[start:stop]
-        self.pos += stop - start
-        if stop == len(self.region):
-            self.release()
-        return piece
 
     def read(self, size=-1):
         self._checkClosed()
@@ -128,15 +85,13 @@ class MappedReader(io.RawIOBase):
         size = remaining if size < 0 else min(size, remaining)
         if not size:
             return b""
-        first = self._piece(size)
-        if len(first) == size:
-            return first
-        output = io.BytesIO()
-        output.write(first)
-        del first
-        while output.tell() < size:
-            output.write(self._piece(size - output.tell()))
-        return output.getvalue()
+        data = self.source.read(size, self.pos)
+        if len(data) != size:
+            # The size recorded at open bounds every read; a shorter file was
+            # truncated or rewritten underneath this cursor.
+            raise ValueError(f"Binary shard truncated while reading: {self.source.file.name}")
+        self.pos += size
+        return data
 
     def readinto(self, buffer):
         self._checkClosed()
@@ -150,12 +105,12 @@ class MappedReader(io.RawIOBase):
 
 
 @contextmanager
-def mapped_file(path, *, window=None):
+def mapped_file(path):
     def opener(name, flags):
         return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
     with open(path, "rb", opener=opener) as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise ValueError("Mapped binary shards require a regular file")
-        with MappedReader(_Source(file, window)) as cursor:
+        with MappedReader(_Source(file)) as cursor:
             yield cursor
