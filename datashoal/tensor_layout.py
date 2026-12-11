@@ -3,6 +3,7 @@
 """Immutable SafeTensors byte layouts for sharding and indexed reads."""
 
 import os
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass
 from threading import Lock
@@ -54,13 +55,32 @@ class StoredTensor:
     identity: tuple
 
 
+_CACHE_MAX_ENTRIES = 64
+_CACHE_MAX_BYTES = 32 << 20
 _cache = OrderedDict()
 _lock = Lock()
 _cached_bytes = 0
 
 
+def _string_bytes(text):
+    return sys.getsizeof(text, 0) or 80 + 4 * len(text)
+
+
+def _layout_bytes(layout):
+    # Allow for the layout, cache key and entry, mappings and file identity.
+    size = 1024 + _string_bytes(layout.path)
+    for name, tensor in layout.wire.tensors.items():
+        # Include the mapping entry, descriptor and shape tuples, and the
+        # offsets. Each axis adds a tuple slot and a potentially distinct int.
+        size += 256 + 48 * len(tensor.shape) + _string_bytes(name) + _string_bytes(tensor.dtype)
+    if layout.wire.metadata is not None:
+        for key, value in layout.wire.metadata.items():
+            size += 64 + _string_bytes(key) + _string_bytes(value)
+    return size
+
+
 def layout(path, *, limits=_DEFAULT_LIMITS):
-    """Inspect a local shard. Bound the cache by both entry count and encoded header bytes."""
+    """Inspect a local shard, caching layouts by identity and estimated retained size."""
     global _cached_bytes
     path = os.fspath(path)
     identity = file_identity(os.stat(path))
@@ -69,7 +89,7 @@ def layout(path, *, limits=_DEFAULT_LIMITS):
         cached = _cache.get(key)
         if cached is not None:
             _cache.move_to_end(key)
-            return cached
+            return cached[0]
     try:
         with _load_archive(path, limits=limits) as archive:
             opened_identity = file_identity(os.fstat(archive._file.fileno()))
@@ -78,11 +98,17 @@ def layout(path, *, limits=_DEFAULT_LIMITS):
         raise UnsafeCheckpointError(f"{path}: {exc}") from exc
     if identity != result.identity:
         raise UnsafeCheckpointError("Source changed during header validation")
-    key = (path, identity, limits)
+    weight = _layout_bytes(result)
+    if weight > _CACHE_MAX_BYTES:
+        return result
     with _lock:
-        if key not in _cache and result.wire.data_start <= 16 << 20:
-            _cache[key] = result
-            _cached_bytes += result.wire.data_start
-            while len(_cache) > 64 or _cached_bytes > 16 << 20:
-                _cached_bytes -= _cache.popitem(last=False)[1].wire.data_start
+        cached = _cache.get(key)
+        if cached is not None:
+            _cache.move_to_end(key)
+            return cached[0]
+        _cache[key] = (result, weight)
+        _cached_bytes += weight
+        while len(_cache) > _CACHE_MAX_ENTRIES or _cached_bytes > _CACHE_MAX_BYTES:
+            _, (_, evicted_weight) = _cache.popitem(last=False)
+            _cached_bytes -= evicted_weight
     return result

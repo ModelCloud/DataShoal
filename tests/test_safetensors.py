@@ -584,6 +584,59 @@ class SafeTensorsTests(unittest.TestCase):
         with self.assertRaises(ValueError), st.load(self.path):
             pass
 
+    def test_layout_cache_charges_decoded_descriptors(self):
+        from collections import OrderedDict
+
+        from datashoal import tensor_layout
+
+        tensor = st.wire.TensorData("U8", (1,), b"x")
+        small = self.path.with_name("small.safetensors")
+        other = self.path.with_name("other.safetensors")
+        for path in (small, other):
+            st.save(path, {f"weight{i}": tensor for i in range(7)})
+        st.save(self.path, {f"weight{i}": tensor for i in range(32)})
+        metadata = self.path.with_name("large-metadata.safetensors")
+        st.save(metadata, {}, metadata={"note": "a" * 2000 + "🐋"})
+        budget = 6144
+        with patch.multiple(tensor_layout, _cache=OrderedDict(), _cached_bytes=0,
+                            _CACHE_MAX_BYTES=budget):
+            initial = st.wire.layout(small)
+            self.assertIs(st.wire.layout(small), initial)
+
+            large = st.wire.layout(self.path)
+            self.assertLess(large.wire.data_start, budget)
+            self.assertIsNot(st.wire.layout(self.path), large)
+            long_metadata = st.wire.layout(metadata)
+            self.assertLess(long_metadata.wire.data_start, budget)
+            self.assertIsNot(st.wire.layout(metadata), long_metadata)
+            self.assertIs(st.wire.layout(small), initial)
+
+            second = st.wire.layout(other)
+            self.assertIs(st.wire.layout(other), second)
+            self.assertIsNot(st.wire.layout(small), initial)
+            self.assertLessEqual(tensor_layout._cached_bytes, budget)
+
+    def test_layout_cache_publishes_one_entry_after_concurrent_misses(self):
+        from collections import OrderedDict
+
+        from datashoal import tensor_layout
+
+        tensor = st.wire.TensorData("U8", (1,), b"x")
+        st.save(self.path, {"weight": tensor})
+        rendezvous = threading.Barrier(2)
+
+        def synchronized_load(*args, **kwargs):
+            rendezvous.wait(timeout=5)
+            return implementation._load_archive(*args, **kwargs)
+
+        with patch.multiple(tensor_layout, _cache=OrderedDict(), _cached_bytes=0,
+                            _load_archive=synchronized_load):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = pool.map(st.wire.layout, (self.path, self.path))
+            self.assertIs(first, second)
+            self.assertIs(st.wire.layout(self.path), first)
+            self.assertEqual(len(tensor_layout._cache), 1)
+
     def test_raw_layout_selects_byte_aligned_packed_rows(self):
         for dtype, shape, payload, rows, offset, expected in (
             ("F4", (8,), bytes(range(4)), (2, 6), 1, b"\x01\x02"),
