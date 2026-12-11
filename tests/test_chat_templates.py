@@ -141,6 +141,18 @@ class ChatRendererTests(unittest.TestCase):
         tree = parse_chat_template("{% set roles = 'user', %}")
         self.assertEqual(tree.children[0].children[-1].kind, "collection")
 
+    def test_attr_filter_looks_up_attributes_without_dictionary_keys(self):
+        source = (
+            "{{ row.content }}|{{ row|attr('content') is defined }}|"
+            "{{ (row|attr('get'))('content') }}|"
+            "{% set ns = namespace(content='namespace') %}{{ ns|attr('content') }}|"
+            "{{ row|attr('__class__') is defined }}"
+        )
+        row = {"content": "hello", "get": "mapping key"}
+        self.assertEqual(
+            ChatTemplate(source).render(row=row), "hello|False|hello|namespace|False"
+        )
+
     def test_slices_namespace_and_filter_blocks(self):
         template = ChatTemplate(
             "{% set snippet|trim %} {{ items[1:]|join(',') }} {% endset %}"

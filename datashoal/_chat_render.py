@@ -213,14 +213,14 @@ class _Render:
                 return frame[name]
         return _Callable(name) if name in _GLOBALS else _UNDEFINED
 
-    def member(self, value, name):
+    def member(self, value, name, *, allow_mapping_key=True):
         if name.startswith("_"):
             return _UNDEFINED
         kind = type(value)
         if kind is dict:
             if name in _DICT_METHODS:
                 return _Callable(name, value)
-            return value.get(name, _UNDEFINED)
+            return value.get(name, _UNDEFINED) if allow_mapping_key else _UNDEFINED
         if kind is _Namespace:
             return value.get(name, _UNDEFINED)
         if kind is str and name in _STRING_METHODS:
@@ -581,7 +581,9 @@ class _Render:
             return self.tojson(value, *args, **kwargs)
         if name == "attr":
             (key,) = args
-            return self.member(value, key) if type(key) is str else _UNDEFINED
+            if type(key) is str:
+                return self.member(value, key, allow_mapping_key=False)
+            return _UNDEFINED
         if name == "default" or name == "d":
             default = args[0] if args else kwargs.get("default_value", "")
             use_false = args[1] if len(args) > 1 else kwargs.get("boolean", False)
