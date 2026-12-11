@@ -19,6 +19,12 @@ from ._mapped import mapped_file
 Row = dict[str, Any]
 
 
+def _close_iterator(iterator):
+    close = getattr(iterator, "close", None)
+    if close is not None:
+        close()
+
+
 class _Cursor(Iterator):
     """Serialize advances on this pass, even when the source releases the GIL."""
 
@@ -32,9 +38,7 @@ class _Cursor(Iterator):
 
     def close(self):
         with self._lock:
-            close = getattr(self._iterator, "close", None)
-            if close is not None:
-                close()
+            _close_iterator(self._iterator)
             self._iterator = iter(())
 
 
@@ -49,7 +53,11 @@ class Dataset:
 
     def collect(self) -> list[Row]:
         """Materialize all rows in source order using a private cursor."""
-        return list(self._rows())
+        rows = iter(self._rows())
+        try:
+            return list(rows)
+        finally:
+            _close_iterator(rows)
 
     def _derive(self, operation):
         def rows():
@@ -82,12 +90,12 @@ class Dataset:
         if count == 0:
             return []
         rng = random.Random(seed)
-        rows = iter(self)
-        reservoir = list(islice(rows, count))
-        for index, row in enumerate(rows, start=count):
-            slot = rng.randrange(index + 1)
-            if slot < count:
-                reservoir[slot] = row
+        with closing(iter(self)) as rows:
+            reservoir = list(islice(rows, count))
+            for index, row in enumerate(rows, start=count):
+                slot = rng.randrange(index + 1)
+                if slot < count:
+                    reservoir[slot] = row
         rng.shuffle(reservoir)
         return reservoir
 

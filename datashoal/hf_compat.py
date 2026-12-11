@@ -104,7 +104,8 @@ class Dataset(Sequence):
         return {k: deepcopy(row.get(k)) for k in self._names}
 
     def select(self, indices, *, keep_in_memory=True):
-        subset = Dataset(self._rows[i] for i in indices)
+        subset = Dataset(())
+        subset._rows = [self._rows[i] for i in indices]
         subset._names = self.column_names
         return subset
 
@@ -230,7 +231,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
 
         def source(key):
             return load(path, type="dataset", config=config, split=key, revision=commit,
-                        token=token, download=not offline)
+                        token=token, download=not offline), None
 
         keys = [selected] if selected is not None else hub._splits(path, config, commit, token, offline)
     else:
@@ -263,10 +264,10 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
                     shard = hub._artifact(path, "dataset", str(item), commit, token, not offline) if remote else item
                     yield from _read(shard, readers=readers)
 
-            return RowStream(rows)
+            return RowStream(rows), None if remote else paths
 
     def build(key):
-        rows = source(key)
+        rows, paths = source(key)
         if prefix:
             count = int(prefix[2])
             if not prefix[3]:
@@ -276,16 +277,20 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
             if count == 0:
                 return IterableDataset(tuple) if streaming else Dataset(())
             if count < 100:
-                if streaming:
-                    def percentage_rows():
-                        size = sum(1 for _ in rows)
-                        limit = round(size * count / 100)
-                        if limit:
-                            with closing(iter(rows)) as cursor:
-                                yield from islice(cursor, limit)
+                def percentage_rows():
+                    with closing(iter(rows)) as cursor:
+                        size = sum(1 for _ in cursor)
+                    limit = round(size * count / 100)
+                    if limit:
+                        with closing(iter(rows)) as cursor:
+                            yield from islice(cursor, limit)
 
+                if streaming:
                     return IterableDataset(percentage_rows)
-                materialized = list(rows)
+                if paths is None or all(path.is_file() and _suffix(path) not in readers for path in paths):
+                    return Dataset(percentage_rows())
+                # Special streams and custom readers can be single-pass sources.
+                materialized = rows.collect()
                 return Dataset(islice(materialized, round(len(materialized) * count / 100)))
         return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
 

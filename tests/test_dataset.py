@@ -103,6 +103,36 @@ class DatasetTests(unittest.TestCase):
         rows.close()
         self.assertTrue(source.closed)
 
+    def test_complete_reads_close_owned_iterators_on_success_and_failure(self):
+        class Rows:
+            def __init__(self, error):
+                self.error = error
+                self.index = 0
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self.index += 1
+                if self.index == 1:
+                    return {"id": 1}
+                if self.error:
+                    raise ValueError("source failed")
+                raise StopIteration
+
+            def close(self):
+                self.closed = True
+
+        for operation in (lambda ds: ds.collect(), lambda ds: ds.sample(1, seed=1)):
+            source = Rows(error=False)
+            self.assertEqual(operation(Dataset(lambda: source)), [{"id": 1}])
+            self.assertTrue(source.closed)
+            source = Rows(error=True)
+            with self.assertRaisesRegex(ValueError, "source failed"):
+                operation(Dataset(lambda: source))
+            self.assertTrue(source.closed)
+
     def test_transforms_and_partial_batches(self):
         ds = Dataset(lambda: ({"id": i} for i in range(6)))
         texts = ds.filter(lambda row: row["id"] % 2 == 0).map(lambda row: {"text": str(row["id"])})
