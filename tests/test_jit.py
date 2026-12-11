@@ -95,6 +95,27 @@ with patch("datashoal._jit.subprocess.run", side_effect=invoke) as compiler:
                 self.assertIn("intentional compiler diagnostic", output)
             self.assertEqual(len(list(cache.iterdir())), 2)
 
+    @unittest.skipUnless(os.name != "nt" and sys.implementation.name == "cpython",
+                         "POSIX executable wrappers require CPython")
+    def test_path_selected_compilers_get_distinct_cache_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            script = """
+from datashoal._jit import native
+assert native() is None
+"""
+            for name in ("first", "second"):
+                tools = root / name
+                tools.mkdir()
+                wrapper = tools / "local-cc"
+                wrapper.write_text(f"#!/bin/sh\necho {name} >&2\nexit 9\n", encoding="ascii")
+                wrapper.chmod(0o700)
+                output = self.run_process(script, cache, CC="local-cc",
+                                          PATH=str(tools) + os.pathsep + os.environ["PATH"])
+                self.assertIn(name, output)
+            self.assertEqual(len(list(cache.iterdir())), 2)
+
     @unittest.skipUnless(sys.implementation.name == "cpython", "JIT build paths require CPython")
     def test_relative_cache_is_absolute_before_temporary_build(self):
         with tempfile.TemporaryDirectory() as directory:
