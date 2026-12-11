@@ -6,12 +6,14 @@ import io
 import mmap
 import os
 import stat
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
 # Round to a mapping boundary on every supported platform.
 _WINDOW = max(8 << 20, mmap.ALLOCATIONGRANULARITY)
+_UNTRACKED_MMAP = os.name == "posix" and sys.implementation.name == "cpython" and sys.version_info >= (3, 13)
 
 
 class _Source:
@@ -28,7 +30,8 @@ class _Source:
             entry = self.windows.get(offset)
             if entry is None:
                 length = min(self.window, self.size - offset)
-                region = mmap.mmap(self.fd, length, access=mmap.ACCESS_READ, offset=offset)
+                options = {"trackfd": False} if _UNTRACKED_MMAP else {}
+                region = mmap.mmap(self.fd, length, access=mmap.ACCESS_READ, offset=offset, **options)
                 entry = self.windows[offset] = [region, 0]
             entry[1] += 1
             return entry[0]
@@ -137,9 +140,14 @@ class MappedReader(io.RawIOBase):
         return output.getvalue()
 
     def readinto(self, buffer):
-        data = self.read(len(buffer))
-        buffer[: len(data)] = data
-        return len(data)
+        self._checkClosed()
+        with memoryview(buffer) as view:
+            if view.readonly:
+                raise TypeError("readinto() requires a writable buffer")
+            with view.cast("B") as destination:
+                data = self.read(len(destination))
+                destination[: len(data)] = data
+                return len(data)
 
 
 @contextmanager
