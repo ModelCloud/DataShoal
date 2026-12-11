@@ -813,7 +813,8 @@ class _Render:
                 break
             completed_iteration = True
         if not completed_iteration and alternate:
-            self.run(alternate[0].children)
+            with self.scope({}):
+                self.run(alternate[0].children)
 
     def run(self, body):
         with self.nested():
@@ -842,15 +843,16 @@ class _Render:
         elif kind == "set":
             targets, *values = children
             if len(values) == 1 and values[0].kind == "body":
-                result = self.capture(values[0].children)
                 (target,) = targets.children
                 filters = []
                 while target.kind == "filter":
                     filters.append(target)
                     target = target.children[0]
-                for operation in reversed(filters):
-                    args, kwargs = self.arguments(operation.children[1:])
-                    result = self.filter(operation.value, result, args, kwargs)
+                with self.scope({}):
+                    result = self.capture(values[0].children)
+                    for operation in reversed(filters):
+                        args, kwargs = self.arguments(operation.children[1:])
+                        result = self.filter(operation.value, result, args, kwargs)
                 self.bind((target,), result, self.scopes[-1])
             else:
                 self.bind(targets.children, self.tuple_value(values), self.scopes[-1])
@@ -876,10 +878,11 @@ class _Render:
             self.emit(self.call(target, args, {**kwargs, "caller": caller}))
         elif kind == "filter_block":
             *filters, body = children
-            result = self.capture(body.children)
-            for operation in filters:
-                args, kwargs = self.arguments(operation.children)
-                result = self.filter(operation.value, result, args, kwargs)
+            with self.scope({}):
+                result = self.capture(body.children)
+                for operation in filters:
+                    args, kwargs = self.arguments(operation.children)
+                    result = self.filter(operation.value, result, args, kwargs)
             self.emit(result)
         elif kind == "break":
             raise _Break

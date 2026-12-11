@@ -161,6 +161,36 @@ class ChatRendererTests(unittest.TestCase):
         )
         self.assertEqual(template.render(items=["a", "b", "c"]), "a:c,b,a|B,C")
 
+    def test_capture_blocks_keep_assignments_local(self):
+        captures = (
+            ("{% set captured|replace('a', x) %}", "{% endset %}{{ captured }}"),
+            ("{% filter replace('a', x) %}", "{% endfilter %}"),
+        )
+        for start, end in captures:
+            with self.subTest(start=start):
+                template = ChatTemplate(
+                    "{% set x = 'outer' %}" + start + "{% set x = 'inner' %}a" + end + ":{{ x }}"
+                )
+                self.assertEqual(template.render(), "inner:outer")
+
+    def test_loop_alternate_keeps_assignments_local(self):
+        for values, body in (("[]", ""), ("[0]", "{% continue %}"), ("[0]", "{% break %}")):
+            with self.subTest(values=values, body=body):
+                template = ChatTemplate(
+                    "{% set x = 'outer' %}{% set ns = namespace(y=0) %}"
+                    + "{% for y in " + values + " %}" + body
+                    + "{% else %}{% set x = 'inner' %}{% set ns.y = 1 %}{{ x }}{% endfor %}"
+                    + ":{{ x }}:{{ ns.y }}"
+                )
+                self.assertEqual(template.render(), "inner:outer:1")
+
+    def test_filter_after_bare_test_argument(self):
+        template = ChatTemplate(
+            "{{ 7 is equalto 7|int }}:{{ 7 is not equalto 6|int }}:"
+            "{{ 7 is equalto ('7'|int) }}:{{ 7 is equalto value.n|int }}"
+        )
+        self.assertEqual(template.render(value={"n": 7}), "1:1:True:1")
+
     def test_render_context_is_data_only_and_thread_local(self):
         template = ChatTemplate("{% set ns = namespace() %}{% set ns.value = row.value %}{{ ns.value }}")
         with ThreadPoolExecutor(4) as workers:

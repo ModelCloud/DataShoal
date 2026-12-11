@@ -269,7 +269,7 @@ class _Tag:
                 if self.eat("("):
                     args = self.arguments()
                 elif self.starts_test_argument():
-                    args = (self.expression(8, conditional=False),)
+                    args = (self.expression(8, conditional=False, filters=False),)
                 else:
                     args = ()
                 node = ChatNode("test", name, (node, *args))
