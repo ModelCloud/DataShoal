@@ -64,6 +64,33 @@ class HubTests(unittest.TestCase):
             rows = hf_compat.load_dataset("demo/fish", data_files="data/train.csv", split="train", revision=None)
             self.assertEqual(rows["id"], ["1"])
 
+    def test_cache_paths_expand_environment_variables_like_huggingface_hub(self):
+        # huggingface_hub applies expanduser and expandvars to HF_HOME and HF_HUB_CACHE,
+        # so a literal "$VAR" from an env file names the same cache for both clients.
+        data = b"fixture"
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "size": len(data), "blobId": blob},
+        ]}).encode()
+        workdir = Path(self.home) / "cwd"
+        workdir.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir)
+        for environment, hub_cache in (
+            ({"HF_HOME": "$DS_ROOT/home"}, Path(self.home) / "home" / "hub"),
+            ({"HF_HUB_CACHE": "${DS_ROOT}/hub-cache"}, Path(self.home) / "hub-cache"),
+        ):
+            with self.subTest(environment=environment), patch.dict(os.environ, {"DS_ROOT": self.home, **environment}):
+                with patch("datashoal.hub._open", side_effect=lambda url, token: Response(
+                        listing if "/api/" in url else data)):
+                    path = load("demo/vars", type="model", file="config.json", download=True)
+                self.assertEqual(path, hub_cache / "models--demo--vars" / "snapshots" / COMMIT / "config.json")
+                self.assertEqual(path.read_bytes(), data)
+                with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")):
+                    self.assertEqual(load("demo/vars", type="model", file="config.json"), path)
+                    self.assertEqual(hf_compat.hf_hub_download("demo/vars", "config.json"), str(path))
+        self.assertEqual(list(workdir.iterdir()), [])
+
     def test_explicit_anonymous_hub_download_ignores_environment_token(self):
         data = b"fixture"
         blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
