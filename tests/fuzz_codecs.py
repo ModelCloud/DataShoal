@@ -401,6 +401,7 @@ def check_case(rng, root, native, pool):
         ROWS,
         int8_stream,
         shared_struct_schema,
+        token_stream,
     )
 
     encoded = bytearray(base64.b64decode(PARQUET))
@@ -468,11 +469,31 @@ def check_case(rng, root, native, pool):
         assert dataset.take(count) == expected_rows[:count]
         with python_oracles():
             assert dataset.take(count) == expected_rows[:count]
+        # Sampling decodes only the selected rows of each batch.
+        seed = rng.randrange(1 << 32)
+        count = rng.randrange(len(expected_rows) + 1)
+        want = random.Random(seed).sample(expected_rows, count)
+        assert ArrowIPC.sample([arrow], count, rng=random.Random(seed), columns=columns) == want
+        with python_oracles():
+            assert ArrowIPC.sample([arrow], count, rng=random.Random(seed), columns=columns) == want
         # Vary all file truncation boundaries, including schema and batch frames.
         arrow.write_bytes(wire[: rng.randrange(len(wire))])
         ok, prefix = outcome(lambda: ArrowIPC.load(arrow, columns=columns).collect())
         if ok:
             assert prefix == expected_rows[: len(prefix)]
+
+    # Row selections of a list<int32> and nullable utf8 batch, with intact and
+    # mutated bodies: a valid sample matches the streamed rows, and native and
+    # oracle agree on any mutation.
+    wire, expected_rows = token_stream(rng.randrange(1, 64))
+    seed, count = rng.randrange(1 << 32), rng.randrange(len(expected_rows) + 1)
+    for data in (wire, mutate(rng, wire)):
+        arrow.write_bytes(data)
+        fast = outcome(lambda: ArrowIPC.sample([arrow], count, rng=random.Random(seed)))
+        if data is wire:
+            assert fast == (True, random.Random(seed).sample(expected_rows, count))
+        with python_oracles():
+            assert fast == outcome(lambda: ArrowIPC.sample([arrow], count, rng=random.Random(seed)))
 
     # Schemas whose struct levels share child tables. Every path through the
     # tree is one field visit, so a fanout above one must exhaust the

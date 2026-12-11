@@ -269,7 +269,7 @@ class ArrowIPC:
 
     @staticmethod
     def sample(paths, count, *, rng, columns=None):
-        """Sample rows across ordered local shards in RNG order, decoding only selected batches."""
+        """Sample rows across ordered local shards in RNG order, decoding only the selected rows."""
         from .arrow import _sample
         return _sample(paths, count, rng=rng, columns=columns)
 
