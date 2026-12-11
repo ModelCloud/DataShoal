@@ -900,6 +900,58 @@ class ParquetTests(unittest.TestCase):
                     self.assertEqual(Parquet.load(self.path).take(2), inputs[:2])
                 self.assertEqual([len(call.args[0]) for call in assemble.call_args_list], [expected_levels])
 
+    def _write_levels(self, schema, reps, defs):
+        """Write one leaf with explicit levels; each present slot holds 7."""
+        (leaf,) = parquet._paths(parquet._writer_node("schema", schema, 0))
+        maximum = sum(node.repetition != 0 for node in leaf)
+        column = (list(reps), list(defs), [7] * list(defs).count(maximum))
+        with patch.object(parquet, "_shred", lambda *args: iter([column])):
+            Parquet.save(self.path, [{}] * list(reps).count(0), schema=schema)
+
+    def test_repetition_must_continue_a_list_that_holds_an_entry(self):
+        # A repeated entry continues the list its predecessor opened. An empty
+        # list (here definition 1 of x: [int64?]) or a missing one has no entry
+        # to continue, and the continuation itself must define the list.
+        cases = (
+            ({"x": ["int64"]}, (0, 1), (1, 3)),
+            ({"x": ["int64"]}, (0, 1), (3, 0)),
+            ({"x": ["int64"]}, (0, 1), (0, 2)),
+            ({"x": [["int64"]]}, (0, 2), (3, 5)),
+            ({"x": [["int64"]]}, (0, 1), (1, 3)),
+        )
+        for schema, reps, defs in cases:
+            self._write_levels(schema, reps, defs)
+            for backend in (_jit.native(), None):
+                with self.subTest(schema=schema, defs=defs, native=backend is not None), patch.object(
+                    _jit, "_module", backend
+                ):
+                    with self.assertRaisesRegex(ValueError, "Inconsistent Parquet"):
+                        Parquet.load(self.path).collect()
+                    with self.assertRaisesRegex(ValueError, "Inconsistent Parquet"):
+                        list(Parquet.load(self.path))
+        # Valid neighbours: a null element continues a list, and a list with
+        # entries may follow an empty one.
+        for reps, defs, expected in (
+            ((0, 1), (2, 3), [{"x": [None, 7]}]),
+            ((0, 0, 1), (1, 3, 3), [{"x": []}, {"x": [7, 7]}]),
+        ):
+            self._write_levels({"x": ["int64"]}, reps, defs)
+            for backend in (_jit.native(), None):
+                with self.subTest(defs=defs, native=backend is not None), patch.object(_jit, "_module", backend):
+                    self.assertEqual(Parquet.load(self.path).collect(), expected)
+                    self.assertEqual(list(Parquet.load(self.path)), expected)
+
+    def test_native_list_column_rejects_continuing_an_empty_list(self):
+        module = _jit.native()
+        if module is None:
+            self.skipTest("native accelerator unavailable")
+        # Levels for x: [int64?] with an optional x, where definition 1 is an empty list.
+        with self.assertRaisesRegex(ValueError, "Inconsistent Parquet LIST levels"):
+            module.list_column((0, 1), ((1, 3),), ((7,),), (), (3,), 1, 2)
+        with self.assertRaisesRegex(ValueError, "Inconsistent Parquet LIST levels"):
+            module.list_column((0, 1), ((1, 4), (1, 4)), ((7,), (7,)), ("a", "b"), (4, 4), 1, 3)
+        self.assertEqual(module.list_column((0, 1), ((2, 3),), ((7,),), (), (3,), 1, 2), [[None, 7]])
+
     def test_wide_parquet_projection_preserves_requested_order(self):
         schema = {f"value_{i}": "int32" for i in range(200)}
         rows = [{key: i for i, key in enumerate(schema)}]
