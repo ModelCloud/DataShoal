@@ -506,6 +506,32 @@ class ParquetTests(unittest.TestCase):
         self.assertEqual(list(data), rows)
         self.assertEqual(list(data.batches(512)), [rows[i : i + 512] for i in range(0, len(rows), 512)])
 
+    def test_take_only_assembles_requested_nested_rows(self):
+        module = _jit.native()
+        if module is None:
+            self.skipTest("native accelerator unavailable")
+        schema = {"chat": [{"role": "string", "text": "string"}]}
+        rows = [{"chat": [{"role": "user", "text": str(n)}, {"role": "assistant", "text": "ok"}]}
+                for n in range(64)]
+        for name, inputs, expected_levels in (
+            ("dense_lists", rows, 4),
+            ("list_column", [{"chat": None}, *rows], 3),
+        ):
+            with self.subTest(assembler=name):
+                Parquet.save(self.path, inputs, schema=schema, row_group_size=len(inputs))
+                with patch.object(module, name, wraps=getattr(module, name)) as assemble:
+                    self.assertEqual(Parquet.load(self.path).take(2), inputs[:2])
+                self.assertEqual([len(call.args[0]) for call in assemble.call_args_list], [expected_levels])
+
+    def test_wide_parquet_projection_preserves_requested_order(self):
+        schema = {f"value_{i}": "int32" for i in range(200)}
+        rows = [{key: i for i, key in enumerate(schema)}]
+        columns = list(reversed(schema))[::2]
+        Parquet.save(self.path, rows, schema=schema)
+        actual = Parquet.load(self.path, columns=columns).collect()
+        self.assertEqual(list(actual[0]), columns)
+        self.assertEqual(actual, [{key: rows[0][key] for key in columns}])
+
     def test_prefix_does_not_schedule_later_row_groups(self):
         rows = [{"id": n, "blob": b"x" * (512 << 10)} for n in range(12)]
         Parquet.save(self.path, rows, schema={"id": "int64", "blob": "binary"}, row_group_size=1)

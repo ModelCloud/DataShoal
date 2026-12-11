@@ -306,9 +306,11 @@ def _simple_path(path):
 
 
 def _assemble(selected, leaves, pages, count, batch_size, row_limit):
+    leaf_indices = {}
+    for i, path in enumerate(leaves):
+        leaf_indices.setdefault(path[0].name, []).append(i)
     columns = {}
-    for name in selected:
-        indices = [i for i, path in enumerate(leaves) if path[0].name == name]
+    for name, indices in leaf_indices.items():
         first = indices[0]
         path = leaves[first]
         reps, defs, values, maximum = pages[first]
@@ -325,20 +327,34 @@ def _assemble(selected, leaves, pages, count, batch_size, row_limit):
                 raise ValueError("Inconsistent Parquet list repetition levels")
             members = tuple(leaves[i][-1].name for i in indices) if len(path) == 4 else ()
             outer = int(path[0].repetition == 1)
-            fields = tuple(tuple(pages[i][2]) for i in indices)
-            if all(len(field) == len(reps) for field in fields):
-                items = native().dense_lists(bytes(reps), members, fields)
+            maxima = tuple(pages[i][3] for i in indices)
+            definitions = None
+            if row_limit is None:
+                fields = tuple(tuple(pages[i][2]) for i in indices)
             else:
-                items = native().list_column(
-                    tuple(reps),
-                    tuple(tuple(pages[i][1]) for i in indices),
-                    fields,
-                    members,
-                    tuple(pages[i][3] for i in indices),
-                    outer,
-                    outer + 1 + (path[2].repetition == 1),
+                # Every row begins at repetition level zero. Keep all of the
+                # final selected row and no events from the following row.
+                end = 0
+                for _ in range(row_limit):
+                    end = reps.find(b"\0", end + 1)
+                    if end < 0:
+                        raise ValueError("Invalid nested Parquet column length")
+                reps = reps[:end]
+                definitions = tuple(tuple(pages[i][1][:end]) for i in indices)
+                fields = tuple(
+                    tuple(islice(pages[i][2], levels.count(maximum)))
+                    for i, levels, maximum in zip(indices, definitions, maxima)
                 )
-            if len(items) != count:
+            if all(len(field) == len(reps) for field in fields):
+                items = native().dense_lists(reps, members, fields)
+            else:
+                if definitions is None:
+                    definitions = tuple(tuple(pages[i][1]) for i in indices)
+                items = native().list_column(
+                    tuple(reps), definitions, fields, members, maxima,
+                    outer, outer + 1 + (path[2].repetition == 1),
+                )
+            if len(items) != (count if row_limit is None else row_limit):
                 raise ValueError("Invalid nested Parquet column length")
             columns[name] = tuple(items)
     names = tuple(selected)
@@ -460,8 +476,9 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
     paths = []
     columns = []
     totals = []
+    selected_names = set(selected)
     for leaf, chunk in zip(leaves, group[1], strict=True):
-        if leaf[0].name not in selected:
+        if leaf[0].name not in selected_names:
             continue
         for node in leaf:
             if node.annotation.startswith("unsupported:"):
@@ -509,7 +526,7 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
         events = _events_from_pages(column)
         flat = len(leaf) == 1 and leaf[0].repetition != 2
         streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events)))
-    nested = [n for n in root.children if n.name in selected and n.children]
+    nested = [n for n in root.children if n.name in selected_names and n.children]
     sentinel = object()
     count = group[3] if row_limit is None else row_limit
     for _ in range(count):
