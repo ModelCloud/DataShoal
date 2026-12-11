@@ -49,18 +49,27 @@ class Dataset:
         """Materialize all rows in source order using a private cursor."""
         return list(self._rows())
 
+    def _derive(self, operation):
+        def rows():
+            with closing(iter(self)) as cursor:
+                yield from operation(cursor)
+
+        return rows
+
     def map(self, transform: Callable[[Row], Row]) -> "Dataset":
         """Apply a row transform lazily."""
-        return Dataset(lambda: map(transform, self))
+        return Dataset(self._derive(lambda rows: map(transform, rows)))
 
     def filter(self, predicate: Callable[[Row], bool]) -> "Dataset":
         """Keep matching rows in source order."""
-        return Dataset(lambda: filter(predicate, self))
+        return Dataset(self._derive(lambda rows: filter(predicate, rows)))
 
     def take(self, count: int) -> list[Row]:
         """Read up to count rows from the start of the stream."""
         if count < 0:
             raise ValueError("count must be nonnegative")
+        if count == 0:
+            return []
         with closing(iter(self)) as cursor:
             return list(islice(cursor, count))
 
@@ -84,12 +93,11 @@ class Dataset:
         """Yield consecutive batches, including the last partial batch."""
         if size < 1:
             raise ValueError("size must be positive")
-        def groups():
-            rows = iter(self)
+        def groups(rows):
             while batch := list(islice(rows, size)):
                 yield batch
 
-        return _Cursor(groups())
+        return _Cursor(self._derive(groups)())
 
 
 def _incomplete_json(error):
