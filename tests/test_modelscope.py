@@ -69,6 +69,88 @@ class ModelScopeTests(unittest.TestCase):
             self.assertEqual(fetch(False), current)
             self.assertEqual((old / "train.jsonl").read_bytes(), previous_body)
 
+    def test_identical_force_refreshes_verify_remote_without_rewriting_payload(self):
+        def fetch():
+            return load("demo/shoal", type="model", provider="modelscope",
+                        download=DownloadConfig(force=True))
+
+        with patch.object(modelscope, "_get", side_effect=self.response) as requests:
+            first = fetch()
+            inode = (first / "train.jsonl").stat().st_ino
+            atomic = modelscope.hub._atomic
+
+            def metadata_only(path):
+                self.assertNotEqual(path.name, "train.jsonl")
+                return atomic(path)
+
+            with patch.object(modelscope.hub, "_atomic", side_effect=metadata_only):
+                self.assertEqual(fetch(), first)
+                self.assertEqual(fetch(), first)
+            self.assertEqual(requests.call_count, 6)
+            self.assertEqual((first / "train.jsonl").stat().st_ino, inode)
+            self.assertEqual(list(first.parent.iterdir()), [first])
+
+            # A force refresh must validate server bytes even when the cache is healthy.
+            healthy = self.body
+            self.body = b"!" * len(healthy)
+            with self.assertRaisesRegex(ValueError, "Invalid ModelScope download"):
+                fetch()
+            self.body = healthy
+            self.assertEqual((first / "train.jsonl").read_bytes(), healthy)
+
+            # An invalid cached payload must be replaced by a verified generation.
+            (first / "train.jsonl").write_bytes(b"?" * len(healthy))
+            repaired = fetch()
+            self.assertNotEqual(repaired, first)
+            self.assertEqual((repaired / "train.jsonl").read_bytes(), healthy)
+
+    def test_concurrent_identical_force_refreshes_share_one_generation(self):
+        overlap = threading.Barrier(2)
+
+        def respond(url, token):
+            if "repo?" in url:
+                overlap.wait(timeout=5)
+            return self.response(url, token)
+
+        def fetch(_):
+            return load("demo/shoal", type="model", provider="modelscope",
+                        download=DownloadConfig(force=True))
+
+        with patch.object(modelscope, "_get", side_effect=respond), ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(fetch, range(2))
+
+        self.assertEqual(first, second)
+        self.assertEqual(list(first.parent.iterdir()), [first])
+        self.assertEqual((first / "train.jsonl").read_bytes(), self.body)
+
+    def test_unchanged_whole_refresh_supersedes_named_override(self):
+        force = DownloadConfig(force=True)
+
+        def fetch(download=False, **kwargs):
+            return load("demo/shoal", type="model", provider="modelscope", download=download, **kwargs)
+
+        with patch.object(modelscope, "_get", side_effect=self.response) as requests:
+            original = self.body
+            first = fetch(force)
+            self.body = b"?" * len(original)
+            self.entry["Sha256"] = hashlib.sha256(self.body).hexdigest()
+            override = fetch(force, file="train.jsonl")
+            self.assertEqual(fetch(force, file="train.jsonl"), override)
+            self.assertEqual(fetch(file="train.jsonl"), override)
+
+            self.body = original
+            self.entry["Sha256"] = hashlib.sha256(original).hexdigest()
+            self.assertEqual(fetch(force), first)
+            self.assertEqual(fetch(file="train.jsonl"), first / "train.jsonl")
+            self.assertEqual(override.read_bytes(), b"?" * len(original))
+            self.assertEqual(requests.call_count, 8)
+
+            # A local extra file prevents reusing the old directory.
+            (first / "stale.bin").write_bytes(b"stale")
+            clean = fetch(force)
+            self.assertNotEqual(clean, first)
+            self.assertEqual({path.name for path in clean.iterdir()}, {"train.jsonl"})
+
     def test_failed_force_refresh_preserves_snapshot_during_concurrent_offline_read(self):
         old_bodies = {"a": b"old a", "b": b"old b"}
         new_bodies = {"a": b"new a", "b": b"new b"}
