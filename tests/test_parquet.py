@@ -11,7 +11,7 @@ from struct import pack
 from unittest.mock import patch
 
 from datashoal import ArrowIPC, Parquet, hf_compat, load
-from datashoal import _jit
+from datashoal import _compact, _jit
 from datashoal.arrow import _arrow_values
 from datashoal._mapped import MappedReader
 
@@ -175,6 +175,36 @@ class ParquetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Parquet schema nested too deeply"):
                     Parquet.save(self.path, [{"outer": rows[0]}], schema={"outer": {"x": spec}})
                 self.assertEqual(self.path.read_bytes(), original)
+
+    def test_writer_rejects_oversized_footer_without_replacing_destination(self):
+        rows = [{"id": n} for n in range(3)]
+        schema = {"id": "int64"}
+        # The footer and schema cost 12 items, and each row group costs 18.
+        with patch.object(_compact, "MAX_METADATA_ITEMS", 48):
+            Parquet.save(self.path, rows[:2], schema=schema, row_group_size=1)
+            original = self.path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Oversized compact metadata"):
+                Parquet.save(self.path, rows, schema=schema, row_group_size=1)
+            self.assertEqual(self.path.read_bytes(), original)
+
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(Parquet.load(self.path).collect(), rows[:2])
+
+    def test_writer_enforces_encoded_footer_byte_limit(self):
+        rows = [{"text": "first"}]
+        schema = {"text": "string"}
+        Parquet.save(self.path, rows, schema=schema)
+        original = self.path.read_bytes()
+        footer_size = int.from_bytes(original[-8:-4], "little")
+
+        with patch("datashoal.parquet._MAX_FOOTER_BYTES", footer_size):
+            Parquet.save(self.path, rows, schema=schema)
+            self.assertEqual(Parquet.load(self.path).collect(), rows)
+        with patch("datashoal.parquet._MAX_FOOTER_BYTES", footer_size - 1):
+            with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
+                Parquet.save(self.path, rows, schema=schema)
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_crc(self):
         data = bytearray(base64.b64decode(PARQUET))

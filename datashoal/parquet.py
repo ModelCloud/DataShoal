@@ -26,6 +26,7 @@ from ._mapped import mapped_file
 
 
 _MAX_SCHEMA_DEPTH = 32
+_MAX_FOOTER_BYTES = 64 << 20
 
 
 @dataclass
@@ -407,7 +408,7 @@ def _metadata(file, columns):
     file.seek(-8, 2)
     size, magic = struct.unpack("<I4s", thrift.exact(file, 8))
     footer = file.tell() - 8 - size
-    if magic != b"PAR1" or footer < 4 or size > 64 << 20:
+    if magic != b"PAR1" or footer < 4 or size > _MAX_FOOTER_BYTES:
         raise ValueError("Invalid Parquet footer")
     file.seek(footer)
     raw = thrift.exact(file, size)
@@ -797,6 +798,14 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     leaves = tuple(_paths(root))
     iterator = iter(rows)
     groups = []
+    footer_fields = [
+        (1, I32, 1),
+        (2, LIST, (STRUCT, list(_schema_entries(root, True)))),
+        (3, I64, 0),
+        (4, LIST, (STRUCT, groups)),
+        (6, BINARY, b"DataShoal"),
+    ]
+    budget = thrift.remaining_items(footer_fields, thrift.MAX_METADATA_ITEMS)
     total = 0
     with _atomic(Path(path)) as file:
         file.write(b"PAR1")
@@ -811,16 +820,11 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
                     for leaf, column in zip(leaves, columns, strict=True)
                 )
             )
-            groups.append([(1, LIST, (STRUCT, chunks)), (2, I64, sum(sizes)), (3, I64, len(batch))])
+            group = [(1, LIST, (STRUCT, chunks)), (2, I64, sum(sizes)), (3, I64, len(batch))]
+            budget = thrift.remaining_items(group, budget - 1)  # One member of the row-group list.
+            groups.append(group)
             total += len(batch)
-        footer = thrift.encode(
-            [
-                (1, I32, 1),
-                (2, LIST, (STRUCT, list(_schema_entries(root, True)))),
-                (3, I64, total),
-                (4, LIST, (STRUCT, groups)),
-                (6, BINARY, b"DataShoal"),
-            ]
-        )
+        footer_fields[2] = (3, I64, total)
+        footer = thrift.encode(footer_fields, max_bytes=_MAX_FOOTER_BYTES)
         file.write(footer)
         file.write(struct.pack("<I4s", len(footer), b"PAR1"))

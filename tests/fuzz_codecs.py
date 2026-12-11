@@ -184,6 +184,23 @@ def check_case(rng, root, native, pool):
             ) == (False, None)
             assert Parquet.load(path).collect() == nested
 
+    # Spend the compact metadata budget across several rows of flat groups.
+    group_count = rng.randrange(1, 8)
+    rows = [{"id": rng.randrange(-1000, 1000)} for _ in range(group_count)]
+    schema = {"id": "int64"}
+    budget = 12 + 18 * group_count
+    with patch.object(_compact, "MAX_METADATA_ITEMS", budget):
+        Parquet.save(path, rows, schema=schema, row_group_size=1)
+        saved = path.read_bytes()
+        assert Parquet.load(path).collect() == rows
+        with patch.object(_jit, "_module", None):
+            assert Parquet.load(path).collect() == rows
+    with patch.object(_compact, "MAX_METADATA_ITEMS", budget - 1):
+        assert outcome(lambda: Parquet.save(path, rows, schema=schema, row_group_size=1)) == (
+            False, None
+        )
+        assert path.read_bytes() == saved
+
     # Alter a Parquet payload byte while preserving its index and page structure.
     from test_parquet import ARROW, ARROW_WITH_FLOATS, PARQUET, ROWS
 
