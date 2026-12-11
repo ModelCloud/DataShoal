@@ -116,6 +116,31 @@ class ChatRendererTests(unittest.TestCase):
         with patch("datashoal._jit._module", None):
             self.assertEqual(ChatTemplate(source).render(**data), expected)
 
+    def test_unary_sign_precedence(self):
+        for source, expected in (
+            ("{{ -2 is number }}", "True"),
+            ("{{ -2|string }}", "-2"),
+            ("{{ --values[0]|string }}", "2"),
+            ("{{ +values.0 is number }}", "True"),
+            ("{{ -range(3)[2]|string }}", "-2"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(ChatTemplate(source).render(values=[2]), expected)
+
+    def test_singleton_tuples_in_statements(self):
+        for source, expected in (
+            ("{% set roles = 'user', %}{{ roles|list }}", "['user']"),
+            ("{% for x in 1, %}{{ x }}{% endfor %}", "1"),
+            ("{% if false, %}yes{% else %}no{% endif %}", "yes"),
+            ("{% set (a,) = ('Hello',) %}{{ a }}", "Hello"),
+            ("{% for (a,) in [('Hello',)] %}{{ a }}{% endfor %}", "Hello"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(ChatTemplate(source).render(), expected)
+
+        tree = parse_chat_template("{% set roles = 'user', %}")
+        self.assertEqual(tree.children[0].children[-1].kind, "collection")
+
     def test_slices_namespace_and_filter_blocks(self):
         template = ChatTemplate(
             "{% set snippet|trim %} {{ items[1:]|join(',') }} {% endset %}"

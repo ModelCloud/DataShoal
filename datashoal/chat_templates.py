@@ -156,17 +156,17 @@ class _Tag:
         if self.pos != len(self.tokens):
             raise ValueError("Unexpected tokens in chat template tag")
 
-    def expression(self, floor=0, conditional=True):
+    def expression(self, floor=0, conditional=True, *, filters=True):
         if self.depth == _MAX_DEPTH:
             raise ValueError("Chat template expression is too deeply nested")
         self.depth += 1
         try:
-            return self._expression(floor, conditional)
+            return self._expression(floor, conditional, filters)
         finally:
             self.depth -= 1
 
-    def _expression(self, floor, conditional):
-        node = self.primary()
+    def _expression(self, floor, conditional, filters):
+        node = self.primary(filters=filters)
         comparisons = []
         while True:
             op = self.peek()
@@ -193,15 +193,16 @@ class _Tag:
             node = ChatNode("conditional", children=(check, node, *alternate))
         return node
 
-    def primary(self):
+    def primary(self, *, filters=True):
         token = self.peek()
         if token == "not":
             self.pos += 1
             return ChatNode("unary", token, (self.expression(3, conditional=False),))
         if token in ("+", "-"):
             self.pos += 1
-            return ChatNode("unary", token, (self.expression(8, conditional=False),))
-        if token in ("(", "[", "{"):
+            operand = self.expression(8, conditional=False, filters=False)
+            node = ChatNode("unary", token, (operand,))
+        elif token in ("(", "[", "{"):
             self.pos += 1
             closing = {"(": ")", "[": "]", "{": "}"}[token]
             items, grouped = self.collection(closing)
@@ -222,9 +223,9 @@ class _Tag:
         else:
             value = self.name()
             node = ChatNode("constant" if value in _SPECIAL else "name", value)
-        return self.postfix(node)
+        return self.postfix(node, filters=filters)
 
-    def postfix(self, node):
+    def postfix(self, node, *, filters):
         tested = False
         while True:
             if self.eat("."):
@@ -255,11 +256,11 @@ class _Tag:
                 node = ChatNode("item", children=(node, key))
             elif self.eat("("):
                 node = ChatNode("call", children=(node, *self.arguments()))
-            elif self.eat("|"):
+            elif filters and self.eat("|"):
                 name = self.dotted_name()
                 args = self.arguments() if self.eat("(") else ()
                 node = ChatNode("filter", name, (node, *args))
-            elif self.eat("is"):
+            elif filters and self.eat("is"):
                 if tested:
                     raise ValueError("Cannot chain chat template tests")
                 tested = True
@@ -359,9 +360,13 @@ class _Tag:
             items.append(self.expression())
         return items
 
-    def expressions(self, conditional=True):
+    def expressions(self, conditional=True, *, preserve_singleton=False):
         items = [self.expression(conditional=conditional)]
-        while self.eat(",") and self.peek() != _END:
+        while self.eat(","):
+            if self.peek() == _END:
+                if preserve_singleton and len(items) == 1:
+                    return (ChatNode("collection", "(", tuple(items)),)
+                break
             items.append(self.expression(conditional=conditional))
         return tuple(items)
 
@@ -413,8 +418,8 @@ class _Parser:
                     continue
                 tag = _Tag(text, self)
                 if kind == ord("{"):
-                    expressions = tag.expressions()
-                    if self.rendering and (len(expressions) > 1 or text.rstrip().endswith(",")):
+                    expressions = tag.expressions(preserve_singleton=True)
+                    if self.rendering and len(expressions) > 1:
                         expressions = (ChatNode("collection", "(", expressions),)
                     result.append(ChatNode("output", children=expressions))
                     tag.done()
@@ -438,7 +443,7 @@ class _Parser:
         if name == "if":
             branches = []
             while True:
-                test = tag.expressions(conditional=False)
+                test = tag.expressions(conditional=False, preserve_singleton=True)
                 tag.done()
                 body, end, tag = self.block(("elif", "else", "endif"))
                 branches.append(ChatNode("if", children=(
@@ -453,7 +458,7 @@ class _Parser:
         if name == "for":
             targets = tag.assignment("in")
             tag.expect("in")
-            iterable = tag.expressions(conditional=False)
+            iterable = tag.expressions(conditional=False, preserve_singleton=True)
             condition = (tag.expression(conditional=False),) if tag.eat("if") else ()
             recursive = tag.eat("recursive")
             tag.done()
@@ -493,7 +498,7 @@ class _Parser:
         if name == "set":
             targets = tag.assignment("=")
             if tag.eat("="):
-                values = tag.expressions()
+                values = tag.expressions(preserve_singleton=True)
                 tag.done()
                 if self.rendering:
                     return ChatNode("set", children=(ChatNode("targets", children=targets), *values))
