@@ -610,8 +610,15 @@ class _Render:
                 self.text(value), "strip" if name == "trim" else name, args, kwargs
             )
         if name in {"first", "last"}:
-            values = list(self.items(value))
-            return values[0 if name == "first" else -1] if values else _UNDEFINED
+            if value is _UNDEFINED:
+                return _UNDEFINED
+            if type(value) not in (str, tuple, list, dict, range):
+                raise TypeError("Chat template expects an iterable data value")
+            self.charge(1)
+            if type(value) is dict:
+                keys = iter(value) if name == "first" else reversed(value)
+                return next(keys, _UNDEFINED)
+            return value[0 if name == "first" else -1] if value else _UNDEFINED
         if name in {"int", "float"}:
             default = (
                 args[0] if args else kwargs.get("default", 0 if name == "int" else 0.0)
