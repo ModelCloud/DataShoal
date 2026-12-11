@@ -136,6 +136,46 @@ class ModelScopeTests(unittest.TestCase):
             self.assertEqual(fetch(file="train.jsonl"), current / "train.jsonl")
             self.assertEqual(current_file.read_bytes(), self.body)
 
+    def test_named_cache_miss_preserves_complete_legacy_snapshot(self):
+        old = {"weights.bin": b"old weights"}
+        latest = {**old}
+        new_file_requested = threading.Event()
+        resume_download = threading.Event()
+
+        def respond(url, token):
+            params = parse_qs(urlsplit(url).query)
+            if "FilePath" not in params:
+                files = [dict(self.entry, Path=name, Size=len(body), Sha256=hashlib.sha256(body).hexdigest())
+                         for name, body in latest.items()]
+                return io.BytesIO(json.dumps({"Code": 200, "Data": {"Files": files}}).encode())
+            name, = params["FilePath"]
+            if name == "config.json":
+                new_file_requested.set()
+                self.assertTrue(resume_download.wait(timeout=5))
+            return io.BytesIO(latest[name])
+
+        def fetch(**kwargs):
+            return load("demo/shoal", type="model", provider="modelscope", **kwargs)
+
+        with patch.object(modelscope, "_get", side_effect=respond):
+            snapshot = fetch(download=True)
+            latest.update({"weights.bin": b"new weights", "config.json": b"{}"})
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(fetch, file="config.json", download=True)
+                try:
+                    self.assertTrue(new_file_requested.wait(timeout=5))
+                    self.assertEqual(fetch(), snapshot)
+                finally:
+                    resume_download.set()
+                config = pending.result(timeout=5)
+
+        with patch.object(modelscope, "_get", side_effect=AssertionError("unexpected network")):
+            self.assertEqual(fetch(), snapshot)
+            self.assertEqual({p.name: p.read_bytes() for p in snapshot.iterdir()}, old)
+            self.assertEqual(fetch(file="config.json"), config)
+            self.assertEqual(config.read_bytes(), b"{}")
+            self.assertEqual(fetch(file="weights.bin").read_bytes(), old["weights.bin"])
+
     def test_concurrent_forced_refreshes_publish_separate_complete_generations(self):
         beginning = threading.Barrier(2)
 

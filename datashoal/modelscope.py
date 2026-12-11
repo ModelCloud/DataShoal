@@ -226,14 +226,16 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
         return file_snapshot / filename
 
     if files is None or filename is not None and filename not in files:
-        files = _inventory(base, kind, revision, token)
+        entries = _inventory(base, kind, revision, token)
         if filename is not None:
-            if filename not in files:
+            if filename not in entries:
                 raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
-            if generation is not None:
+            # Preserve any established snapshot inventory, including one in an SDK-style cache.
+            if files is not None:
                 refreshed = _publish_generation(base, token, generations, file_ref,
-                                                {filename: files[filename]}, checks)
+                                                {filename: entries[filename]}, checks)
                 return refreshed / filename
+        files = entries
         hub._write(manifest, json.dumps(files).encode())
 
     snapshot.mkdir(parents=True, exist_ok=True)
