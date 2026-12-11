@@ -503,6 +503,41 @@ class ParquetTests(unittest.TestCase):
                         self.assertRaises(ValueError):
                     Parquet.load(self.path).collect()
 
+    def test_column_chunks_ignore_a_nonpositive_dictionary_page_offset(self):
+        # parquet-mr before 1.12 (PARQUET-1850) wrote dictionary_page_offset 0 for
+        # every chunk without a dictionary. parquet-mr and Arrow ignore an offset
+        # that is not positive and read the chunk from its first data page.
+        rows = [{"id": n, "text": f"t{n}", "tags": [n] * (n % 3)} for n in range(5)]
+        schema = {"id": "int64", "text": "string", "tags": ["int32"]}
+        write_column = parquet._write_column
+        for offset in (0, -1, -(1 << 40)):
+            def with_dictionary_offset(*args, offset=offset):
+                chunk, size = write_column(*args)
+                chunk[1][2].append((11, _compact.I64, offset))
+                return chunk, size
+
+            with patch.object(parquet, "_write_column", with_dictionary_offset):
+                Parquet.save(self.path, rows, schema=schema, row_group_size=2)
+            for name, backend in backends():
+                with self.subTest(offset=offset, backend=name), backend:
+                    self.assertEqual(Parquet.load(self.path).collect(), rows)
+                    self.assertEqual(list(Parquet.load(self.path, columns=["tags"])), [{"tags": r["tags"]} for r in rows])
+                    self.assertEqual(Parquet.load(self.path).take(3), rows[:3])
+                    self.assertEqual(
+                        [list(b) for b in Parquet.load_buffers(self.path, "id")], [[0, 1], [2, 3], [4]]
+                    )
+        # A positive dictionary offset is still where reading starts.
+        def misplaced(*args):
+            chunk, size = write_column(*args)
+            chunk[1][2].append((11, _compact.I64, chunk[1][2][-1][2] - 1))
+            return chunk, size
+
+        with patch.object(parquet, "_write_column", misplaced):
+            Parquet.save(self.path, rows, schema=schema, row_group_size=2)
+        for name, backend in backends():
+            with self.subTest(misplaced=True, backend=name), backend, self.assertRaises(ValueError):
+                Parquet.load(self.path).collect()
+
     def test_page_headers_beyond_the_native_budget_use_the_streaming_reader(self):
         rows = [{"id": n, "text": str(n)} for n in range(5)]
         Parquet.save(self.path, rows, schema={"id": "int32", "text": "string"}, row_group_size=2)
