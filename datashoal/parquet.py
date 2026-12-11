@@ -98,7 +98,13 @@ def _number_format(node):
     return fmt.upper() if node.annotation == "unsigned" else fmt
 
 
-def _plain(data, count, node):
+def _plain(data, count, node, *, buffers=False, padded=False):
+    if padded and data.endswith(bytes(8)):
+        try:
+            return _plain(data[:-8], count, node, buffers=buffers)
+        except ValueError:
+            # A genuine PLAIN value can itself end in zero bytes.
+            pass
     kind = node.physical
     if kind == 6:
         return codec.byte_arrays(data, count, node.annotation == "string")
@@ -107,6 +113,8 @@ def _plain(data, count, node):
     if kind in _NUMBERS:
         fmt = _number_format(node)
         if len(data) == count * struct.calcsize("<" + fmt):
+            if buffers and sys.byteorder == "little":
+                return memoryview(data).cast(fmt)
             return struct.unpack(f"<{count}{fmt}", data)
     if kind == 7 and node.width > 0 and len(data) == count * node.width:
         return [data[i : i + node.width] for i in range(0, len(data), node.width)]
@@ -182,7 +190,7 @@ class _HeaderReader:
         return self.file.read(size)
 
 
-def _pages(file, meta, path, footer, *, buffers=False):
+def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     maxdef = sum(n.repetition != 0 for n in path)
     maxrep = sum(n.repetition == 2 for n in path)
     pos = meta.get(11, meta[9])
@@ -252,13 +260,7 @@ def _pages(file, meta, path, footer, *, buffers=False):
         encoding = info[4 if v2 else 2]
         present = defs.count(maxdef)
         if encoding == 0:
-            if buffers and sys.byteorder == "little":
-                fmt = _number_format(path[-1])
-                if len(payload) != present * struct.calcsize("<" + fmt):
-                    raise ValueError("Invalid Parquet numeric payload")
-                values = memoryview(payload).cast(fmt)
-            else:
-                values = _plain(payload, present, path[-1])
+            values = _plain(payload, present, path[-1], buffers=buffers, padded=padded_plain and not v2)
         elif encoding in (2, 8) and dictionary is not None:
             if not payload and not present:
                 values = ()
@@ -449,10 +451,12 @@ def _metadata(file, columns):
         raise ValueError("Invalid Parquet row group counts")
     if sum(g[3] for g in groups) != metadata[3]:
         raise ValueError("Parquet row count mismatch")
-    return root, selected, leaves, groups, footer
+    writer = metadata.get(6)
+    padded_plain = isinstance(writer, bytes) and writer.startswith(b"fastparquet-python version ")
+    return root, selected, leaves, groups, footer, padded_plain
 
 
-def _group_batches(file, group, root, selected, leaves, footer, *, batch_size=None, row_limit=None):
+def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *, batch_size=None, row_limit=None):
     paths = []
     columns = []
     totals = []
@@ -466,7 +470,7 @@ def _group_batches(file, group, root, selected, leaves, footer, *, batch_size=No
         if chunk.get(1) or meta[1] != leaf[-1].physical or meta[3] != [n.name.encode() for n in leaf]:
             raise ValueError("Invalid or external Parquet column")
         paths.append(leaf)
-        columns.append(_pages(file, meta, leaf, footer))
+        columns.append(_pages(file, meta, leaf, footer, padded_plain=padded_plain))
         totals.append(meta[5])
     if columns and group[3] and native() is not None and all(map(_simple_path, paths)):
         first = [next(column, None) for column in columns]
@@ -547,8 +551,8 @@ class _ParquetDataset(Dataset):
 
     def _chunks(self, *, streaming, batch_size=1, prefix=None):
         with mapped_file(self.path, window=None if streaming else 32 << 20) as file:
-            root, selected, leaves, groups, footer = _metadata(file, self.columns)
-            args = root, selected, leaves, footer
+            root, selected, leaves, groups, footer, padded_plain = _metadata(file, self.columns)
+            args = root, selected, leaves, footer, padded_plain
             partial = None
             if prefix is not None:
                 for i, group in enumerate(groups):
@@ -656,7 +660,7 @@ def _load(path, *, columns=None):
 def _load_buffers(path, column):
     """Yield typed, read-only page buffers of one flat numeric column without null values."""
     with mapped_file(path) as file:
-        root, _, leaves, groups, footer = _metadata(file, (column,))
+        root, _, leaves, groups, footer, padded_plain = _metadata(file, (column,))
         index = next(i for i, leaf in enumerate(leaves) if leaf[0].name == column)
         leaf = leaves[index]
         node = leaf[0]
@@ -677,7 +681,7 @@ def _load_buffers(path, column):
                 or meta[5] != group[3]
             ):
                 raise ValueError("Invalid numeric Parquet column")
-            for _, defs, values, maximum in _pages(file, meta, leaf, footer, buffers=True):
+            for _, defs, values, maximum in _pages(file, meta, leaf, footer, buffers=True, padded_plain=padded_plain):
                 if defs.count(maximum) != len(defs):
                     raise ValueError("Numeric page buffers require non-null values")
                 if not isinstance(values, memoryview):

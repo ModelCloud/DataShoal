@@ -371,6 +371,22 @@ static PyObject *pq_snappy_region(PyObject *self, PyObject *args) {
     return result;
 }
 
+/* A final bit-packed run can have whole zero groups after its logical values. */
+static const uint8_t *pq_packed_run_end(const uint8_t *p, const uint8_t *end,
+                                        uint64_t groups, unsigned width, Py_ssize_t remaining) {
+    if (groups > INT32_MAX / 8 || (width && groups > (uint64_t)(end - p) / width))
+        return NULL;
+    const uint8_t *next = p + groups * width;
+    uint64_t needed = ((uint64_t)remaining + 7) / 8;
+    if (groups > needed) {
+        for (const uint8_t *padding = p + needed * width; padding < next; ++padding) {
+            if (*padding)
+                return NULL;
+        }
+    }
+    return next;
+}
+
 // Expand one-bit Parquet repetition levels directly into owned bytes.
 static PyObject *pq_binary_levels(PyObject *self, PyObject *args) {
     PyObject *data;
@@ -399,9 +415,10 @@ static PyObject *pq_binary_levels(PyObject *self, PyObject *args) {
         if (n == 0)
             goto invalid;
         if (header & 1) {
-            if (n > (uint64_t)(end - p) || n * 8 > (uint64_t)(count - pos) + 7)
+            const uint8_t *next = pq_packed_run_end(p, end, n, 1, count - pos);
+            if (!next)
                 goto invalid;
-            while (n--) {
+            while (p < next && pos < count) {
                 unsigned bits = *p++;
                 if (count - pos >= 8) {
                     // Spread bit j into byte j as 0 or 1 in one multiply.
@@ -418,6 +435,7 @@ static PyObject *pq_binary_levels(PyObject *self, PyObject *args) {
                     out[pos + j] = (bits >> j) & 1;
                 pos += length;
             }
+            p = next;
         } else {
             if (p == end || *p > 1 || n > (uint64_t)(count - pos))
                 goto invalid;
@@ -733,9 +751,9 @@ static PyObject *pq_dictionary_values(PyObject *self, PyObject *args) {
         if (!run)
             goto invalid;
         if (header & 1) {
-            if (run * 8 > (uint64_t)(count - pos) + 7 || run * width > (uint64_t)(end - p))
+            const uint8_t *next = pq_packed_run_end(p, end, run, width, count - pos);
+            if (!next)
                 goto invalid;
-            const uint8_t *next = p + run * width;
             uint64_t acc = 0;
             unsigned bits = 0;
             Py_ssize_t limit = pos + (Py_ssize_t)Py_MIN(run * 8, (uint64_t)(count - pos));
