@@ -94,10 +94,9 @@ def hybrid(data, width, count):
             size = n * width
             if n * 8 > 0x7fffffff or size > len(data) - stream.tell():
                 raise ValueError("Oversized Parquet packed run")
+            # Writers such as DuckDB leave stale bits in the padding after the
+            # last logical value; only its length is part of the format.
             raw = exact(stream, size)
-            needed = (remaining + 7) // 8 * width
-            if size > needed and any(memoryview(raw)[needed:]):
-                raise ValueError("Nonzero padding in Parquet packed run")
             out.extend(unpack_bits(raw, width, min(n * 8, remaining)))
         else:
             if n > remaining:
