@@ -84,7 +84,13 @@ class SafeTensorsHandle:
         return None
 
     def keys(self) -> List[str]:
-        return list(self._layout.wire.tensors)
+        """Tensor names, sorted like ``safetensors.safe_open.keys()``."""
+        return sorted(self._layout.wire.tensors)
+
+    def offset_keys(self) -> List[str]:
+        """Tensor names in payload order, like ``safetensors.safe_open.offset_keys()``."""
+        tensors = self._layout.wire.tensors
+        return sorted(tensors, key=lambda name: tensors[name].begin)
 
     def metadata(self) -> Optional[Dict[str, str]]:
         metadata = self._layout.wire.metadata
