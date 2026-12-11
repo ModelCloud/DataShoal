@@ -108,7 +108,7 @@ def _locate(source, repo_type, file, revision, download, token, provider):
         path = local / hub._relative(file) if file is not None else local
         if not path.exists():
             raise FileNotFoundError(path)
-        return path
+        return path.absolute()
     _forced_offline(force, offline)
     if provider == "modelscope":
         from . import modelscope

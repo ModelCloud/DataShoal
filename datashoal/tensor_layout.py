@@ -6,6 +6,7 @@ import os
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 
 from .hub import _file_identity as file_identity
@@ -82,7 +83,7 @@ def _layout_bytes(layout):
 def layout(path, *, limits=_DEFAULT_LIMITS):
     """Inspect a local shard, caching layouts by identity and estimated retained size."""
     global _cached_bytes
-    path = os.fspath(path)
+    path = os.fspath(Path(path).absolute())
     identity = file_identity(os.stat(path))
     key = (path, identity, limits)
     with _lock:

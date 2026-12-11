@@ -121,6 +121,11 @@ def load_tensor(archive, name, device):
         if not shape or shape[-1] % 2:
             raise ValueError("Packed FP4 requires an even trailing dimension")
         shape = (*shape[:-1], shape[-1] // 2)
+    if device is not None and torch.device(device).type == "meta":
+        with archive._lease():
+            return torch.empty(shape, device=device, dtype=dtype)
+    if info.nbytes > archive._limits.max_materialized_bytes:
+        raise ValueError("Tensor exceeds max_materialized_bytes. Use chunks() or readinto().")
     buf = archive._bytes(info.begin, info.nbytes, mutable=True)
     if not buf:
         return torch.empty(shape, device=device, dtype=dtype)

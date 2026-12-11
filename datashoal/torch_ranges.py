@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import mmap
 import os
+from pathlib import Path
 import sys
 from collections import Counter
 from dataclasses import dataclass
@@ -103,7 +104,8 @@ class CheckpointIndex:
     def __init__(self, files: Sequence[str], *, limits=_DEFAULT_LIMITS):
         if sys.byteorder != "little":
             raise RuntimeError("safetensors data is little-endian; big-endian hosts are not supported.")
-        self.files = [files] if isinstance(files, (str, os.PathLike)) else list(files)
+        paths = [files] if isinstance(files, (str, os.PathLike)) else files
+        self.files = [os.fspath(Path(path).absolute()) for path in paths]
         self.limits = limits
         self.refs: Dict[str, TensorRef] = {}
         for path in self.files:

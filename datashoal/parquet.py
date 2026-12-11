@@ -858,6 +858,7 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
         or compression not in ("none", "gzip")
     ):
         raise ValueError("Expected a nonempty schema, positive row_group_size and none/gzip compression")
+    path = Path(path).absolute()
     root = _writer_node("schema", schema, 0)
     leaves = tuple(_paths(root))
     iterator = iter(rows)
@@ -871,7 +872,7 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     ]
     budget = thrift.remaining_items(footer_fields, thrift.MAX_METADATA_ITEMS)
     total = 0
-    with _atomic(Path(path)) as file:
+    with _atomic(path) as file:
         file.write(b"PAR1")
         while batch := list(islice(iterator, row_group_size)):
             if any(not isinstance(row, dict) for row in batch):
