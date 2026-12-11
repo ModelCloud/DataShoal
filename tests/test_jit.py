@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,7 @@ import datashoal
 
 
 class JitTests(unittest.TestCase):
-    def run_process(self, script, cache, *, cwd=None, **env):
+    def run_process(self, script, cache, *, cwd=None, stdout_only=False, **env):
         result = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,
@@ -27,7 +29,7 @@ class JitTests(unittest.TestCase):
             },
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout + result.stderr
+        return result.stdout if stdout_only else result.stdout + result.stderr
 
     @unittest.skipUnless(sys.implementation.name == "cpython", "Compiler discovery requires CPython")
     def test_missing_compiler_warns_once_on_first_codec_use(self):
@@ -193,21 +195,38 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
             self.assertIn("requires CPython", output)
             self.assertFalse(cache.exists())
 
+    @unittest.skipIf(os.name == "nt", "POSIX executable wrapper")
+    def test_compiler_replacement_invalidates_disk_cache(self):
+        compiler = shutil.which("cc")
+        if compiler is None:
+            self.skipTest("local compiler unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wrapper = root / "compiler"
+            wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(compiler)} "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o700)
+            cache = root / "cache"
+            self.run_process("from datashoal._jit import native; assert native() is not None", cache, CC=str(wrapper))
+            wrapper.write_text("#!/bin/sh\necho changed toolchain >&2\nexit 42\n", encoding="utf-8")
+            output = self.run_process("from datashoal._jit import native; assert native() is None", cache, CC=str(wrapper))
+            self.assertIn("changed toolchain", output)
+            self.assertEqual(len(list(cache.iterdir())), 2)
+
     def test_concurrent_first_use_and_disk_reuse(self):
         from datashoal._jit import native
 
         if native() is None:
             self.skipTest("local compiler unavailable")
-        script = "from datashoal._jit import native; print(native().__file__)"
+        script = "import sys; from datashoal._jit import native; print(native().__file__); print('diagnostic', file=sys.stderr)"
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "cache"
             with ThreadPoolExecutor(3) as pool:
-                paths = list(pool.map(lambda _: self.run_process(script, cache).strip(), range(3)))
+                paths = list(pool.map(lambda _: self.run_process(script, cache, stdout_only=True).strip(), range(3)))
             self.assertEqual(len(set(paths)), 1)
             library = Path(paths[0])
             self.assertTrue(library.is_relative_to(cache))
             timestamp = library.stat().st_mtime_ns
-            self.assertEqual(self.run_process(script, cache).strip(), str(library))
+            self.assertEqual(self.run_process(script, cache, stdout_only=True).strip(), str(library))
             self.assertEqual(library.stat().st_mtime_ns, timestamp)
 
     @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")

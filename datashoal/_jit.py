@@ -43,6 +43,11 @@ def _check_cache_entry(path, expected):
             raise PermissionError(f"Unsafe JIT cache entry: {path}")
 
 
+def _compiler_identity(path):
+    info = Path(path).stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _compile_or_load():
     if sys.implementation.name != "cpython":
         raise RuntimeError("the C11 accelerator requires CPython")
@@ -54,9 +59,11 @@ def _compile_or_load():
     cc = os.environ.get("CC") or ("cl" if os.name == "nt" else sysconfig.get_config_var("CC") or "cc")
     compiler = [cc] if Path(cc).is_file() else shlex.split(cc, posix=os.name != "nt")
     executable = shutil.which(compiler[0]) if compiler else None
+    compiler_identity = None
     if executable is not None:
-        # The same command name can identify different compilers on PATH.
+        # Resolve PATH and identify replacements at an existing compiler path.
         compiler[0] = str(Path(executable).absolute())
+        compiler_identity = _compiler_identity(compiler[0])
     include = sysconfig.get_path("include")
     target = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or sysconfig.get_config_var(
         "MACOSX_DEPLOYMENT_TARGET"
@@ -66,7 +73,8 @@ def _compile_or_load():
         digest.update(part.read_bytes())
     digest.update(
         repr(
-            (gear, sys.version, suffix, platform.machine(), sysconfig.get_platform(), include, compiler, target)
+            (gear, sys.version, suffix, platform.machine(), sysconfig.get_platform(), include,
+             compiler, compiler_identity, target)
         ).encode()
     )
     default = Path(
@@ -127,6 +135,8 @@ def _compile_or_load():
                     if result.returncode:
                         detail = (result.stderr or result.stdout).strip()[-1200:]
                         raise RuntimeError(f"{cc} exited with status {result.returncode}: {detail}")
+                    if _compiler_identity(compiler[0]) != compiler_identity:
+                        raise RuntimeError("C compiler changed during native build")
                     out.chmod(0o700)
                     os.replace(out, library)
     _check_cache_entry(library, stat.S_ISREG)
