@@ -12,12 +12,13 @@ import datashoal
 
 
 class JitTests(unittest.TestCase):
-    def run_process(self, script, cache, **env):
+    def run_process(self, script, cache, *, cwd=None, **env):
         result = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,
             text=True,
             timeout=120,
+            cwd=cwd,
             env={
                 **os.environ,
                 "PYTHONPATH": str(Path(datashoal.__file__).parents[1]),
@@ -59,6 +60,67 @@ class JitTests(unittest.TestCase):
             output = self.run_process(script, Path(directory) / "cache", CC=sys.executable)
             self.assertIn("broken toolchain", output)
             self.assertEqual(output.count("using slower Python fallbacks"), 1)
+
+    @unittest.skipUnless(
+        os.name != "nt" and sys.implementation.name == "cpython",
+        "POSIX compiler wrapper requires CPython and executable-file permissions",
+    )
+    def test_relative_compiler_uses_callers_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            script = """
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+from datashoal._jit import native
+
+def invoke(args, *, cwd, **kwargs):
+    assert Path(args[0]) == Path.cwd() / "compiler", args
+    assert args[1] == "-flag", args
+    assert cwd != str(Path.cwd()), cwd
+    return CompletedProcess(args, 1, "", "intentional compiler diagnostic")
+
+with patch("datashoal._jit.subprocess.run", side_effect=invoke) as compiler:
+    assert native() is None
+    compiler.assert_called_once()
+"""
+            for name in ("first", "second"):
+                caller = root / name
+                caller.mkdir()
+                wrapper = caller / "compiler"
+                wrapper.write_text("#!/bin/sh\nexit 1\n", encoding="ascii")
+                wrapper.chmod(0o700)
+                output = self.run_process(script, cache, cwd=caller, CC="./compiler -flag")
+                self.assertIn("intentional compiler diagnostic", output)
+            self.assertEqual(len(list(cache.iterdir())), 2)
+
+    @unittest.skipUnless(sys.implementation.name == "cpython", "JIT build paths require CPython")
+    def test_relative_cache_is_absolute_before_temporary_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from datashoal._jit import native
+
+def build_directory(*, dir):
+    assert Path(dir).parent == Path.cwd() / "relative-cache", dir
+    return TemporaryDirectory(dir=dir)
+
+def invoke(args, *, cwd, **kwargs):
+    assert Path(cwd).is_absolute(), cwd
+    assert (Path(cwd) / "gear.h").is_file(), cwd
+    return CompletedProcess(args, 1, "", "intentional compiler diagnostic")
+
+with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_directory), \
+     patch("datashoal._jit.subprocess.run", side_effect=invoke) as compiler:
+    assert native() is None
+    compiler.assert_called_once()
+"""
+            output = self.run_process(script, "relative-cache", cwd=directory, CC=sys.executable)
+            self.assertIn("intentional compiler diagnostic", output)
 
     def test_python_only_rows_do_not_warn_or_build(self):
         with tempfile.TemporaryDirectory() as directory:
