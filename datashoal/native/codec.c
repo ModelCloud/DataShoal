@@ -402,13 +402,10 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
 #include "arrow.h"
 #include "safetensors.h"
 #include "compact.h"
-#include "template.h"
-#include "chat_template.h"
 
 static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NULL},
                                 {"arrow_values", arrow_values, METH_VARARGS, NULL},
                                 {"binary_levels", pq_binary_levels, METH_VARARGS, NULL},
-                                {"chat_template_segments", chat_template_segments, METH_O, NULL},
                                 {"encode_levels", pq_encode_levels, METH_VARARGS, NULL},
                                 {"pack_arrays", pq_pack_arrays, METH_VARARGS, NULL},
                                 {"unpack_bits", pq_unpack_bits, METH_VARARGS, NULL},
@@ -429,8 +426,6 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"blake3_keyed", keyed, METH_VARARGS, NULL},
                                 {"chunk_boundary", boundary, METH_VARARGS, NULL},
                                 {"lz4", lz4, METH_VARARGS, NULL},
-                                {"template_compile", tpl_compile, METH_O, NULL},
-                                {"template_render", tpl_render, METH_VARARGS, NULL},
                                 {NULL, NULL, 0, NULL}};
 static PyModuleDef_Slot slots[] = {
 #ifndef MS_WINDOWS

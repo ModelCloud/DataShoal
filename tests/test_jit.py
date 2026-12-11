@@ -38,11 +38,10 @@ class JitTests(unittest.TestCase):
             self.run_process("import datashoal", cache)
             self.assertFalse(cache.exists())
             output = self.run_process(
-                "from datashoal._parquet_codec import pack_arrays\n"
-                "from datashoal.templates import Template\n"
+                "from datashoal._parquet_codec import byte_arrays, pack_arrays\n"
                 "for _ in range(4):\n"
-                "    assert Template('{{ x }}').render(x='x') == 'x'\n"
-                "    assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')",
+                "    assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')\n"
+                "    assert byte_arrays(bytes.fromhex('0100000078'), 1, True) == ['x']",
                 cache,
                 CC="datashoal-absent-c-compiler",
             )
@@ -167,11 +166,11 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
             script = (
                 "import sysconfig\n"
                 "from unittest.mock import patch\n"
-                "from datashoal.templates import Template\n"
+                "from datashoal._parquet_codec import pack_arrays\n"
                 "get_path = sysconfig.get_path\n"
                 f"def path(name, *args, **kwargs): return {include!r} if name == 'include' else get_path(name, *args, **kwargs)\n"
                 "with patch('datashoal._jit.sysconfig.get_path', side_effect=path):\n"
-                "    for _ in range(4): assert Template('{{ x }}').render(x=7) == '7'"
+                "    for _ in range(4): assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')"
             )
             with self.subTest(include=include), tempfile.TemporaryDirectory() as directory:
                 output = self.run_process(script, Path(directory) / "cache", CC=sys.executable)
@@ -183,11 +182,11 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
             script = (
                 "from types import SimpleNamespace\n"
                 "from unittest.mock import patch\n"
-                "from datashoal.templates import Template\n"
+                "from datashoal._parquet_codec import pack_arrays\n"
                 "runtime = SimpleNamespace(implementation=SimpleNamespace(name='pypy'))\n"
                 "with patch('datashoal._jit.sys', runtime):\n"
                 "    for _ in range(4):\n"
-                "        assert Template('{{ x }}').render(x=7) == '7'"
+                "        assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')"
             )
             cache = Path(directory) / "cache"
             output = self.run_process(script, cache)
