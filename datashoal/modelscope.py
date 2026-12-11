@@ -25,6 +25,24 @@ _ANY_REF = object()
 _DATASET_PAGE_SIZE = 100
 
 
+def _read_token(token):
+    """Resolve the shared ``token`` argument for ModelScope requests.
+
+    ``False`` requests anonymous access, ``None`` uses ``MODELSCOPE_API_TOKEN``
+    when set, ``True`` requires it and a non-empty string is sent as given.
+    """
+    if token is False:
+        return None
+    if token is not None and token is not True and not isinstance(token, str):
+        raise TypeError("token must be a string, True, False or None")
+    if isinstance(token, str) and token:
+        return token
+    configured = os.getenv("MODELSCOPE_API_TOKEN")
+    if token is True and not configured:
+        raise ValueError("token=True requires the MODELSCOPE_API_TOKEN environment variable")
+    return configured or None
+
+
 def _get(url, token):
     request = Request(url)
     if token:
@@ -301,6 +319,8 @@ def _publish_generation(base, token, generations, ref, entries, checks, *, whole
 
 def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, endpoint=None, *, force=False):
     hub._repo_key(repo, kind)
+    if token is not None and not isinstance(token, (bool, str)):
+        raise TypeError("token must be a string, True, False or None")
     if repo.count("/") != 1:
         raise ValueError("ModelScope requires an owner/repository ID")
     hub._relative(revision)
@@ -340,7 +360,7 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
         return snapshot
     if not download:
         raise FileNotFoundError(f"No complete cached ModelScope {kind} {repo}@{revision} for {filename or 'snapshot'}")
-    token = token or os.getenv("MODELSCOPE_API_TOKEN")
+    token = _read_token(token)
     endpoint = (endpoint or os.getenv("MODELSCOPE_ENDPOINT") or _ENDPOINT).rstrip("/")
     if endpoint not in {"https://modelscope.cn", _ENDPOINT, "https://modelscope.ai", "https://www.modelscope.ai"}:
         raise ValueError("Expected an official HTTPS ModelScope endpoint")

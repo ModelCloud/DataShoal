@@ -50,6 +50,33 @@ class ModelScopeTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     fetch("demo/shoal", path.name)
 
+    def test_token_argument_follows_the_shared_load_semantics(self):
+        # load(token=...) is shared with the HF provider: False is anonymous, True
+        # requires the configured credential and is never sent as the string "True".
+        sent = []
+
+        def opened(request, **kwargs):
+            sent.append((request.get_header("Authorization"), request.get_header("Cookie")))
+            return self.response(request.full_url, None)
+
+        def fetch(repo, token):
+            return load(repo, type="model", file="train.jsonl", provider="modelscope", download=True, token=token)
+
+        with patch.object(modelscope, "urlopen", side_effect=opened):
+            with patch.dict(os.environ, {"MODELSCOPE_API_TOKEN": "env-token"}):
+                fetch("demo/anonymous", False)
+                fetch("demo/required", True)
+                fetch("demo/implicit", None)
+                fetch("demo/explicit", "given")
+        self.assertEqual(sent, [(None, None)] * 2 + [("Bearer env-token", "m_session_id=env-token")] * 4
+                         + [("Bearer given", "m_session_id=given")] * 2)
+        with patch.object(modelscope, "urlopen", side_effect=AssertionError("unexpected network")):
+            with self.assertRaisesRegex(ValueError, "MODELSCOPE_API_TOKEN"):
+                fetch("demo/missing", True)
+            for token in (1, b"given"):
+                with self.subTest(token=token), self.assertRaises(TypeError):
+                    fetch("demo/invalid", token)
+
     def test_usable_offline_cache_does_not_require_marker_writes(self):
         with patch.object(modelscope, "_get", side_effect=self.response):
             cached = load("demo/shoal", type="model", provider="modelscope", download=True)
