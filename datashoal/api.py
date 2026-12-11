@@ -282,6 +282,7 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     import base64
     import hashlib
     import os
+    from collections import OrderedDict
     from tempfile import TemporaryFile
     from urllib.parse import quote
 
@@ -330,6 +331,7 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     base = f"{hub._HUB}/api/{type}s/{quote(repo)}"
     ref = quote(revision, safe="")
     session = _Session(repo, type, revision, "write", token)
+    recent_xorbs = OrderedDict()
     header = {"key": "header", "value": {"summary": message, "description": "", "parentCommit": parent}}
     with TemporaryFile() as body:
         body.write(json.dumps(header).encode() + b"\n")
@@ -380,7 +382,7 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
                                 skipped_unchanged = True
                                 continue
                             reader.seek(0)
-                        digest, count = store(reader, session)
+                        digest, count = store(reader, session, recent=recent_xorbs)
                         op = {"key": "lfsFile",
                               "value": {"path": remote, "algo": "sha256", "oid": digest, "size": count}}
                         body.write(json.dumps(op).encode() + b"\n")
