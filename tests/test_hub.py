@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 import errno
 import hashlib
 import io
@@ -90,7 +90,7 @@ class HubTests(unittest.TestCase):
             self.assertEqual(fetch(), path)
             self.assertEqual(load("demo/model", type="model"), path.parent.parent)
 
-    def test_snapshot_copy_rejects_a_corrupt_cached_blob(self):
+    def test_snapshot_copy_repairs_a_corrupt_cached_blob(self):
         data = b"{}"
         blob_id = hashlib.sha1(b"blob 2\0" + data).hexdigest()
         listing = json.dumps({"sha": COMMIT, "siblings": [
@@ -98,15 +98,51 @@ class HubTests(unittest.TestCase):
         ]}).encode()
         repo = Path(self.home) / "hub/models--demo--model"
         blob = repo / "blobs" / blob_id
+        snapshot = repo / "snapshots" / COMMIT / "config.json"
         blob.parent.mkdir(parents=True)
         blob.write_bytes(b"[]")
-        with patch("datashoal.hub._open", return_value=Response(listing)) as request, patch.object(
-            Path, "symlink_to", side_effect=OSError(errno.ENOTSUP, "symlinks unavailable"),
-        ), self.assertRaisesRegex(ValueError, "Cached bytes do not match"):
-            load("demo/model", type="model", file="config.json", download=True)
-        self.assertEqual(request.call_count, 1)
-        self.assertEqual(list((repo / "snapshots" / COMMIT).iterdir()), [])
+
+        def fetch(download=False):
+            return load("demo/model", type="model", file="config.json", download=download)
+
+        def no_links(path, target):
+            if path.exists():
+                raise FileExistsError(errno.EEXIST, "snapshot already exists")
+            raise OSError(errno.ENOTSUP, "symlinks unavailable")
+
+        # A failed repair publishes neither the blob nor the snapshot.
+        responses = [Response(listing), Response(b"[]")]
+        with patch("datashoal.hub._open", side_effect=responses) as request, patch.object(
+            Path, "symlink_to", no_links,
+        ), self.assertRaisesRegex(ValueError, "Downloaded bytes do not match"):
+            fetch(True)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(blob.read_bytes(), b"[]")
+        self.assertEqual(list(snapshot.parent.iterdir()), [])
         self.assertFalse((repo / "refs" / "main").exists())
+
+        # Both workers reach the replacement transfer while the old blob is present.
+        downloading = Barrier(2)
+        def server(url, token):
+            if "/api/" in url:
+                return Response(listing)
+            downloading.wait(timeout=5)
+            self.assertEqual(blob.read_bytes(), b"[]")
+            self.assertFalse(snapshot.exists())
+            downloading.wait(timeout=5)
+            return Response(data)
+
+        with patch("datashoal.hub._open", side_effect=server), patch.object(
+            Path, "symlink_to", no_links,
+        ), ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(fetch, (True, True))
+        self.assertEqual(first, second)
+        self.assertEqual(first, snapshot)
+        self.assertFalse(snapshot.is_symlink())
+        self.assertEqual(snapshot.read_bytes(), data)
+        self.assertEqual(blob.read_bytes(), data)
+        with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")):
+            self.assertEqual(fetch(), snapshot)
 
     def test_unrelated_symlink_error_is_propagated(self):
         data = b"{}"
