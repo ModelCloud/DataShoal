@@ -263,6 +263,16 @@ _PREUPLOAD_BATCH_SIZE = 256
 # Multiples of three preserve base64 groups between chunks.
 _UPLOAD_CHUNK_SIZE = 3 * 65536
 
+# Path components the Hub never accepts in a commit (huggingface_hub FORBIDDEN_FOLDERS).
+_FORBIDDEN_UPLOAD_PARTS = frozenset({".git", ".cache"})
+
+
+def _upload_destination(name):
+    name = hub._relative(name)
+    if not _FORBIDDEN_UPLOAD_PARTS.isdisjoint(name.split("/")):
+        raise ValueError(f"Upload destination is under a forbidden .git or .cache folder: {name!r}")
+    return name
+
 
 def _write_regular_upload(output, reader, remote, size):
     import base64
@@ -347,7 +357,7 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     if not token:
         raise ValueError("Uploading requires a Hub write token")
     if file is not None:
-        hub._relative(file)
+        _upload_destination(file)
     path = Path(source)
     if path.is_symlink():
         raise ValueError("Upload requires an explicit regular file or directory")
@@ -357,16 +367,17 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
 
         files = []
         for directory, dirs, names in os.walk(path, onerror=raise_walk_error):
-            dirs[:] = sorted(d for d in dirs if d not in {".git", ".cache"} and not (Path(directory) / d).is_symlink())
-            for name in sorted(names):
+            dirs[:] = sorted(d for d in dirs if d not in _FORBIDDEN_UPLOAD_PARTS and not (Path(directory) / d).is_symlink())
+            # A worktree or submodule checkout has a .git file that names a local path.
+            for name in sorted(n for n in names if n not in _FORBIDDEN_UPLOAD_PARTS):
                 item = Path(directory) / name
                 if item.is_symlink() or not item.is_file():
                     raise ValueError(f"Expected a regular file: {item}")
                 relative = item.relative_to(path)
-                remote = hub._relative(f"{file}/{relative.as_posix()}" if file else relative.as_posix())
+                remote = _upload_destination(f"{file}/{relative.as_posix()}" if file else relative.as_posix())
                 files.append((item, relative.parts, remote))
     elif path.is_file():
-        files = [(path, (), hub._relative(file or path.name))]
+        files = [(path, (), _upload_destination(file or path.name))]
     else:
         raise FileNotFoundError(path)
     if not files:

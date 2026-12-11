@@ -92,6 +92,61 @@ class ArtifactTests(unittest.TestCase):
         info.assert_not_called()
         request.assert_not_called()
 
+    def test_directory_upload_skips_git_and_cache_entries_of_any_type(self):
+        # A git worktree or submodule checkout has a ``.git`` file naming a local
+        # path. Like huggingface_hub's upload_folder, it must not be committed.
+        source = self.home / "upload"
+        (source / "sub").mkdir(parents=True)
+        (source / ".git").write_text("gitdir: /home/user/repo/.git/worktrees/model\n")
+        (source / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        (source / "sub" / ".cache").write_text("local state")
+        (source / ".cache" / "huggingface").mkdir(parents=True)
+        (source / ".cache" / "huggingface" / "upload.lock").write_text("")
+        (source / "config.json").write_text("{}")
+        (source / "sub" / "weights.txt").write_text("w")
+        sent = []
+
+        def request(url, *, token, body, headers):
+            if "/preupload/" in url:
+                files = json.loads(body)["files"]
+                sent.extend(entry["path"] for entry in files)
+                return io.BytesIO(json.dumps({"files": [
+                    {"path": entry["path"], "uploadMode": "regular"} for entry in files
+                ]}).encode())
+            sent.extend(json.loads(op)["value"]["path"] for op in list(body)[1:])
+            return io.BytesIO(b'{"commitOid":"published"}')
+
+        with (
+            patch("datashoal.hub._info", return_value={"sha": "a" * 40}),
+            patch("datashoal.xet._request", side_effect=request),
+        ):
+            self.assertEqual(upload(source, "org/demo", type="model", token="write"), "published")
+        self.assertEqual(sent, ["config.json", "sub/weights.txt"] * 2)
+
+    def test_upload_rejects_destinations_under_git_or_cache(self):
+        source = self.home / "upload"
+        source.mkdir()
+        (source / "weights.txt").write_text("w")
+        single = self.home / ".git"
+        single.write_text("gitdir: /home/user/repo")
+        cases = [
+            (source / "weights.txt", ".git/hooks/post-checkout"),
+            (source / "weights.txt", "nested/.cache/weights.txt"),
+            (source, ".git"),
+            (source, "prefix/.cache"),
+            (single, None),
+        ]
+        with (
+            patch("datashoal.hub._info", side_effect=AssertionError("unexpected Hub request")),
+            patch("datashoal.xet._request", side_effect=AssertionError("unexpected transfer")),
+        ):
+            for item, remote in cases:
+                with self.subTest(item=item.name, remote=remote), self.assertRaisesRegex(ValueError, "forbidden"):
+                    upload(item, "org/demo", type="model", file=remote, token="write")
+            with self.assertRaisesRegex(ValueError, "forbidden"):
+                hf_compat.upload_file(path_or_fileobj=str(source / "weights.txt"), path_in_repo=".git/config",
+                                      repo_id="org/demo", token="write")
+
     def test_upload_batches_preupload_and_keeps_commit_order(self):
         source = self.home / "upload"
         source.mkdir()
