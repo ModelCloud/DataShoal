@@ -203,6 +203,51 @@ def _directory_files(root, config, split, extensions):
     raise FileNotFoundError(f"No shards for {split!r} in {directory}")
 
 
+_SPLIT = r"([^\[\]]+)(?:\[(-?\d+)?(%)?:(-?\d+)?(%)?\])?"
+
+
+def _split_slice(split):
+    """Parse an HF ``name[from:to]`` split. Either bound may be absolute or a percentage."""
+    match = pcre.fullmatch(_SPLIT, split)
+    if match is None:
+        raise ValueError(f"Unrecognized split format: {split!r}")
+    if "[" not in split:
+        return split, None
+    percent = bool(match[3] or match[5])
+    bounds = tuple(None if value is None else int(value) for value in (match[2], match[4]))
+    if percent and any(value is not None and abs(value) > 100 for value in bounds):
+        raise ValueError("Split percentage must be between -100 and 100")
+    return match[1], (*bounds, percent)
+
+
+def _slice_bound(value, percent, size):
+    # HF ReadInstruction rounds percentages to the closest row, then counts
+    # negative bounds from the end of the split.
+    if percent:
+        value = round(value * size / 100)
+    if value < 0:
+        value = max(size + value, 0)
+    return min(value, size)
+
+
+def _static_slice(start, stop, percent):
+    """Return islice bounds that need no row count, or None when they depend on the split size.
+
+    A start of None marks a range that begins at the end of the split.
+    """
+    def static(value, default):
+        if value is None:
+            return default, True
+        if percent:
+            if value in (0, -100):
+                return 0, True
+            return None, value == 100
+        return value, value >= 0
+
+    (first, known_first), (last, known_last) = static(start, 0), static(stop, None)
+    return (first, last) if known_first and known_last else None
+
+
 def load_dataset(path, name=None, *, split=None, streaming=False, data_files=None, revision="main",
                  local_only=True, token=None, readers=None):
     """Load local or pinned Hub rows, optionally using per-call readers for additional formats."""
@@ -213,8 +258,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
     formats = {"arrow": {".arrow"}, "parquet": {".parquet"}, "json": {".json", ".jsonl"}, "csv": {".csv"}, "text": {".txt"}}
     for extension in readers:
         formats.setdefault(extension.lstrip("."), set()).add(extension)
-    prefix = pcre.fullmatch(r"([^\[\]]+)\[:(\d+)(%?)\]", split or "")
-    selected = prefix[1] if prefix else split
+    selected, bounds = (None, None) if split is None else _split_slice(split)
     root = Path(path).expanduser().absolute()
     format_suffixes = formats.get(path)
     local_directory = not format_suffixes and root.is_dir()
@@ -268,31 +312,45 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
 
     def build(key):
         rows, paths = source(key)
-        if prefix:
-            count = int(prefix[2])
-            if not prefix[3]:
-                return IterableDataset(lambda: islice(rows, count)) if streaming else Dataset(islice(rows, count))
-            if count > 100:
-                raise ValueError("Split percentage exceeds 100")
-            if count == 0:
+        if bounds is None:
+            return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
+        start, stop, percent = bounds
+        static = _static_slice(start, stop, percent)
+        if static is not None:
+            first, last = static
+            if first is None or (last is not None and last <= first):
+                # An empty range reads no rows.
                 return IterableDataset(tuple) if streaming else Dataset(())
-            if count < 100:
-                def percentage_rows():
-                    with closing(iter(rows)) as cursor:
-                        size = sum(1 for _ in cursor)
-                    limit = round(size * count / 100)
-                    if limit:
-                        with closing(iter(rows)) as cursor:
-                            yield from islice(cursor, limit)
+            if first == 0 and last is None:
+                return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
 
-                if streaming:
-                    return IterableDataset(percentage_rows)
-                if paths is None or all(path.is_file() and _suffix(path) not in readers for path in paths):
-                    return Dataset(percentage_rows())
-                # Special streams and custom readers can be single-pass sources.
-                materialized = rows.collect()
-                return Dataset(islice(materialized, round(len(materialized) * count / 100)))
-        return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
+            def sliced_rows():
+                with closing(iter(rows)) as cursor:
+                    yield from islice(cursor, first, last)
+
+            return IterableDataset(sliced_rows) if streaming else Dataset(sliced_rows())
+
+        def resolve(size):
+            first = 0 if start is None else _slice_bound(start, percent, size)
+            last = size if stop is None else _slice_bound(stop, percent, size)
+            return first, last
+
+        def counted_rows():
+            with closing(iter(rows)) as cursor:
+                size = sum(1 for _ in cursor)
+            first, last = resolve(size)
+            if first < last:
+                with closing(iter(rows)) as cursor:
+                    yield from islice(cursor, first, last)
+
+        if streaming:
+            return IterableDataset(counted_rows)
+        if paths is None or all(path.is_file() and _suffix(path) not in readers for path in paths):
+            return Dataset(counted_rows())
+        # Special streams and custom readers can be single-pass sources.
+        materialized = rows.collect()
+        first, last = resolve(len(materialized))
+        return Dataset(materialized[first:last])
 
     if selected is not None or single_file:
         return build(selected or "train")

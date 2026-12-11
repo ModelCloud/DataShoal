@@ -316,6 +316,40 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(list(result), [{"id": 0}, {"id": 1}])
         self.assertEqual(reads, [source])
 
+    def test_split_slices_select_hf_ranges(self):
+        path = self.root / "rows.jsonl"
+        path.write_text("".join(f'{{"id": {i}}}\n' for i in range(7)))
+        # Expected ranges follow HF ReadInstruction: percentages round to the
+        # closest row (ties to even), then negative bounds count from the end.
+        cases = {
+            "train[2:]": [2, 3, 4, 5, 6],
+            "train[-2:]": [5, 6],
+            "train[1:3]": [1, 2],
+            "train[:-1]": [0, 1, 2, 3, 4, 5],
+            "train[3:1]": [],
+            "train[:]": [0, 1, 2, 3, 4, 5, 6],
+            "train[-100:2]": [0, 1],
+            "train[25%:75%]": [2, 3, 4],
+            "train[-50%:]": [3, 4, 5, 6],
+            "train[10%:]": [1, 2, 3, 4, 5, 6],
+        }
+        for split, expected in cases.items():
+            for streaming in (False, True):
+                with self.subTest(split=split, streaming=streaming):
+                    dataset = hf_compat.load_dataset("json", data_files=path, split=split, streaming=streaming)
+                    self.assertEqual([row["id"] for row in dataset], expected)
+                    self.assertEqual([row["id"] for row in dataset], expected)
+        for split in ("train[5]", "train[:150%]", "train[-101%:]", "train[1:2]x"):
+            with self.subTest(split=split), self.assertRaises(ValueError):
+                hf_compat.load_dataset("json", data_files=path, split=split)
+
+    def test_streaming_absolute_split_slice_stops_early(self):
+        path = self.root / "rows.jsonl"
+        path.write_bytes(b'{"id": 0}\n{"id": 1}\n{"id": 2}\nBAD\n')
+        dataset = hf_compat.load_dataset("json", data_files=path, split="train[1:3]", streaming=True)
+        self.assertEqual(list(dataset), [{"id": 1}, {"id": 2}])
+        self.assertEqual(hf_compat.load_dataset("json", data_files=path, split="train[1:3]")["id"], [1, 2])
+
     def test_streaming_full_percentage_prefix_stops_early(self):
         path = self.root / "rows.jsonl"
         path.write_bytes(b'{"id": 1}\nBAD\n')
