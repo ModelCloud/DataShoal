@@ -229,6 +229,10 @@ class SafeTensors:
         return _load_archive(data, limits=limits)
 
 
+# The Hub accepts up to 256 files per preupload request.
+_PREUPLOAD_BATCH_SIZE = 256
+
+
 def upload(source, repo, *, type, file=None, revision=None, message="Upload with DataShoal", token=None):
     """Upload a file or directory into an existing repository in one Hub commit."""
     import base64
@@ -276,28 +280,46 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     ref = quote(revision, safe="")
     session = _Session(repo, type, revision, "write", token)
     ops = [{"key": "header", "value": {"summary": message, "description": "", "parentCommit": parent}}]
-    for item, remote in files:
-        with item.open("rb") as reader:
-            size = os.fstat(reader.fileno()).st_size
-            sample = base64.b64encode(reader.read(512)).decode("ascii")
-            reader.seek(0)
-            query = {"files": [{"path": remote, "sample": sample, "size": size}]}
-            with _request(f"{base}/preupload/{ref}", token=token, body=json.dumps(query).encode(),
-                          headers={"Content-Type": "application/json"}) as response:
-                decision, = json.load(response)["files"]
-            if decision["path"] != remote:
+    for start in range(0, len(files), _PREUPLOAD_BATCH_SIZE):
+        batch = files[start : start + _PREUPLOAD_BATCH_SIZE]
+        entries = []
+        identities = {}
+        for item, remote in batch:
+            with item.open("rb") as reader:
+                stat = os.fstat(reader.fileno())
+                identities[remote] = hub._file_identity(stat)
+                sample = base64.b64encode(reader.read(512)).decode("ascii")
+                entries.append({"path": remote, "sample": sample, "size": stat.st_size})
+        query = {"files": entries}
+        with _request(f"{base}/preupload/{ref}", token=token, body=json.dumps(query).encode(),
+                      headers={"Content-Type": "application/json"}) as response:
+            returned = json.load(response)["files"]
+        if not isinstance(returned, list) or len(returned) != len(batch):
+            raise ValueError("Expected one Hub preupload decision per file")
+        decisions = {}
+        for decision in returned:
+            remote = decision.get("path") if isinstance(decision, dict) else None
+            if not isinstance(remote, str) or remote not in identities or remote in decisions:
                 raise ValueError("Unexpected path in Hub preupload response")
+            decisions[remote] = decision
+
+        for item, remote in batch:
+            decision = decisions[remote]
             if decision.get("shouldIgnore"):
                 continue
-            if decision["uploadMode"] == "regular" or size == 0:
-                content = base64.b64encode(reader.read()).decode("ascii")
-                op = {"key": "file", "value": {"path": remote, "encoding": "base64", "content": content}}
-            elif decision["uploadMode"] == "lfs":
-                digest, count = store(reader, session)
-                op = {"key": "lfsFile", "value": {"path": remote, "algo": "sha256", "oid": digest, "size": count}}
-            else:
-                raise ValueError("Unknown Hub upload mode")
-            ops.append(op)
+            with item.open("rb") as reader:
+                stat = os.fstat(reader.fileno())
+                if hub._file_identity(stat) != identities[remote]:
+                    raise ValueError(f"Upload source changed after preupload: {item}")
+                if decision["uploadMode"] == "regular" or stat.st_size == 0:
+                    content = base64.b64encode(reader.read()).decode("ascii")
+                    op = {"key": "file", "value": {"path": remote, "encoding": "base64", "content": content}}
+                elif decision["uploadMode"] == "lfs":
+                    digest, count = store(reader, session)
+                    op = {"key": "lfsFile", "value": {"path": remote, "algo": "sha256", "oid": digest, "size": count}}
+                else:
+                    raise ValueError("Unknown Hub upload mode")
+                ops.append(op)
     if len(ops) == 1:
         raise ValueError("All files were ignored by the Hub")
     body = b"".join(json.dumps(op).encode() + b"\n" for op in ops)

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
+import base64
 import hashlib
 import io
 import json
@@ -90,6 +91,99 @@ class ArtifactTests(unittest.TestCase):
         self.assertIs(failure.exception, error)
         info.assert_not_called()
         request.assert_not_called()
+
+    def test_upload_batches_preupload_and_keeps_commit_order(self):
+        source = self.home / "upload"
+        source.mkdir()
+        names = [f"{index:03d}.txt" for index in range(257)]
+        regular, blob, ignored, empty = names[:4]
+        for name in names:
+            (source / name).write_bytes(b"" if name == empty else name.encode())
+        batches, commits = [], []
+
+        def request(url, *, token, body, headers):
+            if "/preupload/" in url:
+                entries = json.loads(body)["files"]
+                batches.append([entry["path"] for entry in entries])
+                decisions = []
+                for entry in reversed(entries):
+                    name = entry["path"].removeprefix("prefix/")
+                    sample = b"" if name == empty else name.encode()
+                    self.assertEqual(entry["size"], len(sample))
+                    self.assertEqual(base64.b64decode(entry["sample"]), sample)
+                    decisions.append({
+                        "path": entry["path"],
+                        "uploadMode": "lfs" if name in (blob, empty) else "regular",
+                        "shouldIgnore": name == ignored,
+                    })
+                return io.BytesIO(json.dumps({"files": decisions}).encode())
+            self.assertIn("/commit/", url)
+            commits.append(list(map(json.loads, body.splitlines())))
+            return io.BytesIO(b'{"commitOid":"published"}')
+
+        def store(reader, session):
+            self.assertEqual(reader.read(), blob.encode())
+            return "digest", len(blob)
+
+        with (
+            patch("datashoal.hub._info", return_value={"sha": "a" * 40}),
+            patch("datashoal.xet._request", side_effect=request),
+            patch("datashoal._xet_upload.store", side_effect=store) as send,
+        ):
+            self.assertEqual(upload(source, "org/demo", type="model", file="prefix", token="write"), "published")
+            send.assert_called_once()
+
+        paths = [f"prefix/{name}" for name in names]
+        self.assertEqual(batches, [paths[:256], paths[256:]])
+        self.assertEqual(len(commits), 1)
+        header, *ops = commits[0]
+        self.assertEqual(header["value"]["parentCommit"], "a" * 40)
+        self.assertEqual([op["value"]["path"] for op in ops], [path for path in paths if path != f"prefix/{ignored}"])
+        self.assertEqual(ops[0]["value"]["content"], base64.b64encode(regular.encode()).decode())
+        self.assertEqual(ops[1], {
+            "key": "lfsFile",
+            "value": {"path": f"prefix/{blob}", "algo": "sha256", "oid": "digest", "size": len(blob)},
+        })
+        self.assertEqual(ops[2]["key"], "file")
+        self.assertEqual(ops[2]["value"]["content"], "")
+
+    def test_upload_rejects_incomplete_or_mismatched_preupload_decisions(self):
+        source = self.home / "upload"
+        source.mkdir()
+        (source / "a").touch()
+        (source / "b").touch()
+        for paths in (("a",), ("a", "a"), ("a", "unexpected")):
+            decisions = [{"path": name, "uploadMode": "regular"} for name in paths]
+            with (
+                self.subTest(paths=paths),
+                patch("datashoal.hub._info", return_value={"sha": "a" * 40}),
+                patch("datashoal.xet._request", return_value=io.BytesIO(
+                    json.dumps({"files": decisions}).encode()
+                )) as request,
+            ):
+                with self.assertRaises(ValueError):
+                    upload(source, "org/demo", type="model", token="write")
+                request.assert_called_once()
+                self.assertIn("/preupload/", request.call_args.args[0])
+
+    def test_upload_rejects_source_replacement_after_preupload(self):
+        path = self.home / "weights.bin"
+        path.write_bytes(b"old")
+        replacement = self.home / "new.bin"
+        replacement.write_bytes(b"new")
+
+        def request(url, *, token, body, headers):
+            self.assertIn("/preupload/", url)
+            replacement.replace(path)
+            return io.BytesIO(b'{"files":[{"path":"weights.bin","uploadMode":"regular"}]}')
+
+        with (
+            patch("datashoal.hub._info", return_value={"sha": "a" * 40}),
+            patch("datashoal.xet._request", side_effect=request) as send,
+        ):
+            with self.assertRaisesRegex(ValueError, "changed after preupload"):
+                upload(path, "org/demo", type="model", token="write")
+            send.assert_called_once()
 
     def test_upload_commit_after_cas(self):
         path = self.home / "weights.bin"
