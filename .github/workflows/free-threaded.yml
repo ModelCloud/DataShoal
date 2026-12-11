@@ -52,10 +52,13 @@ jobs:
       - run: python -c "from datashoal._jit import native; assert callable(native().wire_map_private)"
       - run: python -m unittest discover -s tests
 
-  python-fallback:
-    # The contract requires a Python implementation of every accelerated operation.
-    # Run the suites with a fresh JIT cache and no usable compiler. Dependencies
-    # install first, with the runner's compiler, since PyPcre may build from source.
+  native-required:
+    # The C11 extension is a required runtime dependency; the Python implementations
+    # are test oracles only. With a fresh JIT cache and no usable compiler, the first
+    # native operation must raise NativeExtensionError with the compiler reason and
+    # must not run a Python path. Dependencies install first, with the runner's
+    # compiler, since PyPcre may build from source. The oracle differential tests run
+    # in the gil-disabled and gil-enabled-torch suites above.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -67,15 +70,26 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install .
-      - name: Run the suite on the Python fallbacks
+      - name: Fail clearly without a compiler
+        working-directory: ${{ runner.temp }}
         env:
           CC: /nonexistent/datashoal-cc
-          DATASHOAL_JIT_CACHE: ${{ runner.temp }}/datashoal-fallback-jit
+          DATASHOAL_JIT_CACHE: ${{ runner.temp }}/datashoal-missing-compiler-jit
+          PYTHON_GIL: ${{ matrix.python == '3.14t' && '0' || '' }}
+        shell: python
         run: |
-          if [[ "${{ matrix.python }}" == '3.14t' ]]; then
-            python -X gil=0 -c "import sys; from datashoal._jit import native; assert native() is None and not sys._is_gil_enabled()"
-            python -X gil=0 tests/run_free_threaded.py
-          else
-            python -c "from datashoal._jit import native; assert native() is None"
-            python -m unittest discover -s tests
-          fi
+          import os, sys
+          from datashoal import NativeExtensionError, Parquet
+          if os.environ["PYTHON_GIL"] == "0":
+              assert not sys._is_gil_enabled()
+          for _ in range(2):
+              try:
+                  Parquet.save("rows.parquet", [{"id": 1}], schema={"id": "int32"})
+              except NativeExtensionError as exc:
+                  message = str(exc)
+              else:
+                  sys.exit("DataShoal ran without its native extension")
+              print(message)
+              assert "C compiler '/nonexistent/datashoal-cc' was not found on PATH" in message, message
+              assert "Python.h" in message and "C11 compiler" in message, message
+          assert not os.path.exists("rows.parquet")

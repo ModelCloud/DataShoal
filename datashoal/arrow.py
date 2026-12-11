@@ -11,7 +11,7 @@ from operator import index
 from pathlib import Path
 
 from ._compact import exact
-from ._jit import accelerate
+from ._jit import native_call
 from ._mapped import mapped_file
 from .dataset import Dataset
 from .hub import _file_identity
@@ -141,7 +141,7 @@ def _arrow_values(offsets, payload, width, text, validity=None):
     return values
 
 
-_arrow_values = accelerate(_arrow_values, "arrow_values")
+_arrow_values = native_call(_arrow_values, "arrow_values")
 
 
 def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=None):

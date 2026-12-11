@@ -235,8 +235,8 @@ def _advise(mapping) -> None:
 
 def _map_window(fd, length, *, offset, retain):
     if retain and os.name == "posix" and not _UNTRACKED_MMAP:
-        # Older POSIX mmap objects pin one descriptor apiece. If the optional
-        # native exporter is unavailable, use the owning path instead.
+        # Older POSIX mmap objects pin one descriptor apiece; the native
+        # exporter does not. Without it, use the owning path instead.
         map_private = getattr(native(), "wire_map_private", None)
         return map_private(fd, offset, length) if map_private is not None else None
     mapping = map_file_window(fd, length, offset=offset, access=mmap.ACCESS_COPY)

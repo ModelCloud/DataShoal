@@ -9,7 +9,6 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +16,8 @@ from unittest.mock import patch
 from datashoal import SafeTensors as st
 from datashoal import load
 from datashoal import safetensors as implementation
+from datashoal import _jit
+from oracles import backends, python_oracles
 
 
 class SafeTensorsTests(unittest.TestCase):
@@ -313,7 +314,8 @@ class SafeTensorsTests(unittest.TestCase):
 
         weights = torch.arange(6, dtype=torch.int32)
         st.save(self.path, {"x": weights}, metadata={"format": "pt"})
-        with patch.object(torch_ranges, "native", return_value=None):
+        # Python oracles lack the POSIX wire_map_private exporter, as Windows builds do.
+        with patch.object(torch_ranges, "native", return_value=_jit.oracles):
             tensor = st.index(self.path)["x"].load()
         self.assertEqual(torch_ranges.mapped_bytes(self.path), 0)
         torch.testing.assert_close(tensor, weights)
@@ -664,10 +666,11 @@ class SafeTensorsTests(unittest.TestCase):
         self.assertEqual(value.device.type, "meta")
         self.assertEqual(value.dtype, torch.float32)
 
-    def test_fallback_owned_byte_read_uses_one_buffer_when_in_chunk_budget(self):
+    def test_portable_owned_byte_read_uses_one_buffer_when_in_chunk_budget(self):
+        # Platforms without the POSIX wire_read entry (Windows) read through the file object.
         st.save(self.path, {"x": st.wire.TensorData("U8", (8,), b"abcdefgh")})
         with st.load(self.path) as archive:
-            with (patch.object(implementation, "native", return_value=None),
+            with (python_oracles(),
                   patch.object(implementation, "_CHUNK", 1),
                   patch.object(archive, "_fill", side_effect=AssertionError("unexpected copy"))):
                 self.assertEqual(archive.read("x"), b"abcdefgh")
@@ -759,12 +762,12 @@ class SafeTensorsTests(unittest.TestCase):
         with self.assertRaises(ValueError), st.load(self.path):
             self.fail("accepted excessive header size")
 
-    def test_native_multichunk_and_fallback(self):
+    def test_native_multichunk_and_portable_reads(self):
         data = b"abcde" * 1_750_000
         st.save(self.path, {"w": st.wire.TensorData("U8", (len(data),), data)})
         with st.load(self.path) as archive:
             module = implementation.native()
-            if module is not None and os.name != "nt":
+            if os.name != "nt":
                 with patch.object(module, "wire_read", wraps=module.wire_read) as read:
                     self.assertEqual(archive.read("w"), data)
                     read.assert_called_once()
@@ -772,7 +775,7 @@ class SafeTensorsTests(unittest.TestCase):
                 self.assertEqual(archive.read("w"), data)
             start, end = archive.chunks("w")
             self.assertEqual(start + end, data)
-            with patch.object(implementation, "native", return_value=None):
+            with python_oracles():
                 self.assertEqual(archive.read("w"), data)
             os.truncate(self.path, self.path.stat().st_size - 1)
             with self.assertRaises((ValueError, OSError)):
@@ -829,7 +832,7 @@ class SafeTensorsTests(unittest.TestCase):
 
     def test_native_bounds(self):
         module = implementation.native()
-        if module is None or os.name == "nt":
+        if os.name == "nt":
             self.skipTest("POSIX native reader unavailable")
         self.path.write_bytes(b"abc")
         with self.path.open("rb") as file:
@@ -894,13 +897,8 @@ class SafeTensorsTests(unittest.TestCase):
         ]
         for header, limits in cases:
             self.fixture(header)
-            for fallback in (False, True):
-                with self.subTest(limits=limits, fallback=fallback):
-                    codec = (
-                        patch.object(implementation, "native", return_value=None)
-                        if fallback
-                        else nullcontext()
-                    )
+            for name, codec in backends():
+                with self.subTest(limits=limits, backend=name):
                     with (
                         codec,
                         patch.object(

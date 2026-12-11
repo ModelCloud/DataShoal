@@ -22,6 +22,10 @@ class BuildTests(unittest.TestCase):
                 metadata = BytesParser().parsebytes(archive.extractfile(path).read())
         self.assertEqual(metadata["Metadata-Version"], "2.2")
         self.assertEqual(metadata["Requires-Python"], ">=3.11")
+        # The required native extension uses the CPython C API.
+        classifiers = metadata.get_all("Classifier")
+        self.assertIn("Programming Language :: Python :: Implementation :: CPython", classifiers)
+        self.assertFalse([c for c in classifiers if "Implementation ::" in c and not c.endswith(":: CPython")])
 
     def test_source_builds_reject_unsupported_interpreters(self):
         with tempfile.TemporaryDirectory() as directory, patch("build_backend._implementation", SimpleNamespace(name="pypy")):

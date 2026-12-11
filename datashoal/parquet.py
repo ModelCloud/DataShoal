@@ -150,14 +150,7 @@ def _dictionary_values(payload, dictionary, present, module, *, padded=False):
             return _dictionary_values(payload[:-8], dictionary, present, module)
     if not payload and not present:
         return ()
-    if module is not None:
-        return module.dictionary_values(payload, dictionary, present)
-    if not payload:
-        raise ValueError("Missing Parquet dictionary bit width")
-    indices = codec.hybrid(payload[1:], payload[0], present)
-    if max(indices, default=-1) >= len(dictionary):
-        raise ValueError("Invalid Parquet dictionary index")
-    return map(dictionary.__getitem__, indices)
+    return module.dictionary_values(payload, dictionary, present)
 
 
 def _decode_frames(data, size, decoder, open_tail, label, error):
@@ -211,9 +204,8 @@ def _levels(stream, maximum, count, length):
     if width <= 8 and len(data) <= 6 and data and not data[0] & 1:
         if data[:-1] == thrift.varint(count * 2) and data[-1] <= maximum:
             return data[-1:] * count
-    module = native() if maximum == 1 else None
-    if module is not None:
-        return module.binary_levels(data, count)
+    if maximum == 1:
+        return native().binary_levels(data, count)
     levels = codec.hybrid(data, width, count)
     if max(levels, default=0) > maximum:
         raise ValueError("Invalid Parquet level")
@@ -247,21 +239,18 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     while pos < end:
         file.seek(pos)
         module = native()
-        if module is None:
-            head = thrift.fields(_HeaderReader(file, end))
+        # Statistics can make page headers several KiB even for small groups.
+        for budget in (1024, 8192, 65536):
+            file.seek(pos)
+            try:
+                head, used = module.compact_fields(file.read(min(budget, end - pos)))
+            except EOFError:
+                continue
+            file.seek(pos + used)
+            break
         else:
-            # Statistics can make page headers several KiB even for small groups.
-            for budget in (1024, 8192, 65536):
-                file.seek(pos)
-                try:
-                    head, used = module.compact_fields(file.read(min(budget, end - pos)))
-                except EOFError:
-                    continue
-                file.seek(pos + used)
-                break
-            else:
-                file.seek(pos)
-                head = thrift.fields(_HeaderReader(file, end))
+            file.seek(pos)
+            head = thrift.fields(_HeaderReader(file, end))
         _struct(head, "page header", (1, 2, 3), (4,))
         page, size, packed = head[1], head[2], head[3]
         if page in (0, 2, 3):
@@ -274,7 +263,7 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         ):
             raise ValueError("Invalid Parquet page extent")
         decoded_budget -= size
-        if page in (0, 2) and meta[4] == 1 and module is not None and 4 not in head:
+        if page in (0, 2) and meta[4] == 1 and 4 not in head:
             data = file.decode_snappy(packed, size, module)
         else:
             data = thrift.exact(file, packed)
@@ -502,15 +491,10 @@ def _metadata(file, columns):
         raise ValueError("Invalid Parquet footer")
     file.seek(footer)
     raw = thrift.exact(file, size)
-    module = native()
-    if module is None:
-        metadata = thrift.fields(io.BytesIO(raw))
-    else:
-        try:
-            metadata = module.compact_fields(raw)[0]
-        except EOFError as exc:
-            # The Python reader reports the same truncation as ValueError.
-            raise ValueError("Truncated Parquet metadata") from exc
+    try:
+        metadata = native().compact_fields(raw)[0]
+    except EOFError as exc:
+        raise ValueError("Truncated Parquet metadata") from exc
     groups = _struct(metadata, "metadata", (3,)).get(4)
     if not isinstance(groups, list):
         raise ValueError("Invalid Parquet row groups")
@@ -561,7 +545,7 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
         columns.append(_pages(file, meta, leaf, footer, padded_plain=padded_plain))
         totals.append(meta[5])
         decoded_bytes += meta[6]
-    if columns and group[3] and native() is not None and all(map(_simple_path, paths)):
+    if columns and group[3] and all(map(_simple_path, paths)):
         first = [next(column, None) for column in columns]
         if any(page is None for page in first):
             raise ValueError("Missing Parquet data page")
@@ -836,41 +820,13 @@ def _shred(node, values, reps, defs, depth):
         yield reps, defs, present
         return
     if node.annotation == "list":
-        module = native()
-        if module is not None:
-            parts = module.split_list(tuple(values), tuple(reps), tuple(defs), depth)
-            yield from _shred(node.children[0].children[0], *parts, depth + 1)
-            return
-        items, repetitions, definitions = [], [], []
-        for value, rep, level in zip(values, reps, defs):
-            if value is not None and not isinstance(value, (list, tuple)):
-                raise TypeError(f"Expected a list for {node.name}")
-            if value:
-                for index, item in enumerate(value):
-                    items.append(item)
-                    repetitions.append(depth + 1 if index else rep)
-                    definitions.append(level + 1 + (item is not None))
-            else:
-                items.append(None)
-                repetitions.append(rep)
-                definitions.append(level)
-        yield from _shred(node.children[0].children[0], items, repetitions, definitions, depth + 1)
+        parts = native().split_list(tuple(values), tuple(reps), tuple(defs), depth)
+        yield from _shred(node.children[0].children[0], *parts, depth + 1)
         return
     fields = tuple(child.name for child in node.children)
-    module = native()
-    if module is not None:
-        for child, (column, levels) in zip(
-            node.children, module.split_struct(tuple(values), tuple(defs), fields)
-        ):
-            yield from _shred(child, column, reps, levels, depth)
-        return
-    names = set(fields)
-    for value in values:
-        if value is not None and (not isinstance(value, dict) or not value.keys() <= names):
-            raise ValueError(f"Unexpected fields in {node.name}")
-    for child in node.children:
-        column = [row.get(child.name) if row is not None else None for row in values]
-        levels = [d + (v is not None) for d, v in zip(defs, column)]
+    for child, (column, levels) in zip(
+        node.children, native().split_struct(tuple(values), tuple(defs), fields)
+    ):
         yield from _shred(child, column, reps, levels, depth)
 
 

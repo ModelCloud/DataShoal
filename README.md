@@ -19,7 +19,9 @@ DataShoal supports free-threaded CPython. Independent readers can run concurrent
 
 ## Install
 
-DataShoal requires CPython 3.11 or newer, including free-threaded builds. Install matching development headers and a C11 compiler to enable native acceleration. DataShoal builds and caches its extension on first use of an accelerated feature. If compilation or loading fails, DataShoal uses its Python implementations and logs the reason once per process.
+DataShoal requires CPython 3.11 or newer, including free-threaded builds, and its C11 native extension. Packages ship C sources only. Install the CPython development headers (`Python.h`) for your interpreter and a C11 compiler (`cc`/`gcc`/`clang`, or MSVC `cl` on Windows; set `CC` to choose one). The first operation that needs the extension compiles it and caches it per user, interpreter ABI and compiler. Set `DATASHOAL_JIT_CACHE` to move the cache.
+
+If the extension cannot be built or loaded, that first operation raises `datashoal.NativeExtensionError`. Its message includes the compiler or loader reason. There is no Python fallback. Install the missing compiler or headers, then restart Python. Importing DataShoal on another Python implementation raises `ImportError`. [Installation and troubleshooting](https://github.com/ModelCloud/DataShoal/wiki/Installation-and-Quickstart)
 
 With pip from PyPI:
 

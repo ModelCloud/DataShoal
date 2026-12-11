@@ -1,10 +1,17 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
-"""Compile DataShoal's bundled codec on first use and cache it per user and ABI."""
+"""Compile DataShoal's required native extension on first use and cache it per user and ABI.
+
+The C11 extension is a hard runtime requirement. The first operation that needs it calls
+:func:`native`, which builds or loads the extension once per process and raises
+:class:`NativeExtensionError` with the compiler or loader reason when that fails. There is
+no runtime fallback. The pure-Python implementations registered with :func:`oracle` or
+:func:`native_call` are reference oracles for differential tests only; :data:`oracles`
+exposes them under the native method names.
+"""
 
 import hashlib
 import importlib.util
-import logging
 import os
 import platform
 import shlex
@@ -25,10 +32,17 @@ _module = _UNSET
 _lock = Lock()
 
 
+class NativeExtensionError(RuntimeError):
+    """DataShoal's required C11 extension could not be compiled or loaded."""
+
+
+NativeExtensionError.__module__ = "datashoal"
+
+
 def _after_fork():
     global _lock, _module
     _lock = Lock()
-    if _module is None:
+    if isinstance(_module, NativeExtensionError):
         _module = _UNSET
 
 
@@ -75,7 +89,7 @@ def _build_args(include, build, source, out, target):
 
 def _compile_or_load():
     if sys.implementation.name != "cpython":
-        raise RuntimeError("the C11 accelerator requires CPython")
+        raise RuntimeError(f"the C11 extension requires CPython, not {sys.implementation.name}")
     sources = Path(__file__).with_name("native")
     gear = "static const uint64_t gear[256] = {" + ",".join(f"UINT64_C({v})" for v in TABLE) + "};"
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
@@ -142,36 +156,79 @@ def _compile_or_load():
     return module
 
 
-def _warn(reason):
-    message = (
-        f"DataShoal is using slower Python fallbacks because the C11 accelerator is unavailable ({reason}). "
-        "Use CPython with matching development headers and a C11 compiler on PATH, then restart Python."
+def _failure(reason):
+    return NativeExtensionError(
+        "DataShoal requires its C11 native extension, which it compiles on first use, "
+        f"but the extension could not be built or loaded: {reason}. "
+        "Use CPython with its development headers (Python.h) and a C11 compiler on PATH "
+        "(or name one in CC), then restart Python. Set DATASHOAL_JIT_CACHE to use a different build cache."
     )
-    try:
-        from logbar import LogBar
-    except ImportError:
-        logging.getLogger("datashoal").warning(message)
-    else:
-        LogBar.shared().warning(message)
 
 
 def native():
+    """Return the compiled extension, building it on first use, or raise NativeExtensionError."""
     global _module
-    if _module is _UNSET:
+    module = _module
+    if module is _UNSET:
         with _lock:
             if _module is _UNSET:
                 try:
                     _module = _compile_or_load()
                 except (OSError, RuntimeError, ImportError, ValueError) as exc:
-                    _module = None
-                    _warn(exc)
-    return _module
+                    error = _failure(exc)
+                    error.__cause__ = exc
+                    _module = error
+            module = _module
+    if isinstance(module, NativeExtensionError):
+        # Each caller gets its own exception; the build is not retried in this process.
+        raise NativeExtensionError(*module.args) from module.__cause__
+    return module
 
 
-def accelerate(fallback, name=None):
-    def dispatch(*args):
-        module = native()
-        method = getattr(module, name or fallback.__name__) if module is not None else fallback
-        return method(*args)
+_ORACLES = {}
 
-    return dispatch
+
+class _Oracles:
+    """Pure-Python reference implementations, addressed by their native method names.
+
+    Test-only: differential tests compare these with :func:`native`. Runtime code never
+    dispatches here.
+    """
+
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        try:
+            return _ORACLES[name]
+        except KeyError:
+            raise AttributeError(f"no Python oracle registered for native {name!r}") from None
+
+    def __dir__(self):
+        return sorted(_ORACLES)
+
+
+oracles = _Oracles()
+
+
+def oracle(name):
+    """Register a pure-Python reference implementation of native method ``name``."""
+
+    def register(reference):
+        _ORACLES[name] = reference
+        return reference
+
+    return register
+
+
+def native_call(reference, name=None):
+    """Return a function that always calls native method ``name``; register ``reference`` as its oracle."""
+    name = name or reference.__name__
+    oracle(name)(reference)
+
+    def call(*args):
+        return getattr(native(), name)(*args)
+
+    call.__name__ = call.__qualname__ = name
+    call.__doc__ = reference.__doc__
+    call.oracle = reference
+    return call

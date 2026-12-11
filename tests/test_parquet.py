@@ -17,6 +17,7 @@ from datashoal import ArrowIPC, Parquet, hf_compat, load
 from datashoal import _compact, _jit, arrow, parquet
 from datashoal.arrow import _array, _arrow_values
 from datashoal._mapped import MappedReader
+from oracles import backends, python_oracles
 
 # Independent PyArrow 26 fixtures. The Parquet has V2 pages, Snappy,
 # dictionary indices and page CRCs; the IPC stream has two record batches.
@@ -377,7 +378,10 @@ class ParquetTests(unittest.TestCase):
 
         self.assertEqual(
             sorted(datashoal.__all__),
-            ["ArrowIPC", "Dataset", "DownloadConfig", "Parquet", "SafeTensors", "hf_compat", "load", "upload"],
+            [
+                "ArrowIPC", "Dataset", "DownloadConfig", "NativeExtensionError", "Parquet", "SafeTensors",
+                "hf_compat", "load", "upload",
+            ],
         )
         for removed in ("read", "download", "read_parquet", "read_parquet_buffers", "write_parquet", "read_arrow_ipc"):
             self.assertFalse(hasattr(datashoal, removed), removed)
@@ -394,8 +398,8 @@ class ParquetTests(unittest.TestCase):
 
     def test_pyarrow_empty_column_chunk_without_pages(self):
         self.path.write_bytes(base64.b64decode(PYARROW_EMPTY_CHUNK))
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(Parquet.load(self.path).collect(), [])
                 self.assertEqual(list(Parquet.load(self.path)), [])
                 self.assertEqual(list(Parquet.load(self.path, columns=["flag"])), [])
@@ -413,31 +417,59 @@ class ParquetTests(unittest.TestCase):
             data = base64.b64decode(PYARROW_EMPTY_CHUNK)
             self.assertEqual(data.count(original), 1)
             self.path.write_bytes(data.replace(original, changed))
-            for backend in (_jit.native(), None):
-                with self.subTest(values=values, size=size, native=backend is not None), \
-                        patch.object(_jit, "_module", backend), self.assertRaises(ValueError):
+            for name, backend in backends():
+                with self.subTest(values=values, size=size, backend=name), backend, \
+                        self.assertRaises(ValueError):
                     Parquet.load(self.path).collect()
+
+    def test_page_headers_beyond_the_native_budget_use_the_streaming_reader(self):
+        rows = [{"id": n, "text": str(n)} for n in range(5)]
+        Parquet.save(self.path, rows, schema={"id": "int32", "text": "string"}, row_group_size=2)
+        data = self.path.read_bytes()
+        size = int.from_bytes(data[-8:-4], "little")
+        footer = data[-8 - size : -8]
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
+                module = _jit.native()
+                real = module.compact_fields
+                calls = []
+
+                def oversized(raw):
+                    # Report every page header as larger than the buffered budgets.
+                    if raw == footer:
+                        return real(raw)
+                    calls.append(len(raw))
+                    raise EOFError("Incomplete compact value")
+
+                stub = (
+                    patch.dict(_jit._ORACLES, compact_fields=oversized)
+                    if module is _jit.oracles
+                    else patch.object(module, "compact_fields", oversized)
+                )
+                with stub:
+                    self.assertEqual(Parquet.load(self.path).collect(), rows)
+                self.assertTrue(calls)
 
     def test_duckdb_parquet_padded_levels(self):
         self.path.write_bytes(base64.b64decode(DUCKDB_PADDED_LEVELS))
         expected = [{"names": None}, {"names": ["a", "b"]}]
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(Parquet.load(self.path).collect(), expected)
 
     def test_fastparquet_padded_plain_pages(self):
         self.path.write_bytes(base64.b64decode(FASTPARQUET_PADDED_PLAIN))
         expected = [{"id": 1, "text": "a"}, {"id": 2, "text": "bb"}]
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(Parquet.load(self.path).collect(), expected)
                 self.assertEqual([v for page in Parquet.load_buffers(self.path, "id") for v in page], [1, 2])
 
     def test_fastparquet_padded_dictionary_pages(self):
         self.path.write_bytes(base64.b64decode(FASTPARQUET_PADDED_DICTIONARY))
         expected = [{"tag": "a"}, {"tag": "bb"}, {"tag": "a"}, {"tag": None}, {"tag": "ccc"}]
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(Parquet.load(self.path).collect(), expected)
                 self.assertEqual(list(Parquet.load(self.path)), expected)
 
@@ -445,28 +477,33 @@ class ParquetTests(unittest.TestCase):
         # Two logical one-bit values, another filled slot within the same byte,
         # and a complete trailing padding group. Writers leave arbitrary bits in
         # padding, so its content is ignored while its length is still checked.
+        native, oracle = _jit.native(), _jit.oracles
         for padding in (b"\x00", b"\x01", b"\xff"):
             valid = b"\x05\x05" + padding
-            self.assertEqual(parquet.codec.hybrid(valid, 1, 2), [1, 0])
-            native = _jit.native()
-            if native is not None:
-                self.assertEqual(native.binary_levels(valid, 2), b"\x01\x00")
-                self.assertEqual(native.dictionary_values(b"\x01" + valid, ("a", "b"), 2), ("b", "a"))
+            with python_oracles():
+                self.assertEqual(parquet.codec.hybrid(valid, 1, 2), [1, 0])
+                self.assertEqual(oracle.binary_levels(valid, 2), [1, 0])
+                self.assertEqual(tuple(oracle.dictionary_values(b"\x01" + valid, ("a", "b"), 2)), ("b", "a"))
+            self.assertEqual(native.binary_levels(valid, 2), b"\x01\x00")
+            self.assertEqual(native.dictionary_values(b"\x01" + valid, ("a", "b"), 2), ("b", "a"))
         truncated = b"\x05\x05"
+        with python_oracles():
+            with self.assertRaises(ValueError):
+                parquet.codec.hybrid(truncated, 1, 2)
+            with self.assertRaises(ValueError):
+                oracle.binary_levels(truncated, 2)
+            with self.assertRaises(ValueError):
+                oracle.dictionary_values(b"\x01" + truncated, ("a", "b"), 2)
         with self.assertRaises(ValueError):
-            parquet.codec.hybrid(truncated, 1, 2)
-        native = _jit.native()
-        if native is not None:
-            with self.assertRaises(ValueError):
-                native.binary_levels(truncated, 2)
-            with self.assertRaises(ValueError):
-                native.dictionary_values(b"\x01" + truncated, ("a", "b"), 2)
+            native.binary_levels(truncated, 2)
+        with self.assertRaises(ValueError):
+            native.dictionary_values(b"\x01" + truncated, ("a", "b"), 2)
 
     def test_duckdb_parquet_stale_level_padding(self):
         self.path.write_bytes(base64.b64decode(DUCKDB_STALE_PADDING))
         expected = [{"v": None if r % 3 == 0 else r % 2} for r in range(260)]
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(Parquet.load(self.path).collect(), expected)
                 self.assertEqual(list(Parquet.load(self.path)), expected)
 
@@ -479,9 +516,8 @@ class ParquetTests(unittest.TestCase):
 
     def test_arrow_byte_arrays_on_both_backends(self):
         payload = "αb".encode()
-        for force_python in (False, True):
-            backend = None if force_python else _jit.native()
-            with self.subTest(force_python=force_python), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 for width, fmt in ((4, "i"), (8, "q")):
                     offsets = memoryview(pack("<4" + fmt, 0, 2, 2, len(payload)))
                     self.assertEqual(_arrow_values(offsets, payload, width, True), ["α", "", "b"])
@@ -498,8 +534,8 @@ class ParquetTests(unittest.TestCase):
     def test_arrow_null_utf8_slots_are_not_decoded(self):
         path = self.path.with_suffix(".arrow")
         path.write_bytes(base64.b64decode(ARROW_WITH_NULL_UTF8))
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(ArrowIPC.load(path).collect(), [
                     {"text": None, "large": None},
                     {"text": "a", "large": "a"},
@@ -508,8 +544,8 @@ class ParquetTests(unittest.TestCase):
     def test_arrow_byte_array_validity_buffers_on_both_backends(self):
         offsets = pack("<3i", 0, 1, 2)
         payload = b"\xffa"
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(_arrow_values(offsets, payload, 4, True, memoryview(b"\x02")), [None, "a"])
                 self.assertEqual(_arrow_values(offsets, payload, 4, False, b"\x02"), [None, b"a"])
                 with self.assertRaisesRegex(ValueError, "Missing Arrow validity bits"):
@@ -740,8 +776,8 @@ class ParquetTests(unittest.TestCase):
         path.write_bytes(base64.b64decode(ARROW_WITH_FLOATS))
         rows = [{"text": "a"}, {"text": "海"}]
 
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(ArrowIPC.load(path, columns=["text"]).collect(), rows)
                 self.assertEqual(ArrowIPC.load(path, columns=[]).collect(), [{}, {}])
                 self.assertEqual(
@@ -831,8 +867,8 @@ class ParquetTests(unittest.TestCase):
         for _ in range(15):
             spec, value = [spec], [value]
         rows = [{"x": value}]
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 Parquet.save(self.path, rows, schema={"x": spec})
                 self.assertEqual(Parquet.load(self.path).collect(), rows)
                 original = self.path.read_bytes()
@@ -852,8 +888,8 @@ class ParquetTests(unittest.TestCase):
                 Parquet.save(self.path, rows, schema=schema, row_group_size=1)
             self.assertEqual(self.path.read_bytes(), original)
 
-        for backend in (_jit.native(), None):
-            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
                 self.assertEqual(Parquet.load(self.path).collect(), rows[:2])
 
     def test_writer_enforces_encoded_footer_byte_limit(self):
@@ -872,8 +908,6 @@ class ParquetTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_take_only_assembles_requested_rows(self):
-        if _jit.native() is None:
-            self.skipTest("native accelerator unavailable")
         rows = [{"id": n, "ids": [n, None]} for n in range(4_096)]
         Parquet.save(self.path, rows, schema={"id": "int64", "ids": ["int64"]}, row_group_size=len(rows))
         data = Parquet.load(self.path)
@@ -885,8 +919,6 @@ class ParquetTests(unittest.TestCase):
 
     def test_take_only_assembles_requested_nested_rows(self):
         module = _jit.native()
-        if module is None:
-            self.skipTest("native accelerator unavailable")
         schema = {"chat": [{"role": "string", "text": "string"}]}
         rows = [{"chat": [{"role": "user", "text": str(n)}, {"role": "assistant", "text": "ok"}]}
                 for n in range(64)]
@@ -921,10 +953,8 @@ class ParquetTests(unittest.TestCase):
         )
         for schema, reps, defs in cases:
             self._write_levels(schema, reps, defs)
-            for backend in (_jit.native(), None):
-                with self.subTest(schema=schema, defs=defs, native=backend is not None), patch.object(
-                    _jit, "_module", backend
-                ):
+            for name, backend in backends():
+                with self.subTest(schema=schema, defs=defs, backend=name), backend:
                     with self.assertRaisesRegex(ValueError, "Inconsistent Parquet"):
                         Parquet.load(self.path).collect()
                     with self.assertRaisesRegex(ValueError, "Inconsistent Parquet"):
@@ -936,15 +966,13 @@ class ParquetTests(unittest.TestCase):
             ((0, 0, 1), (1, 3, 3), [{"x": []}, {"x": [7, 7]}]),
         ):
             self._write_levels({"x": ["int64"]}, reps, defs)
-            for backend in (_jit.native(), None):
-                with self.subTest(defs=defs, native=backend is not None), patch.object(_jit, "_module", backend):
+            for name, backend in backends():
+                with self.subTest(defs=defs, backend=name), backend:
                     self.assertEqual(Parquet.load(self.path).collect(), expected)
                     self.assertEqual(list(Parquet.load(self.path)), expected)
 
     def test_native_list_column_rejects_continuing_an_empty_list(self):
         module = _jit.native()
-        if module is None:
-            self.skipTest("native accelerator unavailable")
         # Levels for x: [int64?] with an optional x, where definition 1 is an empty list.
         with self.assertRaisesRegex(ValueError, "Inconsistent Parquet LIST levels"):
             module.list_column((0, 1), ((1, 3),), ((7,),), (), (3,), 1, 2)
@@ -1077,8 +1105,8 @@ class ParquetTests(unittest.TestCase):
         variants.append(("truncated footer", original[:-9] + pack("<I4s", size - 1, b"PAR1")))
         for name, data in variants:
             self.path.write_bytes(data)
-            for backend in (_jit.native(), None):
-                with self.subTest(name, native=backend is not None), patch.object(_jit, "_module", backend):
+            for label, backend in backends():
+                with self.subTest(name, backend=label), backend:
                     with self.assertRaises(ValueError):
                         Parquet.load(self.path).collect()
                     with self.assertRaises(ValueError):

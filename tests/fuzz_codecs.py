@@ -47,6 +47,7 @@ def check_case(rng, root, native, pool):
     from datashoal import SafeTensors as st
     from datashoal import Parquet
     from datashoal import _compact, _jit, _parquet_codec
+    from oracles import backends, python_oracles
 
     count = rng.randrange(1, 129)
     bits = [rng.randrange(2) for _ in range(count)]
@@ -58,12 +59,20 @@ def check_case(rng, root, native, pool):
     padded = native.encode_levels(bits + [rng.randrange(2) for _ in range(groups * 8 - count)], 1)
     assert native.binary_levels(padded, count) == bytes(bits)
     assert native.dictionary_values(b"\x01" + padded, ("a", "b"), count) == tuple("ab"[b] for b in bits)
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert _parquet_codec.hybrid(padded, 1, count) == bits
+        assert _jit.oracles.binary_levels(padded, count) == bits
+        assert tuple(_jit.oracles.dictionary_values(b"\x01" + padded, ("a", "b"), count)) == tuple(
+            "ab"[b] for b in bits
+        )
     mutated = mutate(rng, encoded)
-    assert outcome(lambda: native.binary_levels(mutated, count)) == outcome(
-        lambda: bytes(_parquet_codec.hybrid(mutated, 1, count))
-    )
+    fast = outcome(lambda: native.binary_levels(mutated, count))
+    with python_oracles():
+        assert fast == outcome(lambda: bytes(_parquet_codec.hybrid(mutated, 1, count)))
+        assert fast == outcome(lambda: bytes(_jit.oracles.binary_levels(mutated, count)))
+    fast = outcome(lambda: native.dictionary_values(b"\x01" + mutated, ("a", "b"), count))
+    with python_oracles():
+        assert fast == outcome(lambda: tuple(_jit.oracles.dictionary_values(b"\x01" + mutated, ("a", "b"), count)))
 
     fields = _compact.encode([(1, _compact.BINARY, rng.randbytes(count)), (2, _compact.I64, count)])
     raw = mutate(rng, fields)
@@ -73,6 +82,7 @@ def check_case(rng, root, native, pool):
         return _compact.fields(stream), stream.tell()
 
     assert outcome(lambda: native.compact_fields(raw)) == outcome(portable_fields)
+    assert outcome(lambda: native.compact_fields(raw)) == outcome(lambda: _jit.oracles.compact_fields(raw))
 
     # A complete literal gives both Snappy implementations a valid starting point.
     payload = rng.randbytes(rng.randrange(1, 60))
@@ -80,7 +90,7 @@ def check_case(rng, root, native, pool):
     assert native.snappy(snappy, len(payload)) == payload
     block = mutate(rng, snappy)
     fast = outcome(lambda: native.snappy(block, len(payload)))
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert fast == outcome(lambda: _parquet_codec.snappy(block, len(payload)))
 
     from datashoal.xet import _lz4
@@ -91,13 +101,18 @@ def check_case(rng, root, native, pool):
     assert native.snappy(block, len(expected)) == expected
     block = mutate(rng, block)
     fast = outcome(lambda: native.snappy(block, len(expected)))
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert fast == outcome(lambda: _parquet_codec.snappy(block, len(expected)))
+    start = rng.randrange(4)
+    region = rng.randbytes(start) + block + rng.randbytes(rng.randrange(4))
+    fast = outcome(lambda: native.snappy_region(region, start, len(block), len(expected)))
+    with python_oracles():
+        assert fast == outcome(lambda: _jit.oracles.snappy_region(region, start, len(block), len(expected)))
     frame, expected = lz4_program(rng)
     assert native.lz4(frame, len(expected)) == expected
     frame = mutate(rng, frame)
     fast = outcome(lambda: native.lz4(frame, len(expected)))
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert fast == outcome(lambda: _lz4(frame, len(expected)))
 
     frame = (
@@ -109,7 +124,7 @@ def check_case(rng, root, native, pool):
     assert native.lz4(frame, len(payload)) == payload
     damaged_frame = mutate(rng, frame)
     fast = outcome(lambda: native.lz4(damaged_frame, len(payload)))
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert fast == outcome(lambda: _lz4(damaged_frame, len(payload)))
 
     path = root / "weights.safetensors"
@@ -153,7 +168,7 @@ def check_case(rng, root, native, pool):
             return {k: archive.read(k) for k in archive.wire.tensors}
 
     fast = outcome(read_weights)
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert fast == outcome(read_weights)
 
     path = root / "rows.parquet"
@@ -171,7 +186,7 @@ def check_case(rng, root, native, pool):
     count = rng.randrange(len(rows) + 2)
     assert Parquet.load(path).collect() == rows
     assert Parquet.load(path).take(count) == rows[:count]
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert list(Parquet.load(path)) == rows
         assert Parquet.load(path).take(count) == rows[:count]
 
@@ -186,8 +201,8 @@ def check_case(rng, root, native, pool):
             spec, value = {"field": spec}, {"field": value}
             depth += 1
     nested = [{"x": value}]
-    for backend in (native, None):
-        with patch.object(_jit, "_module", backend):
+    for _, backend in backends():
+        with backend:
             Parquet.save(path, nested, schema={"x": spec})
             assert Parquet.load(path).collect() == nested
             assert outcome(
@@ -204,7 +219,7 @@ def check_case(rng, root, native, pool):
         Parquet.save(path, rows, schema=schema, row_group_size=1)
         saved = path.read_bytes()
         assert Parquet.load(path).collect() == rows
-        with patch.object(_jit, "_module", None):
+        with python_oracles():
             assert Parquet.load(path).collect() == rows
     with patch.object(_compact, "MAX_METADATA_ITEMS", budget - 1):
         assert outcome(lambda: Parquet.save(path, rows, schema=schema, row_group_size=1)) == (
@@ -221,7 +236,7 @@ def check_case(rng, root, native, pool):
     ):
         path.write_bytes(base64.b64decode(fixture))
         assert Parquet.load(path).collect() == expected
-        with patch.object(_jit, "_module", None):
+        with python_oracles():
             assert Parquet.load(path).collect() == expected
 
     # Random levels for x: [int64?] with an optional x. A repetition continues
@@ -245,8 +260,8 @@ def check_case(rng, root, native, pool):
     with patch.object(parquet, "_shred", lambda *args: iter([(reps, defs, present)])):
         Parquet.save(path, [{}] * reps.count(0), schema={"x": ["int64"]})
     want = (False, None) if expected is None else (True, expected)
-    for backend in (native, None):
-        with patch.object(_jit, "_module", backend):
+    for _, backend in backends():
+        with backend:
             assert outcome(lambda: Parquet.load(path).collect()) == want
             assert outcome(lambda: list(Parquet.load(path))) == want
 
@@ -270,13 +285,13 @@ def check_case(rng, root, native, pool):
     encoded[28] ^= 1 << rng.randrange(8)
     path.write_bytes(encoded)
     fast = outcome(lambda: Parquet.load(path).collect())
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert fast == outcome(lambda: Parquet.load(path).collect())
     # Mutate any byte, including footer and page header structure; both
     # backends must reject malformed metadata with ValueError and agree.
     path.write_bytes(mutate(rng, base64.b64decode(PARQUET)))
     fast = outcome(lambda: Parquet.load(path).collect())
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert fast == outcome(lambda: Parquet.load(path).collect())
 
     from datashoal import ArrowIPC
@@ -303,7 +318,7 @@ def check_case(rng, root, native, pool):
     assert native.arrow_values(offsets, payload, width, text, validity) == values
     damaged = mutate(rng, offsets)
     fast = outcome(lambda: native.arrow_values(damaged, payload, width, text, validity))
-    with patch.object(_jit, "_module", None):
+    with python_oracles():
         assert _arrow_values(offsets, payload, width, text, validity) == values
         assert fast == outcome(lambda: _arrow_values(damaged, payload, width, text, validity))
 
@@ -329,7 +344,7 @@ def check_case(rng, root, native, pool):
         assert dataset.collect() == expected_rows
         count = rng.randrange(len(expected_rows) + 2)
         assert dataset.take(count) == expected_rows[:count]
-        with patch.object(_jit, "_module", None):
+        with python_oracles():
             assert dataset.take(count) == expected_rows[:count]
         # Vary all file truncation boundaries, including schema and batch frames.
         arrow.write_bytes(wire[: rng.randrange(len(wire))])
@@ -370,8 +385,6 @@ def worker(args):
     from datashoal._jit import native
 
     codec = native()
-    if codec is None:
-        raise RuntimeError("Fuzzing requires a working native build")
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as pool:
         for i in range(args.cases):
             args.progress.write_text(str(args.seed + i))
@@ -413,8 +426,7 @@ def main():
     # Warm the JIT outside the worker's resource budget, using the same interpreter.
     from datashoal._jit import native
 
-    if native() is None:
-        raise RuntimeError("Fuzzing requires a working native build")
+    native()
     with tempfile.TemporaryDirectory() as tmp:
         progress = Path(tmp) / "seed"
         progress.write_text(str(seed))
