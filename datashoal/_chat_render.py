@@ -4,6 +4,7 @@
 
 import json
 import operator
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -88,7 +89,7 @@ class _Macro:
 
 @dataclass
 class _Loop:
-    values: list
+    values: Sequence
     depth: int
     index: int = 0
     previous: tuple | None = None
@@ -116,7 +117,7 @@ class _Loop:
 
 class _Render:
     def __init__(self, data):
-        self.scopes = [_Context(preserve_lists=True).copy(data)]
+        self.scopes = [_Context(preserve_lists=True, preserve_aliases=True).copy(data)]
         self.output = bytearray()
         self.steps = self.depth = 0
         self.macro_specials = {}
@@ -603,6 +604,10 @@ class _Render:
                 else list(self.items(value.items(), count=len(value)))
             )
         if name in {"trim", "lower", "upper", "capitalize", "replace", "split"}:
+            if name == "trim" and "chars" in kwargs:
+                if args:
+                    raise TypeError("Duplicate chars argument for chat template trim")
+                args = [kwargs.pop("chars")]
             if name == "replace":
                 args = [
                     self.text(arg) if index < 2 else arg
@@ -729,7 +734,7 @@ class _Render:
             return self.binary(op, value, *args, **kwargs)
         kinds = {
             "string": (str,),
-            "mapping": (dict, _Namespace),
+            "mapping": (dict,),
             "sequence": (str, list, tuple, dict, range),
             "iterable": (str, list, tuple, dict, range),
             "number": (int, bool, float),
@@ -786,7 +791,9 @@ class _Render:
         targets, iterable, condition, body, *alternate = node.children
         if node.value == "recursive":
             raise ValueError("Recursive chat template loops are unsupported")
-        values = list(self.items(self.tuple_value(iterable.children)))
+        values = self.items(self.tuple_value(iterable.children))
+        if type(values) is dict:
+            values = list(values)
         if condition.children:
             selected = []
             for item in values:
