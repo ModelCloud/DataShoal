@@ -347,6 +347,10 @@ class _ArrowDataset(Dataset):
             for i in range(count):
                 yield {k: v[i] for k, v in batch.items()}
 
+    def _row_count(self):
+        """Sum the record batch lengths without reading the batch bodies."""
+        return sum(count for count, _ in _batches(self._path, ()))
+
     def take(self, count):
         if count < 0:
             raise ValueError("count must be nonnegative")
