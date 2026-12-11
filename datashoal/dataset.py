@@ -107,8 +107,9 @@ def _incomplete_json(error):
     if message == "Expecting ',' delimiter" and remaining <= 2:
         # A number can appear complete until its fraction or exponent has digits.
         return text[pos:] in {".", "e", "E", "e+", "e-", "E+", "E-"}
-    if message == r"Invalid \uXXXX escape" and remaining <= 4:
-        # The offset points to the 'u', followed by up to three available digits.
+    if message == r"Invalid \uXXXX escape" and remaining <= 5:
+        # The offset points to the 'u'. Older decoders also need one character
+        # of lookahead after the four digits.
         return all(char in hexdigits for char in text[pos + 1:])
     return False
 
