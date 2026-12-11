@@ -13,6 +13,18 @@ from datashoal._jit import native
 _native = native()
 
 
+def json_header(rng):
+    import json
+
+    entries = {
+        f"t{i}": {"dtype": "U8", "shape": [1] * rng.randrange(4), "data_offsets": [0, 1]}
+        for i in range(rng.randrange(4))
+    }
+    if rng.randrange(2):
+        entries["__metadata__"] = {str(i): "v" for i in range(rng.randrange(4))}
+    return json.dumps(entries).encode()
+
+
 def snappy_program(rng, size=None):
     """Return (raw block, expected bytes) using every tag kind, near and far copies."""
     out = bytearray()
@@ -93,7 +105,6 @@ def lz4_program(rng, size=None):
     frame += bytes(4)
     return bytes(frame), bytes(out)
 
-@unittest.skipIf(_native is None, "source checkout without compiled accelerator")
 class NativeTests(unittest.TestCase):
     def test_shared_immutable_inputs(self):
         data = random.Random(73).randbytes(131072)
@@ -142,25 +153,117 @@ class NativeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _native.records((), (), 0, 1 << 32)
 
-    def test_copy_lanes_match_portable_codecs(self):
-        from unittest.mock import patch
-
-        from datashoal import _jit, _parquet_codec
+    def test_copy_lanes_match_python_oracles(self):
+        from datashoal import _parquet_codec
         from datashoal.xet import _lz4
 
         rng = random.Random(2026)
         for size in (1, 15, 16, 17, 79, 80, 81, 200, 4096, None, None, None):
             block, expected = snappy_program(rng, size)
             self.assertEqual(_native.snappy(block, len(expected)), expected)
-            with patch.object(_jit, "_module", None):
-                self.assertEqual(_parquet_codec.snappy(block, len(expected)), expected)
+            self.assertEqual(_parquet_codec.snappy.oracle(block, len(expected)), expected)
             frame, expected = lz4_program(rng, size)
             self.assertEqual(_native.lz4(frame, len(expected)), expected)
-            with patch.object(_jit, "_module", None):
-                self.assertEqual(_lz4(frame, len(expected)), expected)
+            self.assertEqual(_lz4.oracle(frame, len(expected)), expected)
             for cut in (1, 2, 17):
                 with self.assertRaises(ValueError):
                     _native.snappy(block[:-cut], len(expected)) if len(block) > cut else _native.snappy(b"", 1)
+
+    def test_every_python_oracle_names_a_native_method(self):
+        import datashoal._xet_upload
+        import datashoal.arrow
+        import datashoal.parquet
+        import datashoal.safetensors
+        import datashoal.xet  # noqa: F401
+        from datashoal._jit import oracles
+
+        registered = set(dir(oracles))
+        self.assertGreaterEqual(registered, {
+            "arrow_values", "binary_levels", "blake3_keyed", "byte_arrays", "chunk_boundary",
+            "compact_fields", "dictionary_values", "encode_levels", "lz4", "pack_arrays", "records",
+            "snappy", "snappy_region", "split_list", "split_struct", "unpack_bits", "wire_check_header",
+        })
+        for name in registered:
+            self.assertTrue(callable(getattr(_native, name)), name)
+        with self.assertRaisesRegex(AttributeError, "no Python oracle"):
+            oracles.wire_read
+
+    def test_python_oracles_match_native(self):
+        import io
+
+        from datashoal import _compact, safetensors
+        from datashoal._jit import oracles
+        from oracles import python_oracles
+
+        def outcome(fn, normalize=lambda value: value):
+            try:
+                return True, normalize(fn())
+            except (ValueError, EOFError, TypeError) as exc:
+                # Compare error categories; EOFError is the native reader's truncation signal.
+                kinds = (UnicodeDecodeError, ValueError, TypeError)
+                return False, next((kind for kind in kinds if isinstance(exc, kind)), ValueError)
+
+        def same(name, *args, normalize=lambda value: value):
+            expected = outcome(lambda: getattr(_native, name)(*args), normalize)
+            with python_oracles():
+                actual = outcome(lambda: getattr(oracles, name)(*args), normalize)
+            self.assertEqual(actual, expected, (name, args))
+            return expected
+
+        rng = random.Random(6620)
+        for _ in range(200):
+            text = rng.random() < 0.5
+            values = ["", "α", "abc"] if text else [b"", b"\x00", bytes(range(9))]
+            items = [rng.choice(values) for _ in range(rng.randrange(6))]
+            packed = _native.pack_arrays(items, text)
+            same("pack_arrays", items, text, normalize=bytes)
+            same("byte_arrays", packed, len(items), text, normalize=list)
+            same("byte_arrays", packed[: rng.randrange(len(packed) + 1)], len(items), text, normalize=list)
+            if text:
+                same("byte_arrays", b"\x01\x00\x00\x00\xff", 1, True, normalize=list)
+
+            width = rng.randrange(1, 9)
+            levels = [rng.randrange(1 << width) for _ in range(rng.randrange(40))]
+            encoded = same("encode_levels", levels, width, normalize=bytes)[1]
+            same("unpack_bits", encoded[1:], width, len(levels), normalize=list)
+            bits = [rng.randrange(2) for _ in range(rng.randrange(1, 40))]
+            binary = _native.encode_levels(bits, 1)
+            for data in (binary, binary[:-1], bytes([rng.randrange(256)]) + binary[1:]):
+                same("binary_levels", data, len(bits), normalize=bytes)
+                dictionary = ("a", "b", "c")[: rng.randrange(1, 4)]
+                same("dictionary_values", b"\x01" + data, dictionary, len(bits), normalize=tuple)
+
+            names = ("a", "b")
+            columns = ([rng.randrange(9) for _ in range(5)], [rng.choice([None, "x"]) for _ in range(5)])
+            start = rng.randrange(6)
+            same("records", names, tuple(map(tuple, columns)), start, rng.randrange(6 - start))
+
+            rows = tuple(rng.choice([None, [], [1, None], (2,), "bad"]) for _ in range(rng.randrange(6)))
+            reps = tuple(rng.randrange(2) for _ in rows)
+            defs = tuple(rng.randrange(1, 3) for _ in rows)
+            same("split_list", rows, reps, defs, rng.randrange(3), normalize=lambda r: tuple(map(list, r)))
+            structs = tuple(rng.choice([None, {}, {"a": 1}, {"a": None, "b": "x"}, {"c": 1}])
+                            for _ in range(rng.randrange(6)))
+            same("split_struct", structs, tuple(rng.randrange(3) for _ in structs), names,
+                 normalize=lambda r: [(list(c), list(d)) for c, d in r])
+
+            compact = _compact.encode([(1, _compact.BINARY, rng.randbytes(rng.randrange(9))),
+                                       (2, _compact.I64, rng.randrange(-99, 99))])
+            for data in (compact, compact[: rng.randrange(len(compact))]):
+                same("compact_fields", data)
+            payload = rng.randbytes(rng.randrange(1, 60))
+            block = bytes([len(payload), (len(payload) - 1) << 2]) + payload
+            region = rng.randbytes(3) + block + rng.randbytes(2)
+            same("snappy_region", region, 3, len(block), len(payload))
+            same("snappy_region", region, 3, len(block) - 1, len(payload))
+
+            header = json_header(rng)
+            limits = (rng.randrange(1, 4), rng.randrange(1, 4), rng.randrange(1, 4))
+            for raw in (header, header[: rng.randrange(1, len(header))]):
+                same("wire_check_header", raw, *limits)
+        self.assertIs(oracles.wire_check_header, safetensors._check_header)
+        self.assertEqual(oracles.compact_fields(compact), _native.compact_fields(compact))
+        self.assertEqual(_compact.fields(io.BytesIO(compact)), _native.compact_fields(compact)[0])
 
     def test_blake3_lane_boundaries(self):
         data = random.Random(5).randbytes(70000)

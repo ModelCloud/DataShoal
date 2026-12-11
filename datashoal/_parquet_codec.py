@@ -1,12 +1,16 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
-"""Portable page codecs. The JIT accelerator accelerates the byte loops."""
+"""Parquet page codecs.
+
+Runtime calls go to the required native extension. The pure-Python bodies stay as
+reference oracles for differential tests (see ``datashoal._jit.oracles``).
+"""
 
 import io
 import struct
 
-from ._jit import accelerate
-from ._compact import exact, uint, varint
+from ._compact import Truncated, exact, fields, uint, varint
+from ._jit import native_call, oracle
 
 
 def byte_arrays(data, count, text):
@@ -132,9 +136,73 @@ def records(names, columns, start, count):
     return [{name: column[i] for name, column in zip(names, columns)} for i in range(start, start+count)]
 
 
-byte_arrays = accelerate(byte_arrays)
-encode_levels = accelerate(encode_levels)
-pack_arrays = accelerate(pack_arrays)
-records = accelerate(records)
-snappy = accelerate(snappy)
-unpack_bits = accelerate(unpack_bits)
+@oracle("compact_fields")
+def compact_fields(raw):
+    """Decode a compact struct from bytes; report truncation as EOFError like the native reader."""
+    stream = io.BytesIO(raw)
+    try:
+        return fields(stream), stream.tell()
+    except Truncated as exc:
+        raise EOFError("Incomplete compact value") from exc
+
+
+@oracle("binary_levels")
+def binary_levels(data, count):
+    levels = hybrid(data, 1, count)
+    if max(levels, default=0) > 1:
+        raise ValueError("Invalid Parquet level")
+    return levels
+
+
+@oracle("dictionary_values")
+def dictionary_values(payload, dictionary, present):
+    if not payload:
+        raise ValueError("Missing Parquet dictionary bit width")
+    indices = hybrid(payload[1:], payload[0], present)
+    if max(indices, default=-1) >= len(dictionary):
+        raise ValueError("Invalid Parquet dictionary index")
+    return map(dictionary.__getitem__, indices)
+
+
+@oracle("snappy_region")
+def snappy_region(region, start, length, size):
+    return snappy.oracle(bytes(region[start : start + length]), size)
+
+
+@oracle("split_list")
+def split_list(values, reps, defs, depth):
+    items, repetitions, definitions = [], [], []
+    for value, rep, level in zip(values, reps, defs):
+        if value is not None and not isinstance(value, (list, tuple)):
+            raise TypeError("Expected a list")
+        if value:
+            for index, item in enumerate(value):
+                items.append(item)
+                repetitions.append(depth + 1 if index else rep)
+                definitions.append(level + 1 + (item is not None))
+        else:
+            items.append(None)
+            repetitions.append(rep)
+            definitions.append(level)
+    return items, repetitions, definitions
+
+
+@oracle("split_struct")
+def split_struct(values, defs, names):
+    known = set(names)
+    for value in values:
+        if value is not None and (not isinstance(value, dict) or not value.keys() <= known):
+            raise ValueError("Unexpected struct field")
+    split = []
+    for name in names:
+        column = [row.get(name) if row is not None else None for row in values]
+        split.append((column, [d + (v is not None) for d, v in zip(defs, column)]))
+    return split
+
+
+byte_arrays = native_call(byte_arrays)
+encode_levels = native_call(encode_levels)
+pack_arrays = native_call(pack_arrays)
+records = native_call(records)
+snappy = native_call(snappy)
+unpack_bits = native_call(unpack_bits)

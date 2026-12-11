@@ -12,12 +12,16 @@ MAX_METADATA_ITEMS = 1 << 20
 _MAX_LIST_ITEMS = 1_000_000
 
 
+class Truncated(ValueError):
+    """Input ended before a complete value; the native reader raises EOFError here."""
+
+
 def exact(stream, n):
     if n < 0:
         raise ValueError("Negative Parquet length")
     data = stream.read(n)
     if len(data) != n:
-        raise ValueError("Truncated Parquet data")
+        raise Truncated("Truncated Parquet data")
     return data
 
 

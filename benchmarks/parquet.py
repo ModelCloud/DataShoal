@@ -27,8 +27,7 @@ def main():
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
-    if native() is None:
-        parser.error("native codec unavailable")
+    native()  # Raises NativeExtensionError when the required extension is unavailable.
     hf.disable_progress_bars()
     print(
         f"{platform.machine()} CPython {platform.python_version()}, PyArrow {pa.__version__}, NumPy {np.__version__}, Datasets {hf.__version__}"

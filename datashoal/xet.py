@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 import pcre
 
 from . import hub
-from ._jit import accelerate
+from ._jit import native_call
 
 
 def _request(url, *, token=None, body=None, headers=None):
@@ -104,7 +104,7 @@ def _lz4(frame, expected):
     return bytes(output)
 
 
-_lz4 = accelerate(_lz4, "lz4")
+_lz4 = native_call(_lz4, "lz4")
 
 
 def _chunk(reader, window=None):

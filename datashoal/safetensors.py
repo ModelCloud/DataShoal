@@ -17,7 +17,7 @@ from threading import Lock
 from types import MappingProxyType
 from typing import NamedTuple
 
-from ._jit import native
+from ._jit import native, oracle
 from .dataset import _Cursor
 from .hub import _atomic
 
@@ -166,10 +166,12 @@ def _metadata(data, limits):
 
 def _preflight(raw, limits):
     # Check container sizes before json creates collections for untrusted wire data.
-    module = native()
-    if module is not None:
-        module.wire_check_header(raw, limits.max_tensors, limits.max_rank, limits.max_metadata_entries)
-        return
+    native().wire_check_header(raw, limits.max_tensors, limits.max_rank, limits.max_metadata_entries)
+
+
+@oracle("wire_check_header")
+def _check_header(raw, max_tensors, max_rank, max_metadata_entries):
+    """Python oracle for the native SafeTensors header container preflight."""
     stack = []
     quoted = escaped = wide_object = False
     for char in raw:
@@ -193,11 +195,11 @@ def _preflight(raw, limits):
             depth = len(stack)
             if (
                 depth == 1
-                and stack[-1] > limits.max_tensors
+                and stack[-1] > max_tensors
                 or depth == 2
-                and stack[-1] >= max(limits.max_metadata_entries, 3)
+                and stack[-1] >= max(max_metadata_entries, 3)
                 or depth == 3
-                and stack[-1] >= max(limits.max_rank, 2)
+                and stack[-1] >= max(max_rank, 2)
             ):
                 raise ValueError("Excessive SafeTensors header container")
         elif char in (125, 93):
@@ -362,6 +364,7 @@ class _Archive:
                 self._fill(file, offset + len(data), memoryview(result)[len(data):])
                 return bytes(result)
             module = native()
+            # The native reader is POSIX-only; Windows reads through the file object below.
             if hasattr(module, "wire_read"):
                 return module.wire_read(
                     file.fileno(),

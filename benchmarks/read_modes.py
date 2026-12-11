@@ -24,8 +24,7 @@ def reader(args):
         from datashoal import load
         from datashoal._jit import native
 
-        if native() is None:
-            raise RuntimeError("The native codec is required for this benchmark")
+        native()  # Raises NativeExtensionError when the required extension is unavailable.
 
         def read():
             dataset = load(path, type="dataset")

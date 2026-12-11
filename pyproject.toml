@@ -12,4 +12,14 @@ description = "Low-level data ingestion and processing for LLM modeling and quan
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["logbar>=0.4.16", "pypcre>=0.9.0"]
-classifiers = ["Programming Language :: Python :: Implementation :: CPython"]
+# CPython only: the required native extension uses the CPython C API and is compiled
+# from the shipped C11 sources on first use (see README "Install").
+classifiers = [
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+]

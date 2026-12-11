@@ -12,6 +12,19 @@ from pathlib import Path
 
 import datashoal
 
+# Run in a subprocess: native() must raise the one actionable error, and keep raising it.
+EXPECT_ERROR = """
+from datashoal import NativeExtensionError
+from datashoal._jit import native
+for _ in range(2):
+    try:
+        native()
+    except NativeExtensionError as exc:
+        print(exc)
+    else:
+        raise SystemExit("native extension unexpectedly loaded")
+"""
+
 
 class JitTests(unittest.TestCase):
     def run_process(self, script, cache, *, cwd=None, stdout_only=False, **env):
@@ -32,21 +45,35 @@ class JitTests(unittest.TestCase):
         return result.stdout if stdout_only else result.stdout + result.stderr
 
     @unittest.skipUnless(sys.implementation.name == "cpython", "Compiler discovery requires CPython")
-    def test_missing_compiler_warns_once_on_first_codec_use(self):
+    def test_missing_compiler_raises_on_first_native_use(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "cache"
             self.run_process("import datashoal", cache)
             self.assertFalse(cache.exists())
             output = self.run_process(
-                "from datashoal._parquet_codec import byte_arrays, pack_arrays\n"
-                "for _ in range(4):\n"
-                "    assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')\n"
-                "    assert byte_arrays(bytes.fromhex('0100000078'), 1, True) == ['x']",
+                "from unittest.mock import patch\n"
+                "from datashoal import NativeExtensionError, Parquet\n"
+                "from datashoal._jit import _compile_or_load\n"
+                "from datashoal._parquet_codec import pack_arrays\n"
+                "with patch('datashoal._jit._compile_or_load', wraps=_compile_or_load) as build:\n"
+                "    for call in (lambda: pack_arrays(['x'], True), lambda: Parquet.save('rows.parquet', [{'x': 1}], schema={'x': 'int32'})):\n"
+                "        for _ in range(2):\n"
+                "            try:\n"
+                "                call()\n"
+                "            except NativeExtensionError as exc:\n"
+                "                print(exc)\n"
+                "            else:\n"
+                "                raise SystemExit('Python fallback ran')\n"
+                "assert build.call_count == 1, build.call_count",
                 cache,
+                cwd=directory,
                 CC="datashoal-absent-c-compiler",
             )
-            self.assertEqual(output.count("using slower Python fallbacks"), 1, output)
-            self.assertIn("was not found on PATH", output)
+            self.assertEqual(output.count("DataShoal requires its C11 native extension"), 4, output)
+            self.assertIn("C compiler 'datashoal-absent-c-compiler' was not found on PATH", output)
+            self.assertIn("Python.h", output)
+            self.assertFalse((Path(directory) / "rows.parquet").exists())
+            self.assertFalse(any(path.name.startswith("_native") for path in cache.rglob("*")))
 
     @unittest.skipUnless(sys.implementation.name == "cpython", "Compiler diagnostics require CPython")
     def test_broken_compiler_reports_diagnostic(self):
@@ -55,12 +82,13 @@ class JitTests(unittest.TestCase):
                 "from unittest.mock import patch\n"
                 "from subprocess import CompletedProcess\n"
                 "from datashoal._jit import native\n"
-                "with patch('datashoal._jit.subprocess.run', return_value=CompletedProcess([], 1, '', 'broken toolchain')):\n"
-                "    assert native() is None and native() is None"
+                "with patch('datashoal._jit.subprocess.run', return_value=CompletedProcess([], 1, '', 'broken toolchain')) as run:\n"
+                + EXPECT_ERROR.replace("\n", "\n    ")
+                + "\nassert run.call_count == 1, run.call_count"
             )
             output = self.run_process(script, Path(directory) / "cache", CC=sys.executable)
-            self.assertIn("broken toolchain", output)
-            self.assertEqual(output.count("using slower Python fallbacks"), 1)
+            self.assertIn("exited with status 1: broken toolchain", output)
+            self.assertEqual(output.count("DataShoal requires its C11 native extension"), 2, output)
 
     @unittest.skipUnless(
         os.name != "nt" and sys.implementation.name == "cpython",
@@ -74,6 +102,7 @@ class JitTests(unittest.TestCase):
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
+from datashoal import NativeExtensionError
 from datashoal._jit import native
 
 def invoke(args, *, cwd, **kwargs):
@@ -83,7 +112,10 @@ def invoke(args, *, cwd, **kwargs):
     return CompletedProcess(args, 1, "", "intentional compiler diagnostic")
 
 with patch("datashoal._jit.subprocess.run", side_effect=invoke) as compiler:
-    assert native() is None
+    try:
+        native()
+    except NativeExtensionError as exc:
+        print(exc)
     compiler.assert_called_once()
 """
             for name in ("first", "second"):
@@ -102,10 +134,7 @@ with patch("datashoal._jit.subprocess.run", side_effect=invoke) as compiler:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cache = root / "cache"
-            script = """
-from datashoal._jit import native
-assert native() is None
-"""
+            script = EXPECT_ERROR
             for name in ("first", "second"):
                 tools = root / name
                 tools.mkdir()
@@ -146,8 +175,13 @@ def run(args, **kwargs):
 
 with patch.object(_jit, "os", WindowsOS(name="nt")), \\
         patch.object(_jit.sysconfig, "get_config_var", get_config_var), \\
-        patch.object(_jit.subprocess, "run", run), patch.object(_jit, "_warn", lambda reason: None):
-    assert _jit.native() is None
+        patch.object(_jit.subprocess, "run", run):
+    try:
+        _jit.native()
+    except _jit.NativeExtensionError:
+        pass
+    else:
+        raise SystemExit("native extension unexpectedly loaded")
 args, = calls
 print(args.count("/DPy_GIL_DISABLED=1"), args.index("/DPy_GIL_DISABLED=1") < args.index("/link") if disabled else None)
 """
@@ -169,6 +203,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from datashoal import NativeExtensionError
 from datashoal._jit import native
 
 def build_directory(*, dir):
@@ -182,13 +217,16 @@ def invoke(args, *, cwd, **kwargs):
 
 with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_directory), \
      patch("datashoal._jit.subprocess.run", side_effect=invoke) as compiler:
-    assert native() is None
+    try:
+        native()
+    except NativeExtensionError as exc:
+        print(exc)
     compiler.assert_called_once()
 """
             output = self.run_process(script, "relative-cache", cwd=directory, CC=sys.executable)
             self.assertIn("intentional compiler diagnostic", output)
 
-    def test_python_only_rows_do_not_warn_or_build(self):
+    def test_text_rows_do_not_need_the_extension(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "cache"
             script = (
@@ -201,42 +239,54 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
                 "    assert load(path, type='dataset').collect() == [{'text': 'hello'}]"
             )
             output = self.run_process(script, cache, CC="datashoal-absent-c-compiler")
-            self.assertNotIn("using slower Python fallbacks", output)
+            self.assertNotIn("NativeExtensionError", output)
             self.assertFalse(cache.exists())
 
     @unittest.skipUnless(sys.implementation.name == "cpython", "Header discovery requires CPython")
-    def test_missing_headers_warn_once_when_falling_back(self):
+    def test_missing_headers_raise_on_first_native_use(self):
         for include in ("/datashoal-missing-headers", None):
             script = (
                 "import sysconfig\n"
                 "from unittest.mock import patch\n"
-                "from datashoal._parquet_codec import pack_arrays\n"
                 "get_path = sysconfig.get_path\n"
                 f"def path(name, *args, **kwargs): return {include!r} if name == 'include' else get_path(name, *args, **kwargs)\n"
                 "with patch('datashoal._jit.sysconfig.get_path', side_effect=path):\n"
-                "    for _ in range(4): assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')"
+                + EXPECT_ERROR.replace("\n", "\n    ")
             )
             with self.subTest(include=include), tempfile.TemporaryDirectory() as directory:
                 output = self.run_process(script, Path(directory) / "cache", CC=sys.executable)
-                self.assertEqual(output.count("using slower Python fallbacks"), 1, output)
+                self.assertEqual(output.count("DataShoal requires its C11 native extension"), 2, output)
                 self.assertIn("Python.h is missing", output)
 
-    def test_non_cpython_warns_once_when_falling_back(self):
+    def test_non_cpython_native_use_raises(self):
         with tempfile.TemporaryDirectory() as directory:
             script = (
                 "from types import SimpleNamespace\n"
                 "from unittest.mock import patch\n"
-                "from datashoal._parquet_codec import pack_arrays\n"
                 "runtime = SimpleNamespace(implementation=SimpleNamespace(name='pypy'))\n"
                 "with patch('datashoal._jit.sys', runtime):\n"
-                "    for _ in range(4):\n"
-                "        assert pack_arrays(['x'], True) == bytes.fromhex('0100000078')"
+                + EXPECT_ERROR.replace("\n", "\n    ")
             )
             cache = Path(directory) / "cache"
             output = self.run_process(script, cache)
-            self.assertEqual(output.count("using slower Python fallbacks"), 1, output)
-            self.assertIn("requires CPython", output)
+            self.assertEqual(output.count("DataShoal requires its C11 native extension"), 2, output)
+            self.assertIn("the C11 extension requires CPython, not pypy", output)
             self.assertFalse(cache.exists())
+
+    def test_non_cpython_import_fails(self):
+        script = (
+            "import sys, types\n"
+            "sys.implementation = types.SimpleNamespace(**{**vars(sys.implementation), 'name': 'pypy'})\n"
+            "try:\n"
+            "    import datashoal\n"
+            "except ImportError as exc:\n"
+            "    print(exc)\n"
+            "else:\n"
+            "    raise SystemExit('imported on a non-CPython implementation')"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = self.run_process(script, Path(directory) / "cache")
+        self.assertIn("DataShoal requires CPython 3.11 or newer for its C11 native extension, not pypy", output)
 
     @unittest.skipIf(os.name == "nt", "POSIX executable wrapper")
     def test_compiler_replacement_invalidates_disk_cache(self):
@@ -251,15 +301,11 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
             cache = root / "cache"
             self.run_process("from datashoal._jit import native; assert native() is not None", cache, CC=str(wrapper))
             wrapper.write_text("#!/bin/sh\necho changed toolchain >&2\nexit 42\n", encoding="utf-8")
-            output = self.run_process("from datashoal._jit import native; assert native() is None", cache, CC=str(wrapper))
+            output = self.run_process(EXPECT_ERROR, cache, CC=str(wrapper))
             self.assertIn("changed toolchain", output)
             self.assertEqual(len(list(cache.iterdir())), 2)
 
     def test_concurrent_first_use_and_disk_reuse(self):
-        from datashoal._jit import native
-
-        if native() is None:
-            self.skipTest("local compiler unavailable")
         script = "import sys; from datashoal._jit import native; print(native().__file__); print('diagnostic', file=sys.stderr)"
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "cache"
