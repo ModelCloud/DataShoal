@@ -13,7 +13,7 @@ from pathlib import Path
 from struct import calcsize, pack, pack_into
 from unittest.mock import patch
 
-from datashoal import ArrowIPC, Parquet, hf_compat, load
+from datashoal import ArrowIPC, Dataset, Parquet, hf_compat, load
 from datashoal import _compact, _jit, arrow, parquet
 from datashoal.arrow import _array, _arrow_values
 from datashoal._mapped import MappedReader
@@ -984,6 +984,42 @@ class ParquetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Parquet schema nested too deeply"):
                     Parquet.save(self.path, [{"outer": rows[0]}], schema={"outer": {"x": spec}})
                 self.assertEqual(self.path.read_bytes(), original)
+
+    def test_failed_writer_closes_the_pass_it_opened_over_its_source(self):
+        # A failed save must release the source pass it opened (a Parquet source
+        # keeps its file descriptor and mapping open) before the error reaches
+        # the caller, not when the traceback holding its frame is discarded.
+        source = self.path.with_name("source.parquet")
+        Parquet.save(source, ({"x": n} for n in range(64)), schema={"x": "int64"}, row_group_size=8)
+        closed = []
+
+        def rows():
+            try:
+                with closing(iter(Parquet.load(source))) as cursor:
+                    for row in cursor:
+                        yield row if row["x"] < 20 else {"x": "bad"}
+            finally:
+                closed.append(True)
+
+        for name, backend in backends():
+            closed.clear()
+            with self.subTest(backend=name), backend:
+                try:
+                    Parquet.save(self.path, Dataset(rows), schema={"x": "int64"}, row_group_size=8)
+                except TypeError as exc:
+                    # The traceback still references the save frame here, as it
+                    # does for a caller that logs, retries or re-raises.
+                    self.assertIn("Expected integers for x", str(exc))
+                    self.assertEqual(closed, [True])
+                else:
+                    self.fail("save accepted a string for an int64 field")
+                self.assertFalse(self.path.exists())
+
+        # A caller-owned iterator stays usable after a failed save.
+        own = iter([{"x": 1}, {"x": "bad"}, {"x": 3}, {"x": 4}])
+        with self.assertRaises(TypeError):
+            Parquet.save(self.path, own, schema={"x": "int64"}, row_group_size=2)
+        self.assertEqual(list(own), [{"x": 3}, {"x": 4}])
 
     def test_writer_rejects_oversized_footer_without_replacing_destination(self):
         rows = [{"id": n} for n in range(3)]
