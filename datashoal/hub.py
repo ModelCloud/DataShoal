@@ -74,6 +74,15 @@ def _offline(local_only):
     return local_only or _env_true("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
 
 
+def _datasets_offline(local_only):
+    """Offline mode for datasets-style loads.
+
+    datasets also stays offline when ``HF_DATASETS_OFFLINE`` is true. Its false
+    value cannot re-enable downloads that huggingface_hub keeps offline.
+    """
+    return _offline(local_only) or _env_true("HF_DATASETS_OFFLINE")
+
+
 def _clean_token(token):
     return token.replace("\r", "").replace("\n", "").strip() or None
 

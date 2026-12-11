@@ -300,7 +300,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
     from .api import load
 
     revision = _revision(revision)
-    offline = hub._offline(local_only)
+    offline = hub._datasets_offline(local_only)
     readers = dict(readers or {})
     formats = {"arrow": {".arrow"}, "parquet": {".parquet"}, "json": {".json", ".jsonl"}, "csv": {".csv"}, "text": {".txt"}}
     for extension in readers:

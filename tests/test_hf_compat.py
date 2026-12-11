@@ -192,3 +192,33 @@ class CompatTests(unittest.TestCase):
                 ds = hf_compat.load_dataset("demo/fish", "small", revision=COMMIT, local_only=False)
             offline = hf_compat.load_dataset("demo/fish", "small", revision=COMMIT, local_only=True)
             self.assertEqual(ds["test"][:], offline["test"][:])
+
+    def test_datasets_offline_disables_hub_requests_for_load_dataset(self):
+        # datasets reads HF_DATASETS_OFFLINE before HF_HUB_OFFLINE; a true value keeps
+        # load_dataset on the cache even when the call permits downloads.
+        from test_hub import COMMIT, Response
+        import os
+        from datashoal import hub
+
+        with tempfile.TemporaryDirectory() as folder:
+            for value in ("1", "on", "YES", "true"):
+                environment = {"HF_HOME": folder, "HF_DATASETS_OFFLINE": value}
+                with self.subTest(value=value), patch.dict(os.environ, environment, clear=True), \
+                        patch.object(hub._OPENER, "open", side_effect=AssertionError("unexpected network")):
+                    for arguments in ({"split": "train"}, {}, {"data_files": "data/train.csv", "split": "train"}):
+                        with self.assertRaises(FileNotFoundError):
+                            hf_compat.load_dataset("demo/fish", local_only=False, **arguments)
+            # The cached replay still works offline, and false values leave downloads permitted.
+            splits = {"splits": [{"dataset": "demo/fish", "config": "small", "split": "test"}]}
+            rows = {"rows": [{"row_idx": 0, "row": {"x": 1}}], "num_rows_total": 1}
+            replies = [Response(json.dumps(value).encode()) for value in (splits, rows)]
+            with patch.dict(os.environ, {"HF_HOME": folder, "HF_DATASETS_OFFLINE": "0"}, clear=True), \
+                    patch("datashoal.hub._open", side_effect=replies):
+                online = hf_compat.load_dataset("demo/fish", "small", revision=COMMIT, local_only=False)
+            with patch.dict(os.environ, {"HF_HOME": folder, "HF_DATASETS_OFFLINE": "1"}, clear=True), \
+                    patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")):
+                offline = hf_compat.load_dataset("demo/fish", "small", revision=COMMIT, local_only=False)
+            self.assertEqual(offline["test"][:], online["test"][:])
+            # HF_DATASETS_OFFLINE affects datasets only, not huggingface_hub file downloads.
+            with patch.dict(os.environ, {"HF_HOME": folder, "HF_DATASETS_OFFLINE": "1"}, clear=True):
+                self.assertFalse(hub._offline(False))
