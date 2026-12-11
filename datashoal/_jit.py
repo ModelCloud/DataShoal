@@ -68,9 +68,10 @@ def _compile_or_load():
         raise RuntimeError("CPython did not report an extension suffix")
     cc = os.environ.get("CC") or ("cl" if os.name == "nt" else sysconfig.get_config_var("CC") or "cc")
     compiler = [cc] if Path(cc).is_file() else shlex.split(cc, posix=os.name != "nt")
-    if compiler and os.path.dirname(compiler[0]):
-        # Keep separately configured wrappers distinct even in a shared cache.
-        compiler[0] = str(Path(compiler[0]).absolute())
+    executable = shutil.which(compiler[0]) if compiler else None
+    if executable is not None:
+        # The same command name can identify different compilers on PATH.
+        compiler[0] = str(Path(executable).absolute())
     include = sysconfig.get_path("include")
     target = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or sysconfig.get_config_var(
         "MACOSX_DEPLOYMENT_TARGET"
@@ -97,10 +98,8 @@ def _compile_or_load():
     if not library.is_file():
         with _build_lock(directory / "build.lock"):
             if not library.is_file():
-                executable = shutil.which(compiler[0]) if compiler else None
                 if executable is None:
                     raise FileNotFoundError(f"C compiler {cc!r} was not found on PATH")
-                compiler[0] = str(Path(executable).absolute())
                 if not include or not (Path(include) / "Python.h").is_file():
                     directory_name = include or "the configured include path"
                     raise FileNotFoundError(f"CPython development header Python.h is missing from {directory_name}")
