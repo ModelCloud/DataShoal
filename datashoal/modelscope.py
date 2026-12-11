@@ -172,12 +172,35 @@ def _matches(path, entry, checks):
                 or hashlib.file_digest(cached, "sha256").hexdigest() != entry[1]
                 or identity != _identity(os.fstat(cached.fileno()))):
             return False
+    _record_check(marker, entry[1], identity)
+    return True
+
+
+def _record_check(marker, digest, identity):
     try:
-        hub._write(marker, json.dumps([entry[1], identity]).encode())
+        hub._write(marker, json.dumps([digest, identity]).encode())
     except OSError as error:
         if not isinstance(error, PermissionError) and error.errno != errno.EROFS:
             raise
-    return True
+
+
+def _record_downloads(snapshot, written, files, checks):
+    """Record the SHA-256 checks that downloads made while writing published files.
+
+    ``written`` holds each file's status taken through the descriptor that wrote the
+    verified bytes. Renaming the file or its directory changes only its path and,
+    on POSIX, its ctime, so a published file with the same device, inode, size and
+    mtime is that object. Anything else is hashed again on its next cached read.
+    """
+    for name, status in written.items():
+        path = snapshot / name
+        try:
+            current = path.stat()
+        except FileNotFoundError:
+            continue
+        if hub._file_identity(current)[:4] == hub._file_identity(status)[:4] and path.is_file():
+            marker = checks / hashlib.sha256(os.fsencode(path)).hexdigest()
+            _record_check(marker, files[name][1], _identity(current))
 
 
 def _ref_contents(path):
@@ -209,6 +232,9 @@ def _generation_path(generations, name):
 
 
 def _download_files(base, token, snapshot, files, names, checks, *, force):
+    """Download and verify ``names``; return the written status of each new file."""
+    written = {}
+
     def fetch(name):
         target = None if snapshot is None else snapshot / hub._relative(name)
         size, digest, commit = files[name]
@@ -228,6 +254,9 @@ def _download_files(base, token, snapshot, files, names, checks, *, force):
                     output.write(block)
             if total != size or checksum.hexdigest() != digest:
                 raise ValueError(f"Invalid ModelScope download for {name}")
+            if output is not None:
+                output.flush()
+                written[name] = os.fstat(output.fileno())
 
     if len(names) == 1:
         fetch(next(iter(names)))
@@ -235,6 +264,7 @@ def _download_files(base, token, snapshot, files, names, checks, *, force):
         with ThreadPoolExecutor(max_workers=4) as pool:
             for _ in pool.map(fetch, names):
                 pass
+    return written
 
 
 def _same_generation(snapshot, entries, checks):
@@ -301,10 +331,11 @@ def _publish_generation(base, token, generations, ref, entries, checks, *, whole
         generations.mkdir(parents=True, exist_ok=True)
         staged = hub._make_temporary_directory(generations)
         try:
-            _download_files(base, token, staged, entries, entries, checks, force=True)
+            written = _download_files(base, token, staged, entries, entries, checks, force=True)
             existing = _install_generation(staged, generations, address, entries, checks)
         finally:
             shutil.rmtree(staged, ignore_errors=True)
+        _record_downloads(existing, written, entries, checks)
 
     state = {"snapshot": existing.name, "files": entries}
     if whole:
@@ -381,7 +412,8 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
         )
 
     if filename is not None and file_entries is not None and filename in file_entries:
-        _download_files(base, token, file_snapshot, file_entries, (filename,), checks, force=False)
+        written = _download_files(base, token, file_snapshot, file_entries, (filename,), checks, force=False)
+        _record_downloads(file_snapshot, written, file_entries, checks)
         return file_snapshot / filename
 
     if files is None or filename is not None and filename not in files:
@@ -401,5 +433,7 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
             return refreshed / filename
 
     snapshot.mkdir(parents=True, exist_ok=True)
-    _download_files(base, token, snapshot, files, (filename,) if filename is not None else files, checks, force=False)
+    names = (filename,) if filename is not None else files
+    written = _download_files(base, token, snapshot, files, names, checks, force=False)
+    _record_downloads(snapshot, written, files, checks)
     return snapshot / filename if filename is not None else snapshot
