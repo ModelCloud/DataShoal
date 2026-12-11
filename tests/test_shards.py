@@ -777,7 +777,10 @@ class ShardTests(unittest.TestCase):
                             "files": {name: {"size": len(data)} for name, data in files.items()},
                         }))
                     with (
-                        patch.dict(os.environ, {"HF_HUB_CACHE": str(repo.parent)}, clear=True),
+                        # HF_HOME keeps the Viewer cache lookup inside the test root; with the
+                        # environment cleared, Windows cannot resolve "~".
+                        patch.dict(os.environ, {"HF_HOME": str(self.root / "hf-home"),
+                                                "HF_HUB_CACHE": str(repo.parent)}, clear=True),
                         patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
                         self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"),
                     ):
