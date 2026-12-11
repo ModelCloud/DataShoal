@@ -1061,6 +1061,50 @@ class ParquetTests(unittest.TestCase):
             module.list_column((0, 1), ((1, 4), (1, 4)), ((7,), (7,)), ("a", "b"), (4, 4), 1, 3)
         self.assertEqual(module.list_column((0, 1), ((2, 3),), ((7,),), (), (3,), 1, 2), [[None, 7]])
 
+    def test_sibling_leaves_must_agree_on_their_shared_ancestors(self):
+        # Leaves under one group describe the same group instances. Each leaf's
+        # levels must agree with its siblings' on whether the shared groups and
+        # lists exist and how many entries they hold.
+        def write(schema, columns):
+            with patch.object(parquet, "_shred", lambda *args: iter(columns)):
+                Parquet.save(self.path, [{}], schema=schema)
+
+        nested = {"s": {"a": ["int32"], "b": "int32"}}
+        chat = {"m": [{"role": "string", "content": "string"}]}
+        pair = {"p": {"x": "int32", "y": "int32"}}
+        cases = (
+            # s is null for a but present for b, and the reverse.
+            (nested, [([0], [0], []), ([0], [2], [5])]),
+            (nested, [([0], [4], [7]), ([0], [0], [])]),
+            (pair, [([0], [2], [1]), ([0], [0], [])]),
+            # m is null for role but an empty list for content.
+            (chat, [([0], [0], []), ([0], [1], [])]),
+            # role holds an element where content's list is empty.
+            (chat, [([0], [4], ["u"]), ([0], [1], [])]),
+            # role holds two elements and content one.
+            (chat, [([0, 1], [4, 4], ["u", "v"]), ([0], [4], ["c"])]),
+        )
+        for schema, columns in cases:
+            write(schema, columns)
+            for name, backend in backends():
+                with self.subTest(schema=schema, columns=columns, backend=name), backend:
+                    with self.assertRaisesRegex(ValueError, "Inconsistent Parquet"):
+                        Parquet.load(self.path).collect()
+                    with self.assertRaisesRegex(ValueError, "Inconsistent Parquet"):
+                        list(Parquet.load(self.path))
+        # Siblings may differ below their shared ancestors.
+        for schema, columns, expected in (
+            (nested, [([0, 1], [4, 3], [7]), ([0], [1], [])], [{"s": {"a": [7, None], "b": None}}]),
+            (nested, [([0], [1], []), ([0], [2], [5])], [{"s": {"a": None, "b": 5}}]),
+            (chat, [([0], [4], ["u"]), ([0], [3], [])], [{"m": [{"role": "u", "content": None}]}]),
+            (pair, [([0], [1], []), ([0], [2], [3])], [{"p": {"x": None, "y": 3}}]),
+        ):
+            write(schema, columns)
+            for name, backend in backends():
+                with self.subTest(schema=schema, columns=columns, backend=name), backend:
+                    self.assertEqual(Parquet.load(self.path).collect(), expected)
+                    self.assertEqual(list(Parquet.load(self.path)), expected)
+
     def test_wide_parquet_projection_preserves_requested_order(self):
         schema = {f"value_{i}": "int32" for i in range(200)}
         rows = [{key: i for i, key in enumerate(schema)}]

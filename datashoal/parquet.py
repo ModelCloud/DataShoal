@@ -454,6 +454,19 @@ def _flat_batches(selected, paths, columns, count, batch_size, row_limit):
                 raise ValueError("Long Parquet column")
 
 
+def _shared_shape(events, depth, repeats):
+    """Project one row of leaf events onto the groups and lists shared with a sibling leaf."""
+    return [(rep, level if level < depth else depth) for rep, level, _ in events if rep <= repeats]
+
+
+def _siblings_agree(events, previous, shared):
+    depth, repeats = shared
+    if not repeats:
+        # Only the first event of a row lies outside every repeated node.
+        return min(events[0][1], depth) == min(previous[0][1], depth)
+    return _shared_shape(events, depth, repeats) == _shared_shape(previous, depth, repeats)
+
+
 def _leaf_rows(events):
     """Group repetition events by row; indexes identify shared list elements across leaves."""
     row = []
@@ -642,27 +655,43 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
             return
         columns = [chain((page,), column) for page, column in zip(first, columns)]
     streams = []
+    previous = None
     for leaf, column in zip(paths, columns):
         events = _events_from_pages(column, leaf)
         flat = len(leaf) == 1 and leaf[0].repetition != 2
-        streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events)))
+        shared = None
+        if previous is not None and previous[0] is leaf[0]:
+            # Leaves come in schema order, so the preceding leaf of a column
+            # shares the deepest ancestors with this one.
+            prefix = []
+            for a, b in zip(previous, leaf):
+                if a is not b:
+                    break
+                prefix.append(a)
+            shared = sum(n.repetition != 0 for n in prefix), sum(n.repetition == 2 for n in prefix)
+        previous = leaf
+        streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events), shared))
     nested = [n for n in root.children if n.name in selected_names and n.children]
     sentinel = object()
     count = group[3] if row_limit is None else row_limit
     for _ in range(count):
         row = {}
-        for leaf, flat, stream in streams:
+        events = None
+        for leaf, flat, stream, shared in streams:
             value = next(stream, sentinel)
             if value is sentinel:
                 raise ValueError("Short Parquet column")
             if flat:
                 row[leaf[0].name] = value
-            else:
-                _insert(row, leaf, value)
+                continue
+            if shared is not None and not _siblings_agree(value, events, shared):
+                raise ValueError("Inconsistent Parquet sibling levels")
+            events = value
+            _insert(row, leaf, value)
         for node in nested:
             row[node.name] = _normalize(node, row[node.name])
         yield [{name: row[name] for name in selected}]
-    if row_limit is None and any(next(stream, sentinel) is not sentinel for _, _, stream in streams):
+    if row_limit is None and any(next(stream, sentinel) is not sentinel for _, _, stream, _ in streams):
         raise ValueError("Long Parquet column")
 
 
