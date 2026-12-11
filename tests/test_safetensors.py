@@ -503,6 +503,34 @@ class SafeTensorsTests(unittest.TestCase):
         with self.assertRaises(ValueError), st.load(self.path):
             pass
 
+    def test_raw_layout_selects_byte_aligned_packed_rows(self):
+        for dtype, shape, payload, rows, offset, expected in (
+            ("F4", (8,), bytes(range(4)), (2, 6), 1, b"\x01\x02"),
+            ("F4", (4, 3), bytes(range(6)), (2, 4), 3, b"\x03\x04\x05"),
+            ("F6_E2M3", (8,), bytes(range(6)), (4, 8), 3, b"\x03\x04\x05"),
+            ("U16", (3, 2), bytes(range(12)), (1, 2), 4, b"\x04\x05\x06\x07"),
+            ("F4", (0, 3), b"", (0, 0), 0, b""),
+        ):
+            with self.subTest(dtype=dtype, shape=shape):
+                st.save(self.path, {"x": st.wire.TensorData(dtype, shape, payload)})
+                layout = st.wire.layout(self.path)
+                part = layout.select("x", rows=rows)
+                expected_shape = (rows[1] - rows[0], *shape[1:])
+                self.assertEqual(part.wire.shape, expected_shape)
+                self.assertEqual(part.wire.begin, layout.wire.tensors["x"].begin + offset)
+                self.assertEqual(part.wire.nbytes, len(expected))
+                with st.loads(st.dumps({"part": part})) as archive:
+                    self.assertEqual(archive.wire.tensors["part"].shape, expected_shape)
+                    self.assertEqual(archive.read("part"), expected)
+
+        st.save(self.path, {"x": st.wire.TensorData("F4", (8,), bytes(range(4)))})
+        layout = st.wire.layout(self.path)
+        self.assertEqual(layout.select("x", rows=(0, 8)).wire, layout.select("x").wire)
+        self.assertEqual(layout.select("x", rows=(2, 2)).wire.nbytes, 0)
+        for rows in ((1, 6), (2, 7), (1, 1), (1, 3)):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "byte boundar"):
+                layout.select("x", rows=rows)
+
     def test_raw_wire_scalars_empty_packed_and_streams(self):
         tensors = {
             "α": st.wire.TensorData("U16", (2,), b"\x01\x00\x02\x00"),
