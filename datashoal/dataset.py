@@ -13,11 +13,9 @@ from pathlib import Path
 from string import hexdigits
 from threading import RLock
 from typing import Any
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 
 import pcre
-
-from ._mapped import mapped_file
 
 Row = dict[str, Any]
 
@@ -348,20 +346,25 @@ def _compressed_pipe_text(path, mode, *, encoding, newline, codec, short_reads):
                     yield stream
 
 
+def _open_shard(path):
+    # Text shards are read, never mapped: a writer that truncates a mapped
+    # shard makes the next copy fault (SIGBUS) and kills the interpreter,
+    # while a read just reports the shorter file.
+    return open(path, "rb")
+
+
 @contextmanager
-def _mapped_text(path, mode, *, encoding, newline, short_reads=False):
-    with mapped_file(path, allow_stream=True) as raw:
-        context = nullcontext(raw) if isinstance(raw, io.BufferedReader) else io.BufferedReader(raw)
-        with context as buffered:
-            if short_reads and not raw.seekable():
-                yield _AvailableJSONText(buffered, encoding)
-            else:
-                with io.TextIOWrapper(buffered, encoding=encoding, newline=newline) as stream:
-                    yield stream
+def _shard_text(path, mode, *, encoding, newline, short_reads=False):
+    with _open_shard(path) as buffered:
+        if short_reads and not buffered.seekable():
+            yield _AvailableJSONText(buffered, encoding)
+        else:
+            with io.TextIOWrapper(buffered, encoding=encoding, newline=newline) as stream:
+                yield stream
 
 
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
-    opener = partial(_mapped_text, short_reads=kind == ".json")
+    opener = partial(_shard_text, short_reads=kind == ".json")
     codec = path.suffix.lower()
     if codec == ".gz":
         opener = gzip.open
