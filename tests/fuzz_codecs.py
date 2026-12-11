@@ -108,6 +108,20 @@ def check_case(rng, root, native, pool):
     assert outcome(lambda: native.compact_fields(raw)) == outcome(portable_fields)
     assert outcome(lambda: native.compact_fields(raw)) == outcome(lambda: _jit.oracles.compact_fields(raw))
 
+    # A list<bool> or list<i32> below 60..66 structs straddles the nesting
+    # limit: the list sits at depth levels + 1 and its elements one below it.
+    levels = rng.randrange(60, 67)
+    subtype = rng.choice((1, 2, 5))
+    items = rng.randrange(3)
+    markers = bytes(rng.choice((1, 2, 1, 2, 0, 7)) if subtype != 5 else 2 for _ in range(items))
+    nested = b"\x1c" * levels + bytes([0x19, items << 4 | subtype]) + markers + b"\x00" * (levels + 1)
+    valid = levels <= 63 and (not items or levels <= 62) and all(m in (1, 2) for m in markers)
+    expected = outcome(lambda: native.compact_fields(nested))
+    assert expected[0] == valid
+    assert expected == outcome(lambda: _jit.oracles.compact_fields(nested))
+    stream = io.BytesIO(nested)
+    assert expected == outcome(lambda: (_compact.fields(stream), stream.tell()))
+
     # A complete literal gives both Snappy implementations a valid starting point.
     payload = rng.randbytes(rng.randrange(1, 60))
     snappy = bytes([len(payload), (len(payload) - 1) << 2]) + payload

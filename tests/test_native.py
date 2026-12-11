@@ -502,3 +502,39 @@ class NativeTests(unittest.TestCase):
                             _native.compact_fields(data)
                         with self.assertRaisesRegex(ValueError, "nested too deeply"):
                             _compact.fields(io.BytesIO(data))
+
+    def test_compact_boolean_list_elements_share_the_nesting_limit(self):
+        import io
+        from datashoal import _compact, _parquet_codec  # noqa: F401 - registers the oracle
+        from datashoal._jit import oracles
+
+        # Field 1 nests `levels` structs and the innermost holds a list<bool>
+        # (or list<i32>) with one element. List elements sit one level below
+        # the list whatever their type, so both element kinds share a limit:
+        # 62 enclosing structs fit and 63 put the element at depth 65.
+        for subtype, element in ((1, b"\x01"), (5, b"\x02")):
+            for levels in (62, 63, 64):
+                data = b"\x1c" * levels + b"\x19" + bytes([0x10 | subtype]) + element + b"\x00" * (levels + 1)
+                with self.subTest(subtype=subtype, levels=levels):
+                    if levels <= 62:
+                        fields, used = _native.compact_fields(data)
+                        self.assertEqual(used, len(data))
+                        self.assertEqual(_compact.fields(io.BytesIO(data)), fields)
+                        self.assertEqual(oracles.compact_fields(data), (fields, used))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                            _native.compact_fields(data)
+                        with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                            _compact.fields(io.BytesIO(data))
+                        with self.assertRaisesRegex(ValueError, "nested too deeply"):
+                            oracles.compact_fields(data)
+
+        # An empty list has no elements to nest, and the first invalid marker
+        # is reported before the depth of its element in both readers.
+        empty = b"\x1c" * 63 + b"\x19\x01" + b"\x00" * 64
+        self.assertEqual(_compact.fields(io.BytesIO(empty)), _native.compact_fields(empty)[0])
+        invalid = b"\x1c" * 63 + b"\x19\x21\x07\x01" + b"\x00" * 64
+        with self.assertRaisesRegex(ValueError, "Invalid compact boolean"):
+            _native.compact_fields(invalid)
+        with self.assertRaisesRegex(ValueError, "Invalid compact boolean"):
+            _compact.fields(io.BytesIO(invalid))
