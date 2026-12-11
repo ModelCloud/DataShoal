@@ -467,6 +467,31 @@ class SafeTensorsTests(unittest.TestCase):
             self.assertEqual(handle.metadata(), {"format": "pt"})
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_compat_safe_open_lists_keys_sorted_and_offset_keys_by_payload_offset(self):
+        from datashoal import hf_compat
+
+        # The JSON header order (m, z, a), the payload order (z, a, m) and the
+        # sorted order (a, m, z) all differ, so each listing is distinguishable.
+        header = json.dumps(
+            {
+                "m": {"dtype": "U8", "shape": [1], "data_offsets": [2, 3]},
+                "z": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]},
+                "a": {"dtype": "U8", "shape": [1], "data_offsets": [1, 2]},
+            },
+            separators=(",", ":"),
+        ).encode()
+        header += b" " * (-len(header) % 8)
+        self.path.write_bytes(len(header).to_bytes(8, "little") + header + b"zam")
+        with hf_compat.safe_open(self.path, framework="pt") as handle:
+            # safetensors.safe_open.keys() returns the names sorted, and
+            # offset_keys() returns them in payload order.
+            self.assertEqual(handle.keys(), ["a", "m", "z"])
+            self.assertEqual(handle.offset_keys(), ["z", "a", "m"])
+            self.assertEqual(
+                [bytes(handle.get_tensor(name).tolist()) for name in handle.offset_keys()], [b"z", b"a", b"m"]
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_compat_safe_open_keeps_keys_and_metadata_from_one_layout(self):
         from datashoal import hf_compat
         from datashoal.tensor_layout import UnsafeCheckpointError, layout
