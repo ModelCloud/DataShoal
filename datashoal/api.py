@@ -233,10 +233,31 @@ class SafeTensors:
 _PREUPLOAD_BATCH_SIZE = 256
 
 
+# Multiples of three preserve base64 groups between chunks.
+_UPLOAD_CHUNK_SIZE = 3 * 65536
+
+
+def _write_regular_upload(output, reader, remote, size):
+    import base64
+
+    output.write(b'{"key":"file","value":{"path":' + json.dumps(remote).encode()
+                 + b',"encoding":"base64","content":"')
+    for remaining in range(size, 0, -_UPLOAD_CHUNK_SIZE):
+        count = min(remaining, _UPLOAD_CHUNK_SIZE)
+        block = reader.read(count)
+        if len(block) != count:
+            raise ValueError(f"Upload source changed while reading: {remote}")
+        output.write(base64.b64encode(block))
+    if reader.read(1):
+        raise ValueError(f"Upload source changed while reading: {remote}")
+    output.write(b'"}}\n')
+
+
 def upload(source, repo, *, type, file=None, revision=None, message="Upload with DataShoal", token=None):
     """Upload a file or directory into an existing repository in one Hub commit."""
     import base64
     import os
+    from tempfile import TemporaryFile
     from urllib.parse import quote
 
     from ._xet_upload import store
@@ -279,50 +300,56 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     base = f"{hub._HUB}/api/{type}s/{quote(repo)}"
     ref = quote(revision, safe="")
     session = _Session(repo, type, revision, "write", token)
-    ops = [{"key": "header", "value": {"summary": message, "description": "", "parentCommit": parent}}]
-    for start in range(0, len(files), _PREUPLOAD_BATCH_SIZE):
-        batch = files[start : start + _PREUPLOAD_BATCH_SIZE]
-        entries = []
-        identities = {}
-        for item, remote in batch:
-            with item.open("rb") as reader:
-                stat = os.fstat(reader.fileno())
-                identities[remote] = hub._file_identity(stat)
-                sample = base64.b64encode(reader.read(512)).decode("ascii")
-                entries.append({"path": remote, "sample": sample, "size": stat.st_size})
-        query = {"files": entries}
-        with _request(f"{base}/preupload/{ref}", token=token, body=json.dumps(query).encode(),
-                      headers={"Content-Type": "application/json"}) as response:
-            returned = json.load(response)["files"]
-        if not isinstance(returned, list) or len(returned) != len(batch):
-            raise ValueError("Expected one Hub preupload decision per file")
-        decisions = {}
-        for decision in returned:
-            remote = decision.get("path") if isinstance(decision, dict) else None
-            if not isinstance(remote, str) or remote not in identities or remote in decisions:
-                raise ValueError("Unexpected path in Hub preupload response")
-            decisions[remote] = decision
+    header = {"key": "header", "value": {"summary": message, "description": "", "parentCommit": parent}}
+    with TemporaryFile() as body:
+        body.write(json.dumps(header).encode() + b"\n")
+        header_end = body.tell()
+        for start in range(0, len(files), _PREUPLOAD_BATCH_SIZE):
+            batch = files[start : start + _PREUPLOAD_BATCH_SIZE]
+            entries = []
+            identities = {}
+            for item, remote in batch:
+                with item.open("rb") as reader:
+                    stat = os.fstat(reader.fileno())
+                    identities[remote] = hub._file_identity(stat)
+                    sample = base64.b64encode(reader.read(512)).decode("ascii")
+                    entries.append({"path": remote, "sample": sample, "size": stat.st_size})
+            query = {"files": entries}
+            with _request(f"{base}/preupload/{ref}", token=token, body=json.dumps(query).encode(),
+                          headers={"Content-Type": "application/json"}) as response:
+                returned = json.load(response)["files"]
+            if not isinstance(returned, list) or len(returned) != len(batch):
+                raise ValueError("Expected one Hub preupload decision per file")
+            decisions = {}
+            for decision in returned:
+                remote = decision.get("path") if isinstance(decision, dict) else None
+                if not isinstance(remote, str) or remote not in identities or remote in decisions:
+                    raise ValueError("Unexpected path in Hub preupload response")
+                decisions[remote] = decision
 
-        for item, remote in batch:
-            decision = decisions[remote]
-            if decision.get("shouldIgnore"):
-                continue
-            with item.open("rb") as reader:
-                stat = os.fstat(reader.fileno())
-                if hub._file_identity(stat) != identities[remote]:
-                    raise ValueError(f"Upload source changed after preupload: {item}")
-                if decision["uploadMode"] == "regular" or stat.st_size == 0:
-                    content = base64.b64encode(reader.read()).decode("ascii")
-                    op = {"key": "file", "value": {"path": remote, "encoding": "base64", "content": content}}
-                elif decision["uploadMode"] == "lfs":
-                    digest, count = store(reader, session)
-                    op = {"key": "lfsFile", "value": {"path": remote, "algo": "sha256", "oid": digest, "size": count}}
-                else:
-                    raise ValueError("Unknown Hub upload mode")
-                ops.append(op)
-    if len(ops) == 1:
-        raise ValueError("All files were ignored by the Hub")
-    body = b"".join(json.dumps(op).encode() + b"\n" for op in ops)
-    with _request(f"{base}/commit/{ref}", token=token, body=body,
-                  headers={"Content-Type": "application/x-ndjson"}) as response:
-        return json.load(response)["commitOid"]
+            for item, remote in batch:
+                decision = decisions[remote]
+                if decision.get("shouldIgnore"):
+                    continue
+                with item.open("rb") as reader:
+                    stat = os.fstat(reader.fileno())
+                    if hub._file_identity(stat) != identities[remote]:
+                        raise ValueError(f"Upload source changed after preupload: {item}")
+                    if decision["uploadMode"] == "regular" or stat.st_size == 0:
+                        _write_regular_upload(body, reader, remote, stat.st_size)
+                    elif decision["uploadMode"] == "lfs":
+                        digest, count = store(reader, session)
+                        op = {"key": "lfsFile",
+                              "value": {"path": remote, "algo": "sha256", "oid": digest, "size": count}}
+                        body.write(json.dumps(op).encode() + b"\n")
+                    else:
+                        raise ValueError("Unknown Hub upload mode")
+                    if hub._file_identity(os.fstat(reader.fileno())) != identities[remote]:
+                        raise ValueError(f"Upload source changed while reading: {item}")
+        length = body.tell()
+        if length == header_end:
+            raise ValueError("All files were ignored by the Hub")
+        body.seek(0)
+        with _request(f"{base}/commit/{ref}", token=token, body=body,
+                      headers={"Content-Type": "application/x-ndjson", "Content-Length": str(length)}) as response:
+            return json.load(response)["commitOid"]
