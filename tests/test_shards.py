@@ -60,6 +60,38 @@ class ShardTests(unittest.TestCase):
         streams = hf_compat.load_dataset(self.root, data_files={"train": [two.name, one.name]}, streaming=True)
         self.assertEqual(list(streams["train"].take(2)), [{"id": 2}, {"id": 3}])
 
+    def test_zero_percentage_prefix_does_not_read_rows(self):
+        path = self.root / "rows.jsonl"
+        path.write_bytes(b'{"id": 1}\nBAD\n')
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                dataset = hf_compat.load_dataset("json", data_files=path, split="train[:0%]", streaming=streaming)
+                self.assertEqual(list(dataset), [])
+
+    def test_streaming_percentage_prefix_counts_lazily_and_replays(self):
+        path = self.root / "rows.test"
+        visits = []
+
+        def read(_):
+            for i in range(5):
+                visits.append(i)
+                yield {"id": i}
+
+        dataset = hf_compat.load_dataset(
+            "test", data_files=path, split="train[:50%]", streaming=True, readers={".test": read}
+        )
+        self.assertEqual(visits, [])
+        for _ in range(2):
+            visits.clear()
+            self.assertEqual(list(dataset), [{"id": 0}, {"id": 1}])
+            self.assertEqual(visits, [0, 1, 2, 3, 4, 0, 1])
+
+    def test_streaming_full_percentage_prefix_stops_early(self):
+        path = self.root / "rows.jsonl"
+        path.write_bytes(b'{"id": 1}\nBAD\n')
+        dataset = hf_compat.load_dataset("json", data_files=path, split="train[:100%]", streaming=True)
+        self.assertEqual(list(dataset.take(1)), [{"id": 1}])
+
     def test_reader_scope_manifest_order_and_shared_cursor(self):
         split = self.root / "train"
         split.mkdir()
