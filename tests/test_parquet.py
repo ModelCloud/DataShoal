@@ -13,6 +13,7 @@ from unittest.mock import patch
 from datashoal import ArrowIPC, Parquet, hf_compat, load
 from datashoal import _jit
 from datashoal.arrow import _arrow_values
+from datashoal._mapped import MappedReader
 
 # Independent PyArrow 26 fixtures. The Parquet has V2 pages, Snappy,
 # dictionary indices and page CRCs; the IPC stream has two record batches.
@@ -96,6 +97,28 @@ class ParquetTests(unittest.TestCase):
 
         sampled = ArrowIPC.sample([path, path], 4, rng=random.Random(91))
         self.assertEqual(sampled, random.Random(91).sample(ROWS * 2, 4))
+
+    def test_arrow_projection_does_not_read_discarded_payload(self):
+        path = self.path.with_suffix(".arrow")
+        wire = base64.b64decode(ARROW)
+        path.write_bytes(wire)
+        discarded = "α".encode()
+        offset = wire.index(discarded)
+        reads = []
+        read = MappedReader.read
+
+        def record_read(reader, size):
+            start = reader.tell()
+            data = read(reader, size)
+            if data:
+                reads.append((start, start + len(data)))
+            return data
+
+        with patch.object(MappedReader, "read", record_read):
+            rows = ArrowIPC.load(path, columns=["ids"]).collect()
+
+        self.assertEqual(rows, [{"ids": row["ids"]} for row in ROWS])
+        self.assertFalse(any(start < offset + len(discarded) and end > offset for start, end in reads))
 
     def test_arrow_project_past_floating_point_columns(self):
         path = self.path.with_suffix(".arrow")
