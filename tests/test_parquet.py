@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from struct import pack
+from struct import pack, pack_into
 from unittest.mock import patch
 
 from datashoal import ArrowIPC, Parquet, hf_compat, load
@@ -193,6 +193,67 @@ DUCKDB_STALE_PADDING = (
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
+def shared_struct_schema(depth, fanout):
+    """Return an Arrow IPC stream whose struct levels all reuse one child table.
+
+    Field i stores ``fanout`` child offsets, all aimed at field i + 1, so the
+    schema has ``depth + 1`` tables but ``fanout ** depth`` root-to-leaf paths.
+    """
+    buf, patches, labels = bytearray(4), [(0, "message")], {}
+
+    def align():
+        buf.extend(bytes(-len(buf) % 4))
+
+    def table(label, slots):
+        # slots[i] is None, (format, value) or ("ref", label).
+        align()
+        vtable = len(buf)
+        buf.extend(bytes(4 + 2 * len(slots)))
+        align()
+        labels[label] = position = len(buf)
+        buf.extend(pack("<i", position - vtable))
+        offsets = []
+        for slot in slots:
+            if slot is None:
+                offsets.append(0)
+                continue
+            kind, value = slot
+            if kind == "q":
+                buf.extend(bytes(-(len(buf) - position) % 8))
+            offsets.append(len(buf) - position)
+            if kind == "ref":
+                patches.append((len(buf), value))
+                buf.extend(bytes(4))
+            else:
+                buf.extend(pack("<" + kind, value))
+        pack_into("<HH", buf, vtable, 4 + 2 * len(slots), len(buf) - position)
+        pack_into(f"<{len(slots)}H", buf, vtable + 4, *offsets)
+
+    def vector(label, refs):
+        align()
+        labels[label] = len(buf)
+        buf.extend(pack("<I", len(refs)))
+        for ref in refs:
+            patches.append((len(buf), ref))
+            buf.extend(bytes(4))
+
+    table("message", [None, ("B", 1), ("ref", "schema"), ("q", 0)])
+    table("schema", [("h", 0), ("ref", "fields")])
+    vector("fields", ["field0"])
+    for level in range(depth):
+        name = ("ref", "name") if level == 0 else None
+        table(f"field{level}", [name, None, ("B", 13), None, None, ("ref", f"children{level}")])
+        vector(f"children{level}", [f"field{level + 1}"] * fanout)
+    table(f"field{depth}", [("ref", "name") if depth == 0 else None, None, ("B", 13)])
+    align()
+    labels["name"] = len(buf)
+    buf.extend(pack("<I", 1) + b"s\0")
+    align()
+    for position, label in patches:
+        pack_into("<I", buf, position, labels[label] - position)
+    return b"\xff\xff\xff\xff" + pack("<I", len(buf)) + bytes(buf) + b"\xff\xff\xff\xff" + bytes(4)
+
+
 class ParquetTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -361,7 +422,7 @@ class ParquetTests(unittest.TestCase):
         wire = bytearray(base64.b64decode(ARROW_WITH_PADDED_INTEGERS))
         metadata = bytes(wire[8 : 8 + int.from_bytes(wire[4:8], "little")])
         message = arrow._Table(metadata, int.from_bytes(metadata[:4], "little"))
-        (field,) = message.child(2).children(1)
+        (field,) = message.child(2).children(1, [len(metadata)])
         width = 8 + field.child(3).field(0)
         self.assertEqual(int.from_bytes(wire[width : width + 4], "little", signed=True), 64)
         for bits in (0, 7, 12, 128, -1):
@@ -371,6 +432,38 @@ class ParquetTests(unittest.TestCase):
                 with self.subTest(bits=bits, columns=columns):
                     with self.assertRaisesRegex(ValueError, "Invalid Arrow integer width"):
                         ArrowIPC.load(path, columns=columns).collect()
+
+    def test_arrow_schema_bounds_fields_reached_through_shared_tables(self):
+        path = self.path.with_suffix(".arrow")
+        # An unshared chain at the deepest supported nesting still loads.
+        path.write_bytes(shared_struct_schema(32, 1))
+        self.assertEqual(ArrowIPC.load(path, columns=[]).take(1), [])
+
+        # Two references per level reach 2 ** 32 fields from about 1.4 KB of
+        # metadata. Count schema visits so an unbounded walk fails quickly.
+        wire = shared_struct_schema(32, 2)
+        self.assertLess(len(wire), 2048)
+        path.write_bytes(wire)
+        visits = 0
+        field = arrow._field
+
+        def counted(*args, **kwargs):
+            nonlocal visits
+            visits += 1
+            if visits > 10_000:
+                raise AssertionError("Arrow schema walk was not bounded by its metadata")
+            return field(*args, **kwargs)
+
+        with patch.object(arrow, "_field", counted):
+            for read in (
+                lambda: ArrowIPC.load(path, columns=[]).take(1),
+                lambda: ArrowIPC.load(path, columns=["missing"]).collect(),
+                lambda: ArrowIPC.sample([path], 1, rng=random.Random(0)),
+            ):
+                visits = 0
+                with self.assertRaisesRegex(ValueError, "more field references than its metadata"):
+                    read()
+                self.assertLessEqual(visits, len(wire) // 4)
 
     def test_arrow_rejects_duplicate_selected_names(self):
         path = self.path.with_suffix(".arrow")
