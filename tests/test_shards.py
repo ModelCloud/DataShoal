@@ -596,6 +596,53 @@ class ShardTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"):
                 read_split()
 
+    def test_offline_named_split_reads_fingerprinted_push_to_hub_shards(self):
+        # datasets push_to_hub named shards data/<split>-NNNNN-of-NNNNN-<fingerprint>.<ext>
+        # (for example tatsu-lab/alpaca and HuggingFaceH4/ultrachat_200k); HF's sharded
+        # split pattern data/{split}-[0-9]{5}-of-[0-9]{5}*.* reads them as one split.
+        repo = self.root / "hub/datasets--demo--shoal"
+        folder = repo / "snapshots" / COMMIT / "data"
+        folder.mkdir(parents=True)
+        (folder / "train_sft-00001-of-00002-0a1804bcb6ae68c6.jsonl").write_bytes(b'{"id": 1}\n')
+        (folder / "test_sft-00000-of-00001-f7dfac4afe5b93f4.jsonl").write_bytes(b'{"id": 9}\n')
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True),
+            patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+        ):
+            def read_split():
+                return load("demo/shoal", type="dataset", revision=COMMIT, split="train_sft").collect()
+
+            # Every advertised index is still required.
+            with self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"):
+                read_split()
+            (folder / "train_sft-00000-of-00002-a3ecf92756993583.jsonl").write_bytes(b'{"id": 0}\n')
+            self.assertEqual(read_split(), [{"id": 0}, {"id": 1}])
+            self.assertEqual(
+                load("demo/shoal", type="dataset", revision=COMMIT, split="test_sft").collect(), [{"id": 9}],
+            )
+            # A stale shard from another push with the same index is ambiguous.
+            (folder / "train_sft-00000-of-00002-ffffffffffffffff.jsonl").write_bytes(b'{"id": 5}\n')
+            with self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"):
+                read_split()
+
+    def test_offline_named_split_with_inventory_reads_fingerprinted_shards(self):
+        repo = self.root / "hub/datasets--demo--shoal"
+        folder = repo / "snapshots" / COMMIT / "data"
+        folder.mkdir(parents=True)
+        shard = folder / "train-00000-of-00001-a09b74b3ef9c3b56.jsonl"
+        shard.write_bytes(b'{"id": 3}\n')
+        (repo / "trees").mkdir()
+        (repo / "trees" / f"{COMMIT}.json").write_text(json.dumps({
+            "format_version": 1,
+            "files": {"data/train-00000-of-00001-a09b74b3ef9c3b56.jsonl": {"size": shard.stat().st_size}},
+        }))
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True),
+            patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+        ):
+            self.assertEqual(load("demo/shoal", type="dataset", split="train", revision=COMMIT).collect(),
+                             [{"id": 3}])
+
     def test_offline_split_prefers_tree_inventory_over_partial_snapshot(self):
         repo = self.root / "hub/datasets--demo--shoal"
         shard = repo / "snapshots" / COMMIT / "data/train.jsonl"
