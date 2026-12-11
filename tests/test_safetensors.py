@@ -637,6 +637,41 @@ class SafeTensorsTests(unittest.TestCase):
             self.assertIs(st.wire.layout(self.path), first)
             self.assertEqual(len(tensor_layout._cache), 1)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_indexed_tensor_groups_reuse_layout_without_global_cache(self):
+        from datashoal import tensor_layout
+
+        tensor = st.wire.TensorData("U8", (1,), b"x")
+        st.save(self.path, {"a": tensor, "b": tensor, "c": tensor})
+        with patch.object(tensor_layout, "_CACHE_MAX_BYTES", 0):
+            index = st.index(self.path)
+            with patch.object(tensor_layout, "_load_archive", wraps=tensor_layout._load_archive) as read:
+                self.assertEqual([ref.name for ref, _ in index.load(granularity="tensor")], ["a", "b", "c"])
+            read.assert_called_once()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_indexed_meta_tensor_reads_no_payload(self):
+        import torch
+
+        tensor = st.wire.TensorData("U8", (2, 2), b"abcd")
+        st.save(self.path, {"x": tensor})
+        index = st.index(self.path)
+        with patch("datashoal.torch_ranges._map_window", side_effect=AssertionError("unexpected mapping")):
+            ref, value = next(index.load(device="meta", dtype=torch.float32,
+                                         limits=st.TensorLimits(max_materialized_bytes=0)))
+        self.assertEqual(ref.name, "x")
+        self.assertEqual(value.shape, (2, 2))
+        self.assertEqual(value.device.type, "meta")
+        self.assertEqual(value.dtype, torch.float32)
+
+    def test_fallback_owned_byte_read_uses_one_buffer_when_in_chunk_budget(self):
+        st.save(self.path, {"x": st.wire.TensorData("U8", (8,), b"abcdefgh")})
+        with st.load(self.path) as archive:
+            with (patch.object(implementation, "native", return_value=None),
+                  patch.object(implementation, "_CHUNK", 1),
+                  patch.object(archive, "_fill", side_effect=AssertionError("unexpected copy"))):
+                self.assertEqual(archive.read("x"), b"abcdefgh")
+
     def test_raw_layout_selects_byte_aligned_packed_rows(self):
         for dtype, shape, payload, rows, offset, expected in (
             ("F4", (8,), bytes(range(4)), (2, 6), 1, b"\x01\x02"),

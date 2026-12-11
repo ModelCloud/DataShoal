@@ -366,6 +366,14 @@ class _Archive:
                     chunk,
                     max(self._limits.max_materialized_bytes, self._limits.max_chunk_bytes),
                 )
+            if not mutable and size <= chunk:
+                with self._seek:
+                    file.seek(offset)
+                    data = file.read(size)
+                if len(data) == size:
+                    return data
+                # A short read can require additional calls on the same file.
+                del data
             data = bytearray(size)
             self._fill(file, offset, memoryview(data))
             return data if mutable else bytes(data)
