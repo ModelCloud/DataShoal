@@ -153,6 +153,51 @@ class ChatRendererTests(unittest.TestCase):
             ChatTemplate(source).render(row=row), "hello|False|hello|namespace|False"
         )
 
+    def test_range_loop_stays_indexable_after_early_exit(self):
+        template = ChatTemplate(
+            "{% for item in range(262144) %}{{ loop.nextitem }}|{{ loop.length }}{% break %}{% endfor %}"
+        )
+        from datashoal import _chat_render
+
+        initialize = _chat_render._Loop.__init__
+
+        def checked_loop(loop, values, depth):
+            self.assertIs(type(values), range)
+            initialize(loop, values, depth)
+
+        with patch.object(_chat_render._Loop, "__init__", checked_loop):
+            self.assertEqual(template.render(), "1|262144")
+
+    def test_namespace_is_distinct_from_mapping(self):
+        template = ChatTemplate(
+            "{% set ns = namespace(content='hello') %}"
+            "{% if ns is mapping %}{{ ns.items()|list }}{% else %}{{ ns.content }}{% endif %}"
+        )
+        self.assertEqual(template.render(), "hello")
+
+    def test_sameas_observes_aliases_in_snapshotted_input(self):
+        template = ChatTemplate(
+            "{{ value is sameas alias }}|{{ value is sameas equal }}|"
+            "{{ value.data is sameas nested }}|{{ value is equalto equal }}"
+        )
+        for nested in (["user"], ("user",), {"role": "user"}):
+            with self.subTest(nested=type(nested)):
+                value = {"data": nested}
+                self.assertEqual(template.render(value=value, alias=value, equal=dict(value), nested=nested),
+                                 "True|False|True|True")
+
+        with self.assertRaisesRegex(ValueError, "too many items"):
+            shared = ["x"] * 131072
+            template.render(value=shared, alias=shared)
+        with self.assertRaisesRegex(ValueError, "nesting limit"):
+            cyclic = []
+            cyclic.append(cyclic)
+            template.render(value=cyclic)
+
+    def test_trim_accepts_jinja_chars_keyword(self):
+        template = ChatTemplate("{{ '---user---'|trim(chars='-') }}|{{ ' ** ' | trim }}")
+        self.assertEqual(template.render(), "user|**")
+
     def test_slices_namespace_and_filter_blocks(self):
         template = ChatTemplate(
             "{% set snippet|trim %} {{ items[1:]|join(',') }} {% endset %}"

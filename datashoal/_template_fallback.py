@@ -141,15 +141,23 @@ def template_compile(source):
 
 
 class _Context:
-    def __init__(self, *, preserve_lists=False):
+    def __init__(self, *, preserve_lists=False, preserve_aliases=False):
         self.items = 1
         self.text_bytes = self.dict_storage = 0
         self.preserve_lists = preserve_lists
+        self.aliases = {} if preserve_aliases else None
 
     def _reserve(self, count):
         if count > _MAX_ITEMS - self.items:
             raise ValueError("Template context has too many items")
         self.items += count
+
+    def _share(self, original, copied):
+        if self.aliases is None:
+            return copied
+        # Record aliases only after traversal so depth and context budgets
+        # still apply to every occurrence, including cyclic input.
+        return self.aliases.setdefault(id(original), (original, copied))[1]
 
     def copy(self, value, depth=0):
         if depth == _MAX_DEPTH:
@@ -189,7 +197,7 @@ class _Context:
                     raise TypeError("Template context keys must be strings")
                 key = self.copy(key, depth + 1)
                 copy[key] = self.copy(entry, depth + 1)
-            return copy
+            return self._share(value, copy)
         if kind is list or kind is tuple:
             count = len(value)
             self._reserve(count)
@@ -197,9 +205,8 @@ class _Context:
             if len(entries) != count:
                 raise ValueError("Template sequence changed during snapshot")
             result = (self.copy(item, depth + 1) for item in entries)
-            if self.preserve_lists and kind is list:
-                return list(result)
-            return tuple(result)
+            copied = list(result) if self.preserve_lists and kind is list else tuple(result)
+            return self._share(value, copied)
         raise TypeError("Template data requires plain dicts, lists, tuples and scalars")
 
 
