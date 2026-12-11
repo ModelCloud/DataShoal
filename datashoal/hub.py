@@ -62,7 +62,21 @@ def _offline(local_only):
 
 
 def _read_token(token):
-    return None if token is False else token or os.getenv("HF_TOKEN")
+    """Resolve an HF-style ``token`` argument to the credential to send.
+
+    ``False`` requests anonymous access, ``None`` uses ``HF_TOKEN`` when set,
+    ``True`` requires ``HF_TOKEN`` and a string is sent as given.
+    """
+    if token is False:
+        return None
+    if token is not None and token is not True and not isinstance(token, str):
+        raise TypeError("token must be a string, True, False or None")
+    if isinstance(token, str) and token:
+        return token
+    configured = os.getenv("HF_TOKEN")
+    if token is True and not configured:
+        raise ValueError("token=True requires the HF_TOKEN environment variable")
+    return configured
 
 
 def _origin(url):

@@ -353,7 +353,7 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     hub._relative(revision)
     if hub._offline(False):
         raise PermissionError("HF_HUB_OFFLINE disables uploads")
-    token = token or os.getenv("HF_TOKEN")
+    token = hub._read_token(token)
     if not token:
         raise ValueError("Uploading requires a Hub write token")
     if file is not None:
