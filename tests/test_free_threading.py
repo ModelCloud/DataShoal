@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sysconfig
 import tempfile
 import sys
 import unittest
@@ -108,6 +110,34 @@ class FreeThreadingTests(unittest.TestCase):
             with ThreadPoolExecutor(4) as pool:
                 for rows in pool.map(lambda _: list(ds), range(12)):
                     self.assertEqual(rows, [{"input_ids": [1, 2]}] * 8)
+
+    @unittest.skipUnless(sysconfig.get_config_var("Py_GIL_DISABLED"), "requires free-threaded CPython")
+    def test_default_interpreter_keeps_the_gil_disabled(self):
+        # The free-threaded suites run with -X gil=0, which keeps the GIL off even
+        # when an extension does not declare Py_mod_gil. A default free-threaded
+        # interpreter instead re-enables the GIL for the whole process, so check
+        # DataShoal, its native extension and its dependencies the way users run them.
+        import datashoal
+
+        torch_modules = {"datashoal._compat_safetensors", "datashoal._torch_tensors", "datashoal.torch_ranges"}
+        script = (
+            "import importlib, importlib.util, pkgutil, sys\n"
+            "import datashoal\n"
+            "from datashoal._jit import native\n"
+            "assert native() is not None\n"
+            "torch = importlib.util.find_spec('torch') is not None\n"
+            "for info in pkgutil.iter_modules(datashoal.__path__, 'datashoal.'):\n"
+            f"    if torch or info.name not in {torch_modules!r}:\n"
+            "        importlib.import_module(info.name)\n"
+            "print(sys._is_gil_enabled())\n"
+        )
+        env = {key: value for key, value in os.environ.items() if key != "PYTHON_GIL"}
+        env["PYTHONPATH"] = str(Path(datashoal.__file__).resolve().parents[1])
+        result = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=300
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "False", result.stderr[-3000:])
 
     def test_streaming_transform_captures_options_at_construction(self):
         ds = hf_compat.IterableDataset(lambda: [{"x": 1, "label": 2}])
