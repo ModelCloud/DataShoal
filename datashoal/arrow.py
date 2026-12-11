@@ -108,49 +108,49 @@ def _arrow_values(offsets, payload, width, text):
 _arrow_values = accelerate(_arrow_values, "arrow_values")
 
 
-def _array(field, nodes, buffers, body, decode):
+def _array(field, nodes, buffers, body_length, read_body, decode):
     kind, fmt, children = field
     count, nulls = next(nodes)
     if not 0 <= nulls <= count <= (1 << 26):
         raise ValueError("Invalid Arrow field length")
 
-    def buffer():
+    def buffer_span():
         offset, length = next(buffers)
-        if offset < 0 or length < 0 or offset + length > len(body):
+        if offset < 0 or length < 0 or offset > body_length or length > body_length - offset:
             raise ValueError("Invalid Arrow buffer")
-        return body[offset : offset + length]
+        return offset, length
 
-    valid = buffer()
-    if nulls and len(valid) < (count + 7) // 8:
+    valid = buffer_span()
+    if nulls and valid[1] < (count + 7) // 8:
         raise ValueError("Missing Arrow validity bits")
-    data = buffer()
+    validity = read_body(*valid) if decode and nulls else None
+    data = buffer_span()
+    values = None
     if kind == 2:
-        if len(data) != struct.calcsize("<" + fmt) * count:
+        if data[1] != struct.calcsize("<" + fmt) * count:
             raise ValueError("Invalid Arrow integer buffer")
-        values = [v for (v,) in struct.iter_unpack("<" + fmt, data)] if decode else None
+        if decode:
+            values = [v for (v,) in struct.iter_unpack("<" + fmt, read_body(*data))]
     elif kind == 3:
-        if len(data) < struct.calcsize("<" + fmt) * count:
+        if data[1] < struct.calcsize("<" + fmt) * count:
             raise ValueError("Invalid Arrow floating-point buffer")
-        values = None
     else:
+        width = 8 if kind in (19, 20, 21) else 4
+        if data[1] != width * (count + 1):
+            raise ValueError("Invalid Arrow offset buffer")
         if kind in (12, 21):
             (child,) = children
-            payload, limit = _array(child, nodes, buffers, body, decode)
+            offsets = read_body(*data) if decode else None
+            payload, limit = _array(child, nodes, buffers, body_length, read_body, decode)
+            if decode:
+                values = [payload[a:b] for a, b in _offset_pairs(offsets, width, limit)]
         else:
-            payload = buffer()
-            limit = len(payload)
-        width = 8 if kind in (19, 20, 21) else 4
-        if len(data) != width * (count + 1):
-            raise ValueError("Invalid Arrow offset buffer")
-        values = None
-        if decode:
-            if kind in (12, 21):
-                values = [payload[a:b] for a, b in _offset_pairs(data, width, limit)]
-            else:
-                values = _arrow_values(data, payload, width, kind in (5, 20))
-    if decode and nulls:
+            payload = buffer_span()
+            if decode:
+                values = _arrow_values(read_body(*data), read_body(*payload), width, kind in (5, 20))
+    if validity is not None:
         for i in range(count):
-            if not valid[i // 8] & (1 << (i % 8)):
+            if not validity[i // 8] & (1 << (i % 8)):
                 values[i] = None
     return values, count
 
@@ -182,6 +182,7 @@ def _batches(path, columns, *, wanted=None):
                     name = table.vector(0, 1).decode()
                     decode = columns is None or name in columns
                     fields.append((name, decode, _field(table, decode)))
+                read_all = all(decode for _, decode, _ in fields)
                 if columns is not None and set(columns) - {name for name, _, _ in fields}:
                     raise ValueError("Unknown Arrow IPC column")
             elif kind == 3 and fields is not None and header.field(3) is None:
@@ -194,17 +195,30 @@ def _batches(path, columns, *, wanted=None):
                     stream.seek(length, 1)
                     yield count, {}
                     continue
-                body = memoryview(exact(stream, length))
+                body_start = stream.tell()
+                if read_all:
+                    body = memoryview(exact(stream, length))
+
+                    def read_body(offset, size):
+                        return body[offset : offset + size]
+                else:
+                    def read_body(offset, size):
+                        stream.seek(body_start + offset)
+                        return exact(stream, size)
+
                 nodes = struct.iter_unpack("<qq", header.vector(1, 16))
                 buffers = struct.iter_unpack("<qq", header.vector(2, 16))
                 selected = {}
                 for name, decode, field in fields:
-                    values, n = _array(field, nodes, buffers, body, decode)
+                    values, n = _array(field, nodes, buffers, length, read_body, decode)
                     if n != count:
                         raise ValueError("Arrow record batch length mismatch")
                     if decode:
                         selected[name] = values
-                del body
+                if read_all:
+                    del body
+                else:
+                    stream.seek(body_start + length)
                 yield count, selected
             else:
                 raise ValueError("Expected an uncompressed Arrow IPC schema or record batch")

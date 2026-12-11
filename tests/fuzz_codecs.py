@@ -217,6 +217,7 @@ def check_case(rng, root, native, pool):
     arrow = root / "rows.arrow"
     for fixture, columns, expected_rows in (
         (ARROW, None, ROWS),
+        (ARROW, ["ids"], [{"ids": row["ids"]} for row in ROWS]),
         (ARROW_WITH_FLOATS, ["text"], [{"text": "a"}, {"text": "海"}]),
     ):
         wire = base64.b64decode(fixture)
