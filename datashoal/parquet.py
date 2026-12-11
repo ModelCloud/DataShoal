@@ -27,6 +27,7 @@ from ._mapped import mapped_file
 
 _MAX_SCHEMA_DEPTH = 32
 _MAX_FOOTER_BYTES = 64 << 20
+_STREAM_ROW_CHUNK = 1024
 
 
 @dataclass
@@ -290,7 +291,7 @@ def _simple_path(path):
     return len(path) == 3 or (not path[2].annotation and path[3].repetition != 2)
 
 
-def _assemble(selected, leaves, pages, count):
+def _assemble(selected, leaves, pages, count, batch_size, row_limit):
     columns = {}
     for name in selected:
         indices = [i for i, path in enumerate(leaves) if path[0].name == name]
@@ -326,7 +327,12 @@ def _assemble(selected, leaves, pages, count):
             if len(items) != count:
                 raise ValueError("Invalid nested Parquet column length")
             columns[name] = tuple(items)
-    return codec.records(tuple(selected), tuple(columns[n] for n in selected), 0, count)
+    names = tuple(selected)
+    values = tuple(columns[name] for name in names)
+    stop = count if row_limit is None else row_limit
+    size = batch_size or stop
+    for start in range(0, stop, size):
+        yield codec.records(names, values, start, min(size, stop - start))
 
 
 def _leaf_rows(events):
@@ -434,7 +440,7 @@ def _metadata(file, columns):
     return root, selected, leaves, groups, footer
 
 
-def _group_batches(file, group, root, selected, leaves, footer):
+def _group_batches(file, group, root, selected, leaves, footer, *, batch_size=None, row_limit=None):
     paths = []
     columns = []
     totals = []
@@ -455,8 +461,7 @@ def _group_batches(file, group, root, selected, leaves, footer):
         if any(page is None for page in first):
             raise ValueError("Missing Parquet data page")
         if all(len(page[0]) == total for page, total in zip(first, totals)):
-            rows = _assemble(selected, paths, first, group[3])
-            yield rows
+            yield from _assemble(selected, paths, first, group[3], batch_size, row_limit)
             if any(next(column, None) is not None for column in columns):
                 raise ValueError("Unexpected extra Parquet data page")
             return
@@ -480,7 +485,7 @@ def _group_batches(file, group, root, selected, leaves, footer):
                     tuple(chain.from_iterable(value_parts)),
                     maximum,
                 )
-            yield _assemble(selected, paths, first, group[3])
+            yield from _assemble(selected, paths, first, group[3], batch_size, row_limit)
             return
         columns = [chain((page,), column) for page, column in zip(first, columns)]
     streams = []
@@ -490,7 +495,8 @@ def _group_batches(file, group, root, selected, leaves, footer):
         streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events)))
     nested = [n for n in root.children if n.name in selected and n.children]
     sentinel = object()
-    for _ in range(group[3]):
+    count = group[3] if row_limit is None else row_limit
+    for _ in range(count):
         row = {}
         for leaf, flat, stream in streams:
             value = next(stream, sentinel)
@@ -503,7 +509,7 @@ def _group_batches(file, group, root, selected, leaves, footer):
         for node in nested:
             row[node.name] = _normalize(node, row[node.name])
         yield [{name: row[name] for name in selected}]
-    if any(next(stream, sentinel) is not sentinel for _, _, stream in streams):
+    if row_limit is None and any(next(stream, sentinel) is not sentinel for _, _, stream in streams):
         raise ValueError("Long Parquet column")
 
 
@@ -527,14 +533,31 @@ class _ParquetDataset(Dataset):
         with closing(self._chunks(streaming=True)) as chunks:
             yield from chain.from_iterable(chunks)
 
-    def _chunks(self, *, streaming, batch_size=1):
+    def _chunks(self, *, streaming, batch_size=1, prefix=None):
         with mapped_file(self.path, window=None if streaming else 32 << 20) as file:
             root, selected, leaves, groups, footer = _metadata(file, self.columns)
             args = root, selected, leaves, footer
+            partial = None
+            if prefix is not None:
+                for i, group in enumerate(groups):
+                    if prefix <= group[3]:
+                        groups = groups[: i + 1]
+                        if prefix < group[3]:
+                            partial = group
+                        break
+                    prefix -= group[3]
+
+            row_chunk = _STREAM_ROW_CHUNK if streaming else None
+
+            def read_group(handle, group, batch_size=None):
+                return _group_batches(
+                    handle, group, *args, batch_size=batch_size,
+                    row_limit=prefix if group is partial else None,
+                )
 
             def collect_group(group):
                 with file.fork() as handle:
-                    batches = iter(_group_batches(handle, group, *args))
+                    batches = read_group(handle, group)
                     rows = next(batches, [])
                     for batch in batches:
                         rows.extend(batch)
@@ -545,18 +568,18 @@ class _ParquetDataset(Dataset):
 
             if len(groups) < 2 or sum(g[2] for g in groups) < 4 << 20:
                 for group in groups:
-                    yield from _group_batches(file, group, *args)
+                    yield from read_group(file, group, row_chunk)
                 return
             remaining = iter(groups)
-            if streaming and batch_size < groups[0][3]:
+            if streaming and batch_size <= groups[0][3]:
                 # A prefix confined to the first group opens no later groups.
-                yield from _group_batches(file, next(remaining), *args)
+                yield from read_group(file, next(remaining), row_chunk)
             file.release()
             pool = _reader_pool(os.getpid())
             for eligible, run in groupby(remaining, parallel):
                 if not eligible:
                     for group in run:
-                        yield from _group_batches(file, group, *args)
+                        yield from read_group(file, group, row_chunk)
                     file.release()
                     continue
                 pending = deque()
@@ -572,6 +595,13 @@ class _ParquetDataset(Dataset):
                     for future in pending:
                         future.cancel()
                     wait(pending)
+
+    def take(self, count):
+        """Read a prefix without assembling unused rows or scheduling later groups."""
+        if count < 0:
+            raise ValueError("count must be nonnegative")
+        with closing(self._chunks(streaming=True, prefix=count)) as chunks:
+            return list(islice(chain.from_iterable(chunks), count))
 
     def collect(self):
         rows = []
