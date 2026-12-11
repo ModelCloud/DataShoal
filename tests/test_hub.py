@@ -44,6 +44,21 @@ class HubTests(unittest.TestCase):
                 rows.collect(),
             )
 
+    def test_explicit_anonymous_hub_download_ignores_environment_token(self):
+        data = b"fixture"
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "size": len(data), "blobId": blob},
+        ]}).encode()
+
+        def response(request, **kwargs):
+            self.assertIsNone(request.get_header("Authorization"))
+            return Response(listing if "/api/" in request.full_url else data)
+
+        with patch.dict(os.environ, {"HF_TOKEN": "fixture-token"}), patch.object(hub, "urlopen", side_effect=response):
+            path = hf_compat.hf_hub_download("demo/test", "config.json", local_files_only=False, token=False)
+        self.assertEqual(Path(path).read_bytes(), data)
+
     def test_download_and_force_refresh_without_symlinks(self):
         data = b"checkpoint metadata"
         name = "nested/config.json"

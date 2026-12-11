@@ -4,7 +4,6 @@
 
 import io
 import json
-import os
 import time
 from bisect import bisect_left, bisect_right
 from email.message import Message
@@ -248,7 +247,7 @@ def _ranges(entry):
 def reconstruct(repo, kind, commit, filename, size, file_id, token):
     if not file_id:
         url = f"{hub._HUB}/api/{kind}s/{quote(repo)}/paths-info/{commit}"
-        with _request(url, token=token or os.getenv("HF_TOKEN"), body=urlencode({"paths": filename}).encode()) as r:
+        with _request(url, token=hub._read_token(token), body=urlencode({"paths": filename}).encode()) as r:
             entries = json.load(r)
         file_id = next((e.get("xetHash") for e in entries if e["path"] == filename), None)
     if not isinstance(file_id, str) or not pcre.fullmatch("[a-f0-9]{64}", file_id):
