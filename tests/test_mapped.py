@@ -2,8 +2,10 @@
 
 import mmap
 import os
+import sys
 import tempfile
 import unittest
+from array import array
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -18,9 +20,9 @@ def small_windows():
     mappings = []
     open_map = mmap.mmap
 
-    def track(fd, length, *, access, offset):
+    def track(fd, length, *, access, offset, **options):
         assert 0 < length <= size and offset % size == 0
-        region = open_map(fd, length, access=access, offset=offset)
+        region = open_map(fd, length, access=access, offset=offset, **options)
         mappings.append(region)
         return region
 
@@ -54,6 +56,36 @@ class MappedTests(unittest.TestCase):
             self.assertTrue(all(r.closed for r in regions))
             self.assertEqual(a.seek(-3, os.SEEK_END), size + 1)
             self.assertEqual(a.read(), b"def")
+
+    @unittest.skipUnless(
+        os.name == "posix" and sys.implementation.name == "cpython" and sys.version_info >= (3, 13),
+        "descriptor-free CPython mmap",
+    )
+    def test_mapping_window_does_not_retain_a_descriptor(self):
+        path = self.root / "data"
+        path.write_bytes(b"hello")
+        with small_windows() as regions, _mapped.mapped_file(path) as reader:
+            self.assertEqual(reader.read(1), b"h")
+            self.assertEqual(len(regions[0]), 5)
+            with self.assertRaises(OSError):
+                regions[0].size()
+
+    def test_readinto_validates_and_fills_typed_destination(self):
+        size = mmap.ALLOCATIONGRANULARITY
+        path = self.root / "data"
+        with path.open("wb") as stream:
+            stream.seek(size - 2)
+            stream.write(b"abcdefgh")
+        with small_windows(), _mapped.mapped_file(path) as reader:
+            reader.seek(size - 2)
+            for bad in (b"123", memoryview(bytearray(8))[::2]):
+                with self.assertRaises(TypeError):
+                    reader.readinto(bad)
+                self.assertEqual(reader.tell(), size - 2)
+            words = array("I", [0, 0])
+            self.assertEqual(reader.readinto(words), 8)
+            self.assertEqual(words.tobytes(), b"abcdefgh")
+            self.assertEqual(reader.readinto(words), 0)
 
     def test_shards_prefix_error_and_explicit_close(self):
         size = mmap.ALLOCATIONGRANULARITY
