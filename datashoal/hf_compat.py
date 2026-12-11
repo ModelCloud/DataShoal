@@ -50,10 +50,14 @@ def _map_results(rows, function, batched, batch_size, kwargs):
         yield inputs, function(inputs, **kwargs)
 
 
-def _map_rows(results, batched, removed):
+def _map_rows(results, batched, removed, columns=None):
     for inputs, output in results:
+        if output is None and columns is not None:
+            raise TypeError("Map callbacks must return a mapping or None consistently")
         merged = {**{key: value for key, value in inputs.items() if key not in removed}, **output}
         if batched:
+            if columns is not None:
+                columns.update(dict.fromkeys(merged))
             yield from _records(merged)
         else:
             yield merged
@@ -127,10 +131,15 @@ class Dataset(Sequence):
         first = next(results)
         if first[1] is None:
             # A materialized map with no initial output runs for side effects only.
-            for _ in results:
-                pass
+            for _, output in results:
+                if output is not None:
+                    raise TypeError("Map callbacks must return a mapping or None consistently")
             return self
-        return Dataset(_map_rows(chain((first,), results), batched, removed))
+        columns = {}
+        mapped = Dataset(_map_rows(chain((first,), results), batched, removed, columns))
+        if batched and not mapped:
+            mapped._names = list(columns)
+        return mapped
 
 
 class IterableDataset(RowStream):

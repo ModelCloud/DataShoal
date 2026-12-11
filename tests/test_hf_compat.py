@@ -70,6 +70,28 @@ class CompatTests(unittest.TestCase):
                 self.assertEqual(seen, ["1!", "2!"])
                 self.assertEqual(mapped[:], {"x": [[1], [2]], "text": ["a", "b"]})
 
+    def test_empty_map_batches_keep_the_declared_output_columns(self):
+        source = hf_compat.Dataset.from_dict({"id": [1, 2]})
+        unchanged = source.map(lambda batch: {"id": []}, batched=True)
+        self.assertEqual(unchanged["id"], [])
+        renamed = source.map(lambda batch: {"label": []}, batched=True, remove_columns="id")
+        self.assertEqual(renamed.column_names, ["label"])
+        self.assertEqual(renamed["label"], [])
+
+    def test_materialized_map_rejects_mixed_return_modes(self):
+        source = hf_compat.Dataset.from_dict({"id": [1, 2]})
+        for batched in (False, True):
+            for empty_id in (1, 2):
+                def mixed(row):
+                    first = row["id"][0] if batched else row["id"]
+                    if first == empty_id:
+                        return None
+                    return {"label": [9] if batched else 9}
+
+                with self.subTest(batched=batched, empty_id=empty_id):
+                    with self.assertRaisesRegex(TypeError, "mapping or None consistently"):
+                        source.map(mixed, batched=batched, batch_size=1)
+
     def test_streaming_and_materialized_local_splits(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / "data.jsonl"
