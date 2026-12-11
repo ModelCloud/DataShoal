@@ -199,6 +199,50 @@ class ShardTests(unittest.TestCase):
                         self.assertEqual(list(rows), expected[1:])
                     path.unlink()
 
+    def test_json_shards_accept_utf8_signature(self):
+        # Windows tools often prefix UTF-8 JSON with a signature; HF datasets reads these files.
+        compressors = {"": lambda data: data, ".gz": gzip.compress}
+        try:
+            from compression import zstd
+        except ImportError:
+            pass
+        else:
+            compressors[".zst"] = zstd.compress
+        bodies = {".jsonl": b'{"id":1}\n{"id":2}\n', ".json": b'\r\n[{"id":1}, {"id":2}]'}
+        expected = [{"id": 1}, {"id": 2}]
+        for codec, compress in compressors.items():
+            for kind, body in bodies.items():
+                with self.subTest(suffix=kind + codec):
+                    path = self.root / f"rows{kind}{codec}"
+                    path.write_bytes(compress(b"\xef\xbb\xbf" + body))
+                    self.assertEqual(load(path, type="dataset").collect(), expected)
+                    data = hf_compat.load_dataset("json", data_files=path, split="train")
+                    self.assertEqual(data["id"], [1, 2])
+        # A signature is only stripped at the start of a shard.
+        inner = self.root / "inner.jsonl"
+        inner.write_bytes('{"text":"﻿kept"}\n'.encode())
+        self.assertEqual(load(inner, type="dataset").collect(), [{"text": "﻿kept"}])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_json_pipes_accept_utf8_signature(self):
+        cases = {
+            ".json": b'\xef\xbb\xbf[{"id":1}]',
+            ".jsonl": b'\xef\xbb\xbf{"id":1}\n',
+            ".json.gz": gzip.compress(b'\xef\xbb\xbf[{"id":1}]'),
+            ".jsonl.gz": gzip.compress(b'\xef\xbb\xbf{"id":1}\n'),
+        }
+        for suffix, wire in cases.items():
+            with self.subTest(suffix=suffix):
+                path = self.root / f"rows{suffix}"
+                os.mkfifo(path)
+                rows = load(path, type="dataset")
+                with ThreadPoolExecutor(1) as pool:
+                    result = pool.submit(rows.collect)
+                    with open(path, "wb") as writer:
+                        writer.write(wire)
+                    self.assertEqual(result.result(timeout=5), [{"id": 1}])
+                path.unlink()
+
     def test_json_pipe_gzip_decoder_handles_members_and_reports_truncation(self):
         from datashoal.dataset import _GzipBlocks
 

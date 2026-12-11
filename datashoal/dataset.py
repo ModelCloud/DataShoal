@@ -373,7 +373,9 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
         opener = zstd.open
     if codec in {".gz", ".zst"} and path.is_fifo():
         opener = partial(_compressed_pipe_text, codec=codec, short_reads=kind == ".json")
-    encoding = "utf-8-sig" if kind == ".csv" else "utf-8"
+    # CSV and JSON shards may start with a UTF-8 signature, as HF datasets accepts.
+    # Text keeps it as data, matching the HF text builder.
+    encoding = "utf-8" if kind == ".txt" else "utf-8-sig"
     with opener(path, "rt", encoding=encoding, newline="" if kind == ".csv" else None) as stream:
         lines = stream
         first_line = 1
