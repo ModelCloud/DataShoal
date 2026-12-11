@@ -6,10 +6,11 @@ import errno
 import hashlib
 import json
 import os
+import secrets
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from threading import Lock
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -102,12 +103,48 @@ def _replace(temporary, path):
             time.sleep(min(0.005 * 2**attempt, 0.1))
 
 
+_TEMPORARY_FLAGS = (os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_CLOEXEC", 0))
+
+
+def _create_temporary(directory):
+    """Create a unique file whose mode follows the process umask and default ACLs.
+
+    ``tempfile`` creates owner-only files. Publishing one by rename would make
+    shared cache entries and saved files unreadable to the group and other HF
+    clients, so request the ordinary ``0o666`` creation mode instead.
+    """
+    while True:
+        temporary = directory / f"tmp{secrets.token_hex(8)}"
+        try:
+            return temporary, os.open(temporary, _TEMPORARY_FLAGS, 0o666)
+        except FileExistsError:
+            continue
+
+
+def _make_temporary_directory(directory):
+    """Create a unique staging directory whose mode follows the process umask."""
+    while True:
+        temporary = directory / f"tmp{secrets.token_hex(8)}"
+        try:
+            temporary.mkdir(mode=0o777)
+            return temporary
+        except FileExistsError:
+            continue
+
+
 @contextmanager
 def _atomic(path):
     path = path.absolute()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        temporary = Path(tmp.name)
+    temporary, fd = _create_temporary(path.parent)
+    try:
+        tmp = open(fd, "w+b")
+    except BaseException:
+        os.close(fd)
+        temporary.unlink(missing_ok=True)
+        raise
+    with tmp:
         try:
             yield tmp
             tmp.close()
