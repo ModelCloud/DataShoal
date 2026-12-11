@@ -4,7 +4,7 @@
 
 import json
 import operator
-from collections.abc import Sequence
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -87,31 +87,71 @@ class _Macro:
     specials: frozenset
 
 
-@dataclass
-class _Loop:
-    values: Sequence
-    depth: int
-    index: int = 0
-    previous: tuple | None = None
+class _LazyItems(Iterator):
+    """A single-use, renderer-owned iterable."""
+
+    def __init__(self, iterator):
+        self.iterator = iterator
+
+    def __next__(self):
+        return next(self.iterator)
+
+
+_NO_LOOKAHEAD = object()
+_LOOP_END = object()
+
+
+class _Loop(Iterator):
+    def __init__(self, values, depth):
+        self.iterator = iter(values)
+        self.size = None if type(values) is _LazyItems else len(values)
+        self.depth = depth
+        self.index = -1
+        self.previous = None
+        self.item = self.previous_item = _UNDEFINED
+        self.lookahead = _NO_LOOKAHEAD
+
+    def _peek(self):
+        if self.lookahead is _NO_LOOKAHEAD:
+            self.lookahead = next(self.iterator, _LOOP_END)
+        return self.lookahead
+
+    def __next__(self):
+        item = self._peek()
+        if item is _LOOP_END:
+            raise StopIteration
+        self.lookahead = _NO_LOOKAHEAD
+        self.previous_item, self.item = self.item, item
+        self.index += 1
+        return item
+
+    def _length(self):
+        if self.size is None:
+            tail = list(self.iterator)
+            self.iterator = iter(tail)
+            has_lookahead = self.lookahead is not _NO_LOOKAHEAD and self.lookahead is not _LOOP_END
+            self.size = self.index + 1 + len(tail) + has_lookahead
+        return self.size
 
     def member(self, name):
-        size = len(self.values)
         if name in {"cycle", "changed"}:
             return _Callable(name, self)
+        if name == "last":
+            return self._peek() is _LOOP_END
+        if name == "nextitem":
+            item = self._peek()
+            return _UNDEFINED if item is _LOOP_END else item
+        if name == "length":
+            return self._length()
+        if name in {"revindex", "revindex0"}:
+            return self._length() - self.index - (name == "revindex0")
         return {
             "index0": self.index,
             "index": self.index + 1,
             "first": self.index == 0,
-            "last": self.index + 1 == size,
-            "length": size,
-            "revindex": size - self.index,
-            "revindex0": size - self.index - 1,
             "depth": self.depth,
             "depth0": self.depth - 1,
-            "previtem": self.values[self.index - 1] if self.index else _UNDEFINED,
-            "nextitem": self.values[self.index + 1]
-            if self.index + 1 < size
-            else _UNDEFINED,
+            "previtem": self.previous_item,
         }.get(name, _UNDEFINED)
 
 
@@ -146,7 +186,7 @@ class _Render:
             self.scopes.pop()
 
     def text(self, value):
-        if type(value) in (_Macro, _Callable, _Loop, _Namespace):
+        if type(value) in (_Macro, _Callable, _Loop, _Namespace, _LazyItems):
             raise ValueError("Cannot output a chat template callable or namespace")
         if type(value) in (dict, tuple, list):
             self.measure(value, representation=True)
@@ -183,7 +223,7 @@ class _Render:
                 else:
                     pending.extend((entry, depth + 1) for entry in value)
                 size += 2 + count * 2
-            elif kind in (_Macro, _Callable, _Loop, _Namespace):
+            elif kind in (_Macro, _Callable, _Loop, _Namespace, _LazyItems):
                 raise ValueError(
                     "Cannot format or compare an internal chat template object"
                 )
@@ -331,7 +371,8 @@ class _Render:
             if right is _UNDEFINED:
                 return op == "not in"
             self.measure(left)
-            self.measure(right)
+            if type(right) is not _LazyItems:
+                self.measure(right)
             return (left in right) == (op == "in")
         if op in {"==", "!=", "<", ">", "<=", ">="}:
             self.measure(left)
@@ -525,15 +566,18 @@ class _Render:
         self.check_size(len(text) + (len(new) - len(old)) * matches, str)
         return text.replace(old, new, count)
 
-    def items(self, value, *, count=None):
+    def items(self, value, *, count=None, charge_all=True):
         if value is _UNDEFINED:
             return ()
+        if type(value) is _LazyItems:
+            return value
         if count is None:
             if type(value) not in (str, tuple, list, dict, range):
                 raise TypeError("Chat template expects an iterable data value")
             count = len(value)
         self.check_size(count, list)
-        self.charge(count)
+        if charge_all:
+            self.charge(count)
         return value
 
     def accessor(self, value, attr, default=_UNDEFINED):
@@ -577,14 +621,30 @@ class _Render:
             result.extend(encoded)
         return result.decode()
 
+    def attr_filter(self, value, name):
+        if type(name) is str:
+            return self.member(value, name, allow_mapping_key=False)
+        return _UNDEFINED
+
+    def map_filter(self, value, args, kwargs):
+        for item in self.items(value, charge_all=False):
+            self.charge()
+            if "attribute" in kwargs:
+                yield self.accessor(item, kwargs["attribute"], kwargs.get("default", _UNDEFINED))
+            else:
+                yield self.filter(args[0], item, args[1:], kwargs.copy())
+
+    def selection_filter(self, value, attr, test_name, args, kwargs, *, reject):
+        for item in self.items(value, charge_all=False):
+            self.charge()
+            if self.test(test_name, self.accessor(item, attr), *args, **kwargs) != reject:
+                yield item
+
     def filter(self, name, value, args, kwargs):
         if name == "tojson":
             return self.tojson(value, *args, **kwargs)
         if name == "attr":
-            (key,) = args
-            if type(key) is str:
-                return self.member(value, key, allow_mapping_key=False)
-            return _UNDEFINED
+            return self.attr_filter(value, *args, **kwargs)
         if name == "default" or name == "d":
             default = args[0] if args else kwargs.get("default_value", "")
             use_false = args[1] if len(args) > 1 else kwargs.get("boolean", False)
@@ -619,6 +679,8 @@ class _Render:
         if name in {"first", "last"}:
             if value is _UNDEFINED:
                 return _UNDEFINED
+            if name == "first" and type(value) is _LazyItems:
+                return next(value, _UNDEFINED)
             if type(value) not in (str, tuple, list, dict, range):
                 raise TypeError("Chat template expects an iterable data value")
             self.charge(1)
@@ -655,27 +717,15 @@ class _Render:
             )
             return sep.join(strings)
         if name == "map":
-            if "attribute" in kwargs:
-                attr, default = kwargs["attribute"], kwargs.get("default", _UNDEFINED)
-                return [
-                    self.accessor(item, attr, default) for item in self.items(value)
-                ]
-            return [
-                self.filter(args[0], item, args[1:], kwargs)
-                for item in self.items(value)
-            ]
+            return _LazyItems(self.map_filter(value, args, kwargs))
         if name in {"selectattr", "rejectattr", "select", "reject"}:
             if name.endswith("attr"):
                 attr, *args = args
             else:
                 attr = None
             test_name, *args = args or ["truthy"]
-            return [
-                item
-                for item in self.items(value)
-                if self.test(test_name, self.accessor(item, attr), *args, **kwargs)
-                != name.startswith("reject")
-            ]
+            return _LazyItems(self.selection_filter(value, attr, test_name, args, kwargs,
+                                                    reject=name.startswith("reject")))
         if name == "unique":
             attr = args[1] if len(args) > 1 else kwargs.get("attribute")
             case = args[0] if args else kwargs.get("case_sensitive", False)
@@ -736,7 +786,7 @@ class _Render:
             "string": (str,),
             "mapping": (dict,),
             "sequence": (str, list, tuple, dict, range),
-            "iterable": (str, list, tuple, dict, range),
+            "iterable": (str, list, tuple, dict, range, _LazyItems),
             "number": (int, bool, float),
             "integer": (int,),
             "float": (float,),
@@ -787,28 +837,33 @@ class _Render:
         else:
             raise ValueError("Unsupported chat template assignment")
 
+    def filter_loop(self, values, targets, condition, scopes):
+        for item in values:
+            self.charge()
+            frame = {}
+            # Lookahead may ask for the next predicate from inside the loop
+            # body. Predicates see the lexical scope outside that body.
+            saved, self.scopes = self.scopes, list(scopes)
+            try:
+                self.bind(targets, item, frame)
+                with self.scope(frame):
+                    chosen = self.eval(condition)
+            finally:
+                self.scopes = saved
+            if chosen:
+                yield item
+
     def for_(self, node):
         targets, iterable, condition, body, *alternate = node.children
         if node.value == "recursive":
             raise ValueError("Recursive chat template loops are unsupported")
         values = self.items(self.tuple_value(iterable.children))
-        if type(values) is dict:
-            values = list(values)
         if condition.children:
-            selected = []
-            for item in values:
-                self.charge()
-                frame = {}
-                self.bind(targets.children, item, frame)
-                with self.scope(frame):
-                    if self.eval(condition.children[0]):
-                        selected.append(item)
-            values = selected
+            values = _LazyItems(self.filter_loop(values, targets.children, condition.children[0], tuple(self.scopes)))
         loop = _Loop(values, 1)
         completed_iteration = False
-        for index, item in enumerate(values):
+        for item in loop:
             self.charge()
-            loop.index = index
             frame = {"loop": loop}
             self.bind(targets.children, item, frame)
             try:
@@ -905,4 +960,7 @@ def render(tree, data):
         context.run(tree.children)
     except (_Break, _Continue) as exc:
         raise ValueError("Chat template loop control used outside a loop") from exc
+    finally:
+        # Abandoned filter iterators can still refer to their render context.
+        context.scopes[0].clear()
     return context.output.decode()
