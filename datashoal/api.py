@@ -58,7 +58,11 @@ def _cached_split(repo, split, config, commit, token, force):
         return None
 
     groups = {}
-    pattern = pcre.compile(pcre.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(arrow|parquet|jsonl|json|csv|txt)(?:\.(gz|zst))?$")
+    # Older datasets push_to_hub releases append each shard's 16-hex fingerprint,
+    # as in train-00000-of-00002-0123456789abcdef.parquet; the HF sharded split
+    # pattern ({split}-NNNNN-of-NNNNN*) reads those shards as the same split.
+    pattern = pcre.compile(pcre.escape(split) + r"(?:-(\d+)-of-(\d+)(?:-[0-9a-f]{16})?)?"
+                           r"\.(arrow|parquet|jsonl|json|csv|txt)(?:\.(gz|zst))?$")
     for path, meta in entries:
         match = pattern.fullmatch(path.name)
         if not match or path.parent.as_posix() not in directories:
