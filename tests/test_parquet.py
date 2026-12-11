@@ -145,6 +145,42 @@ DUCKDB_PADDED_LEVELS = (
     "FQAZOAVuYW1lcwRsaXN0B2VsZW1lbnQVABYGFo4CFo4CJgg8GAFiGAFhFgIoAWIYAWEREQAZHBUAFQAVAgAAABaOAhYEJggW"
     "jgIAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGRwcAAAAyAAAAFBBUjE="
 )
+ARROW_REPLACEMENT = (
+    "/////3gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAEAAAAUAAAAEAAUAAgABgAHAAwA"
+    "AAAQABAAAAAAAAECEAAAABwAAAAEAAAAAAAAAAIAAABpZAAACAAMAAgABwAIAAAAAAAAAUAAAAD/////iAAAABQAAAAAAAAA"
+    "DAAWAAYABQAIAAwADAAAAAADBAAYAAAACAAAAAAAAAAAAAoAGAAMAAQACAAKAAAAPAAAABAAAAABAAAAAAAAAAAAAAACAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAAAAAABjAAAAAAAAAP////8AAAAA"
+)
+ARROW_AMBIGUOUS_STRING_PROJECTION = (
+    "/////9gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAMAAAB0AAAANAAAAAQAAACo////"
+    "AAABAhAAAAAUAAAABAAAAAAAAAABAAAAZAAAAJj///8AAAABQAAAANT///8AAAECEAAAABQAAAAEAAAAAAAAAAEAAABpAAAA"
+    "xP///wAAAAFAAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAECEAAAABwAAAAEAAAAAAAAAAIAAABpZAAACAAMAAgABwAIAAAA"
+    "AAAAAUAAAAD/////6AAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAAGAAAAAAAAAAAAAoAGAAMAAQACAAKAAAA"
+    "fAAAABAAAAABAAAAAAAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAA"
+    "CAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAgAAAAAAAAAAAAAAAMAAAABAAAAAAAAAAAAAAAAAAAA"
+    "AQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAqAAAAAAAAAAoAAAAAAAAAFAAAAAAAAAD/////AAAAAA=="
+)
+ARROW_SKIPPED_NULL = (
+    "/////6gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAIAAABEAAAABAAAANT///8AAAEB"
+    "EAAAABwAAAAEAAAAAAAAAAYAAAB1bnVzZWQAAAQABAAEAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAECEAAAABwAAAAEAAAA"
+    "AAAAAAIAAABpZAAACAAMAAgABwAIAAAAAAAAAUAAAAD/////mAAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAA"
+    "CAAAAAAAAAAAAAoAGAAMAAQACAAKAAAAPAAAABAAAAABAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "CAAAAAAAAAAAAAAAAgAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAAAAAAKgAAAAAAAAD/////AAAAAA=="
+)
+ARROW_LOGICAL_PREFIX = (
+    "/////zABAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAMAAADMAAAAjAAAAAQAAABQ////"
+    "AAABDBQAAAAYAAAABAAAAAEAAAAQAAAAAwAAAGlkcwB8////eP///wAAAQwUAAAAHAAAAAQAAAABAAAAFAAAAAQAAABpdGVt"
+    "AAAAAKj///+k////AAABAhAAAAAYAAAABAAAAAAAAAAEAAAAaXRlbQAAAACY////AAAAAUAAAADU////AAABBRAAAAAcAAAA"
+    "BAAAAAAAAAAEAAAAdGV4dAAAAAAEAAQABAAAABAAFAAIAAYABwAMAAAAEAAQAAAAAAABAhAAAAAcAAAABAAAAAAAAAACAAAA"
+    "aWQAAAgADAAIAAcACAAAAAAAAAFAAAAA/////1gBAAAUAAAAAAAAAAwAFgAGAAUACAAMAAwAAAAAAwQAGAAAAIAAAAAAAAAA"
+    "AAAKABgADAAEAAgACgAAAMwAAAAQAAAAAwAAAAAAAAAAAAAACwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAAAAAA"
+    "GAAAAAAAAAABAAAAAAAAACAAAAAAAAAAEAAAAAAAAAAwAAAAAAAAAA0AAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAA"
+    "EAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAUAAAAAAAAAAUAAAAAAAAAGgAAAAAAAAAAAAAAAAAAABoAAAAAAAAABgAAAAAAAAA"
+    "AAAAAAUAAAADAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAABAAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAA"
+    "AwAAAAAAAAAAAAAAAAAAACkAAAAAAAAAKgAAAAAAAAArAAAAAAAAAAMAAAAAAAAAAAAAAAQAAAANAAAADQAAAGhlYWR0YWls"
+    "LXRleHQAAAAAAAAAAgAAAAMAAAAEAAAAAAAAAAEAAAABAAAAAwAAAAMAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAMAAAAAAAAA"
+    "/////wAAAAA="
+)
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
@@ -318,6 +354,46 @@ class ParquetTests(unittest.TestCase):
             actual = ArrowIPC.sample([path], 1, rng=random.Random(1))
         self.assertEqual(actual, ROWS[:1])
         self.assertEqual(calls, [None, None, [0]])
+
+    def test_arrow_prefix_reads_only_required_offsets_and_payload(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW_LOGICAL_PREFIX))
+        rows = ArrowIPC.load(path).collect()
+        with patch.object(arrow, "_arrow_values", wraps=arrow._arrow_values) as decode:
+            self.assertEqual(ArrowIPC.load(path).take(1), [{"id": 41, "text": "head", "ids": [[1], []]}])
+        self.assertEqual([(len(args[0]), len(args[1])) for args, _ in decode.call_args_list], [(8, 4)])
+        self.assertEqual(ArrowIPC.load(path, columns=["text"]).take(2), [
+            {"text": row["text"]} for row in rows[:2]
+        ])
+        self.assertEqual(ArrowIPC.load(path, columns=[]).take(1), [{}])
+
+    def test_arrow_projection_skips_null_field_without_consuming_buffers(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW_SKIPPED_NULL))
+        self.assertEqual(ArrowIPC.load(path, columns=["id"]).collect(), [{"id": 42}])
+
+    def test_arrow_projection_requires_a_sequence_of_column_names(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW_AMBIGUOUS_STRING_PROJECTION))
+        with self.assertRaisesRegex(TypeError, "sequence of column names"):
+            ArrowIPC.load(path, columns="id").collect()
+        with self.assertRaisesRegex(TypeError, "sequence of column names"):
+            ArrowIPC.sample([path], 1, rng=random.Random(0), columns="id")
+
+    def test_arrow_sample_rejects_an_atomically_replaced_shard(self):
+        path = self.path.with_suffix(".arrow")
+        replacement = path.with_name("replacement.arrow")
+        path.write_bytes(base64.b64decode(ARROW_LOGICAL_PREFIX))
+        replacement.write_bytes(base64.b64decode(ARROW_REPLACEMENT))
+
+        class ReplacingRng(random.Random):
+            def sample(self, population, k, *, counts=None):
+                result = super().sample(population, k, counts=counts)
+                replacement.replace(path)
+                return result
+
+        with self.assertRaisesRegex(ValueError, "Arrow IPC shard changed"):
+            ArrowIPC.sample([path], 1, rng=ReplacingRng(0))
 
     def test_arrow_integer_buffer_validates_full_span_and_reads_logical_prefix(self):
         field = (2, "Q", [])

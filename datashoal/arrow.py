@@ -2,15 +2,19 @@
 
 """Read uncompressed Arrow IPC stream fixtures with text and token columns."""
 
+import os
 import struct
 from bisect import bisect_left
 from contextlib import closing
 from itertools import islice
+from operator import index
+from pathlib import Path
 
 from ._compact import exact
 from ._jit import accelerate
 from ._mapped import mapped_file
 from .dataset import Dataset
+from .hub import _file_identity
 
 
 class _Table:
@@ -79,7 +83,7 @@ def _field(table, decode, depth=0):
         fmt = {0: "e", 1: "f", 2: "d"}.get(precision)
         if fmt is None:
             raise ValueError("Invalid Arrow floating-point precision")
-    elif kind not in (4, 5, 12, 19, 20, 21) and (decode or kind not in (6, 13)):
+    elif kind not in (4, 5, 12, 19, 20, 21) and (decode or kind not in (1, 6, 13)):
         raise ValueError(f"Unsupported Arrow IPC fixture field type {kind}")
     children = table.children(5)
     if kind in (12, 21):
@@ -129,7 +133,7 @@ def _arrow_values(offsets, payload, width, text, validity=None):
 _arrow_values = accelerate(_arrow_values, "arrow_values")
 
 
-def _array(field, nodes, buffers, body_length, read_body, decode):
+def _array(field, nodes, buffers, body_length, read_body, decode, *, row_limit=None):
     kind, fmt, children = field
     node = next(nodes, None)
     if node is None:
@@ -137,6 +141,11 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
     count, nulls = node
     if not 0 <= nulls <= count <= (1 << 26):
         raise ValueError("Invalid Arrow field length")
+    if kind == 1:
+        if nulls != count:
+            raise ValueError("Invalid Arrow null field length")
+        return None, count
+    used = count if row_limit is None else min(count, row_limit)
 
     def buffer_span():
         span = next(buffers, None)
@@ -158,16 +167,16 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
             if child_count != count:
                 raise ValueError("Arrow struct child length mismatch")
         return None, count
-    validity = read_body(*valid) if decode and nulls else None
+    validity = read_body(valid[0], (used + 7) // 8) if decode and nulls else None
     data = buffer_span()
     values = None
     if kind == 2:
         fmt = "<" + fmt
-        size = struct.calcsize(fmt) * count
-        if data[1] < size:
+        width = struct.calcsize(fmt)
+        if data[1] < width * count:
             raise ValueError("Invalid Arrow integer buffer")
         if decode:
-            values = [v for (v,) in struct.iter_unpack(fmt, read_body(data[0], size))]
+            values = [v for (v,) in struct.iter_unpack(fmt, read_body(data[0], width * used))]
     elif kind == 3:
         if data[1] < struct.calcsize("<" + fmt) * count:
             raise ValueError("Invalid Arrow floating-point buffer")
@@ -176,35 +185,48 @@ def _array(field, nodes, buffers, body_length, read_body, decode):
             raise ValueError("Invalid Arrow boolean buffer")
     else:
         width = 8 if kind in (19, 20, 21) else 4
-        size = width * (count + 1)
-        if data[1] < size:
+        if data[1] < width * (count + 1):
             raise ValueError("Invalid Arrow offset buffer")
+        if decode:
+            offsets = read_body(data[0], width * (used + 1))
+        if decode and used < count:
+            last = struct.unpack_from("<q" if width == 8 else "<i", offsets, used * width)[0]
+            if last < 0:
+                raise ValueError("Invalid Arrow offsets")
+        else:
+            last = None
         if kind in (12, 21):
             (child,) = children
-            offsets = read_body(data[0], size) if decode else None
-            payload, limit = _array(child, nodes, buffers, body_length, read_body, decode)
+            payload, limit = _array(child, nodes, buffers, body_length, read_body, decode, row_limit=last)
             if decode:
                 values = [payload[a:b] for a, b in _offset_pairs(offsets, width, limit)]
         else:
-            payload = buffer_span()
+            offset, length = buffer_span()
             if decode:
-                values = _arrow_values(
-                    read_body(data[0], size), read_body(*payload), width, kind in (5, 20), validity
-                )
+                if last is not None and last > length:
+                    raise ValueError("Invalid Arrow offsets")
+                payload = read_body(offset, length if last is None else last)
+                values = _arrow_values(offsets, payload, width, kind in (5, 20), validity)
                 return values, count
     if validity is not None:
-        for i in range(count):
+        for i in range(used):
             if not validity[i // 8] & (1 << (i % 8)):
                 values[i] = None
     return values, count
 
 
-def _batches(path, columns, *, wanted=None):
+def _batches(path, columns, *, wanted=None, row_limit=None, expected_identity=None, record_identity=None):
     start = 0
     fields = None
     with mapped_file(path) as stream:
+        if expected_identity is not None or record_identity is not None:
+            identity = _file_identity(os.fstat(stream.fileno()))
+            if expected_identity is not None and identity != expected_identity:
+                raise ValueError(f"Arrow IPC shard changed during sampling: {path}")
+            if record_identity is not None:
+                record_identity(identity)
         end = stream.source.size
-        while prefix := stream.read(4):
+        while (row_limit is None or row_limit > 0) and (prefix := stream.read(4)):
             size = int.from_bytes(exact(stream, 4) if prefix == b"\xff" * 4 else prefix, "little")
             if len(prefix) != 4 or size > 16 << 20:
                 raise ValueError("Invalid Arrow stream frame")
@@ -240,14 +262,19 @@ def _batches(path, columns, *, wanted=None):
                 count = header.scalar(0, "q")
                 if not 0 <= count <= (1 << 26):
                     raise ValueError("Invalid Arrow batch row count")
+                used = count
+                if row_limit is not None:
+                    used = min(count, row_limit)
+                    row_limit -= used
                 first = bisect_left(wanted, start) if wanted is not None else None
                 start += count
                 if columns == () or (first is not None and (first == len(wanted) or wanted[first] >= start)):
                     stream.seek(length, 1)
-                    yield count, {}
+                    yield used, {}
                     continue
                 body_start = stream.tell()
-                if read_all:
+                full_body = read_all and used == count
+                if full_body:
                     body = memoryview(exact(stream, length))
 
                     def read_body(offset, size):
@@ -261,34 +288,56 @@ def _batches(path, columns, *, wanted=None):
                 buffers = struct.iter_unpack("<qq", header.vector(2, 16))
                 selected = {}
                 for name, decode, field in fields:
-                    values, n = _array(field, nodes, buffers, length, read_body, decode)
+                    values, n = _array(
+                        field, nodes, buffers, length, read_body, decode, row_limit=used
+                    )
                     if n != count:
                         raise ValueError("Arrow record batch length mismatch")
                     if decode:
                         selected[name] = values
                 if next(nodes, None) is not None or next(buffers, None) is not None:
                     raise ValueError("Unexpected Arrow field nodes or buffers")
-                if read_all:
+                if full_body:
                     del body
                 else:
                     stream.seek(body_start + length)
-                yield count, selected
+                yield used, selected
             else:
                 raise ValueError("Expected an uncompressed Arrow IPC schema or record batch")
         if fields is None:
             raise ValueError("Missing Arrow IPC schema")
 
 
-def _load(path, *, columns=None):
-    """Read text, binary, integer and list columns from a saved HF stream."""
-    selected = None if columns is None else tuple(columns)
+def _projection(columns):
+    if isinstance(columns, str):
+        raise TypeError("columns must be a sequence of column names")
+    return None if columns is None else tuple(columns)
 
-    def rows():
-        for count, batch in _batches(path, selected):
+
+class _ArrowDataset(Dataset):
+    def __init__(self, path, columns):
+        super().__init__(self._stream)
+        self._path = path
+        self._columns = columns
+
+    def _stream(self, row_limit=None):
+        for count, batch in _batches(self._path, self._columns, row_limit=row_limit):
             for i in range(count):
                 yield {k: v[i] for k, v in batch.items()}
 
-    return Dataset(rows)
+    def take(self, count):
+        if count < 0:
+            raise ValueError("count must be nonnegative")
+        if count == 0:
+            return []
+        count = index(count)
+        with closing(self._stream(row_limit=count)) as rows:
+            return list(islice(rows, count))
+
+
+def _load(path, *, columns=None):
+    """Read text, binary, integer and list columns from a saved HF stream."""
+    return _ArrowDataset(path, _projection(columns))
 
 
 def _sample(paths, count, *, rng, columns=None):
@@ -297,19 +346,24 @@ def _sample(paths, count, *, rng, columns=None):
         raise ValueError("count must be nonnegative")
     if count == 0:
         return []
-    columns = None if columns is None else tuple(columns)
-    files = [(p, sum(n for n, _ in _batches(p, ()))) for p in paths]
-    total = sum(n for _, n in files)
+    columns = _projection(columns)
+    files = []
+    for path in paths:
+        path = Path(path).absolute()
+        identity = []
+        length = sum(n for n, _ in _batches(path, (), record_identity=identity.append))
+        files.append((path, length, identity[0]))
+    total = sum(n for _, n, _ in files)
     order = rng.sample(range(total), min(count, total))
     wanted = sorted(order)
     found = {}
     offset = 0
-    for path, length in files:
+    for path, length, identity in files:
         selected = wanted[bisect_left(wanted, offset) : bisect_left(wanted, offset + length)]
         if selected:
             local = [i - offset for i in selected]
             start = first = 0
-            with closing(_batches(path, columns, wanted=local)) as batches:
+            with closing(_batches(path, columns, wanted=local, expected_identity=identity)) as batches:
                 for n, batch in batches:
                     end = start + n
                     stop = bisect_left(local, end, lo=first)
