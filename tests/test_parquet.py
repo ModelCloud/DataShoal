@@ -203,6 +203,14 @@ FASTPARQUET_PADDED_DICTIONARY = (
     "MjYuMTEuMCJ9LCAiaW5kZXhfY29sdW1ucyI6IFtdLCAicGFuZGFzX3ZlcnNpb24iOiAiMy4xLjIiLCAicGFydGl0aW9uX2Nv"
     "bHVtbnMiOiBbXX0AGC5mYXN0cGFycXVldC1weXRob24gdmVyc2lvbiAyMDI2LjExLjAgKGJ1aWxkIDApAHkCAABQQVIx"
 )
+# PyArrow 26 write_table(store_schema=False) of an empty {flag: bool, text: string}
+# table. The BOOLEAN chunk has no dictionary and no pages: data_page_offset is 0
+# and total_compressed_size is 0. The string chunk keeps an empty dictionary page.
+PYARROW_EMPTY_CHUNK = (
+    "UEFSMRUEFQAVAkwVABUAEgAAABUEGTw1ABgGc2NoZW1hFQQAFQAlAhgEZmxhZwAVDCUCGAR0ZXh0JQBMHAAAABYAGRwZLCYA"
+    "HBUAGRUGGRgEZmxhZxUCFgAWABYAJgBJDAAAJgAcFQwZJQAGGRgEdGV4dBUCFgAWHBYeJgAmCCkcFQQVABUCAAAAFhwWACYA"
+    "Fh4AKCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDI2LjAuMRksHAAAHAAAAKsAAABQQVIx"
+)
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
@@ -231,6 +239,32 @@ class ParquetTests(unittest.TestCase):
             load([self.path], type="model")
         with self.assertRaises(FileNotFoundError):
             Parquet.load(folder, file="missing.parquet")
+
+    def test_pyarrow_empty_column_chunk_without_pages(self):
+        self.path.write_bytes(base64.b64decode(PYARROW_EMPTY_CHUNK))
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(Parquet.load(self.path).collect(), [])
+                self.assertEqual(list(Parquet.load(self.path)), [])
+                self.assertEqual(list(Parquet.load(self.path, columns=["flag"])), [])
+                self.assertEqual(list(Parquet.load(self.path).batches(2)), [])
+                self.assertEqual(Parquet.load(self.path).take(1), [])
+
+    def test_pageless_column_chunk_must_be_empty(self):
+        # Only a chunk without values may omit its pages; a declared value
+        # count or byte extent still needs a valid data page offset.
+        for values, size in ((1, 0), (0, 1)):
+            # Rewrite the flag chunk's zigzag num_values (field 5) and
+            # total_compressed_size (field 7) in place; offset 9 stays zero.
+            original = b"flag\x15\x02\x16\x00\x16\x00\x16\x00\x26\x00"
+            changed = b"flag\x15\x02\x16%c\x16\x00\x16%c\x26\x00" % (values * 2, size * 2)
+            data = base64.b64decode(PYARROW_EMPTY_CHUNK)
+            self.assertEqual(data.count(original), 1)
+            self.path.write_bytes(data.replace(original, changed))
+            for backend in (_jit.native(), None):
+                with self.subTest(values=values, size=size, native=backend is not None), \
+                        patch.object(_jit, "_module", backend), self.assertRaises(ValueError):
+                    Parquet.load(self.path).collect()
 
     def test_duckdb_parquet_padded_levels(self):
         self.path.write_bytes(base64.b64decode(DUCKDB_PADDED_LEVELS))

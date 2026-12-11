@@ -214,6 +214,9 @@ class _HeaderReader:
 def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     maxdef = sum(n.repetition != 0 for n in path)
     maxrep = sum(n.repetition == 2 for n in path)
+    if not meta[5] and not meta[7] and 11 not in meta:
+        # PyArrow writes a chunk without values and pages at offset 0.
+        return
     pos = meta.get(11, meta[9])
     end = pos + meta[7]
     if pos < 4 or not pos <= end <= footer:
