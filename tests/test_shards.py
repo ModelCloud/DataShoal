@@ -81,6 +81,20 @@ class ShardTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"rows\.json:5: Expecting value"):
                     next(rows)
 
+    def test_csv_rejects_unfinished_quotes_after_a_valid_multiline_record(self):
+        path = self.root / "rows.csv"
+        path.write_bytes(b'text\r\n"one\r\ntwo"\r\n\r\n"unfinished\r\nlast')
+        dataset = load(path, type="dataset")
+        self.assertEqual(dataset.take(1), [{"text": "one\r\ntwo"}])
+        with self.assertRaisesRegex(ValueError, r"rows\.csv:6: unexpected end of data"):
+            dataset.collect()
+
+    def test_csv_rejects_unfinished_quotes_in_header(self):
+        path = self.root / "rows.csv.gz"
+        path.write_bytes(gzip.compress(b'"unfinished\nheader'))
+        with self.assertRaisesRegex(ValueError, r"rows\.csv\.gz:2: unexpected end of data"):
+            load(path, type="dataset").collect()
+
     def test_ordered_files_and_percentage_prefix(self):
         one = self.root / "b.json.gz"
         two = self.root / "a.jsonl"
