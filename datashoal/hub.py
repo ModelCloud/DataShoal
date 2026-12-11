@@ -16,11 +16,13 @@ from urllib.request import Request, urlopen
 
 import pcre
 
+from ._file_lock import file_lock
 from .dataset import Dataset
 
 _HUB = "https://huggingface.co"
 _VIEWER = "https://datasets-server.huggingface.co"
 _SHA = pcre.compile(r"[0-9a-f]{40}")
+_ANY_REF = object()
 
 
 def _home():
@@ -140,9 +142,23 @@ def _info(repo, revision, token, blobs=False, kind="dataset"):
     return info
 
 
-def _save_ref(root, revision, commit):
-    if revision != commit:
-        _write(root / "refs" / revision, commit.encode("ascii"))
+def _ref_contents(root, revision):
+    try:
+        return (root / "refs" / _relative(revision)).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _save_ref(root, revision, commit, *, previous=_ANY_REF):
+    if revision == commit:
+        return
+    locks = root / ".datashoal-ref-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(revision.encode()).hexdigest()
+    with file_lock(locks / key):
+        # Another refresh may finish while the original request is in flight.
+        if previous is _ANY_REF or _ref_contents(root, revision) == previous:
+            _write(root / "refs" / revision, commit.encode("ascii"))
 
 
 def _blob_checksum(size, lfs):
@@ -357,27 +373,44 @@ def _splits(repo, config, commit, token, offline):
     return [entry["split"] for entry in response["splits"]]
 
 
-def _split_rows(repo, config, split, commit, token, offline, *, force=False, refresh_revision=None):
+def _split_rows(repo, config, split, commit, token, offline, *, force=False,
+                refresh_revision=None, previous_ref=None):
     publish = refresh_revision is not None and refresh_revision != commit
     if publish:
         ref_root = _repo_dir(repo)
         ref_lock = Lock()
 
-    def rows():
+    def promote_ref():
         nonlocal publish
+        if refresh_revision is not None and refresh_revision != commit:
+            with ref_lock:
+                if publish:
+                    _save_ref(ref_root, refresh_revision, commit, previous=previous_ref)
+                    publish = False
+
+    def rows():
         offset = 0
+        total = None
         while True:
             params = dict(config=config, split=split, offset=offset, length=100)
-            page = _viewer(repo, "rows", params, commit, token, offline, lambda p: _validate_page(p, offset), force=force)
-            for item in page["rows"]:
-                yield item["row"]
-            offset += len(page["rows"])
-            if offset == page["num_rows_total"]:
-                if refresh_revision is not None and refresh_revision != commit:
-                    with ref_lock:
-                        if publish:
-                            _save_ref(ref_root, refresh_revision, commit)
-                            publish = False
+
+            def validate(page):
+                _validate_page(page, offset)
+                if total is not None and page["num_rows_total"] != total:
+                    raise ValueError("Dataset Viewer row count changed across pages")
+
+            page = _viewer(repo, "rows", params, commit, token, offline, validate, force=force)
+            total = page["num_rows_total"]
+            items = page["rows"]
+            offset += len(items)
+            if offset == total:
+                for item in items[:-1]:
+                    yield item["row"]
+                promote_ref()
+                if items:
+                    yield items[-1]["row"]
                 return
+            for item in items:
+                yield item["row"]
 
     return Dataset(rows)
