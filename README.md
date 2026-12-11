@@ -21,7 +21,7 @@ DataShoal supports free-threaded CPython. Independent readers and renders can ru
 
 ## Install
 
-DataShoal needs Python 3.11 or newer. **We recommend installing and running DataShoal with CPython, matching development headers, and a C11 compiler on PATH.** DataShoal builds and caches its bundled C11 extension on first use of an accelerated feature. Compilation can substantially speed up data processing and template rendering. If CPython, its headers, or a working compiler is unavailable, DataShoal automatically uses slower Python implementations and logs the reason once per process.
+DataShoal requires CPython 3.11 or newer, including free-threaded builds. Install matching development headers and a C11 compiler to enable native acceleration. DataShoal builds and caches its extension on first use of an accelerated feature. If compilation or loading fails, DataShoal uses its Python implementations and logs the reason once per process.
 
 With pip from PyPI:
 

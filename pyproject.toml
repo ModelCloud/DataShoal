@@ -12,3 +12,4 @@ description = "Low-level data ingestion and processing for LLM modeling and quan
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["logbar>=0.4.16", "pypcre>=0.7.0"]
+classifiers = ["Programming Language :: Python :: Implementation :: CPython"]
