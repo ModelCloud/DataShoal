@@ -3,8 +3,13 @@
 """Thrift compact protocol used by Parquet footers and page headers."""
 
 import struct
+import sys
 
 BOOL, BYTE, I16, I32, I64, DOUBLE, BINARY, LIST, SET, MAP, STRUCT = 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+
+# Match the budgets in native/compact.h.
+MAX_METADATA_ITEMS = 1 << 20
+_MAX_LIST_ITEMS = 1_000_000
 
 
 def exact(stream, n):
@@ -60,7 +65,7 @@ def _value(stream, kind, depth, budget):
         if count == 15:
             count = uint(stream)
         budget[0] -= count
-        if budget[0] < 0 or count > 1000000:
+        if budget[0] < 0 or count > _MAX_LIST_ITEMS:
             raise ValueError("Oversized Parquet metadata list")
         if head & 15 in (1, 2):
             values = exact(stream, count)
@@ -75,7 +80,7 @@ def _value(stream, kind, depth, budget):
 
 def fields(stream, depth=0, budget=None):
     if budget is None:
-        budget = [1 << 20]
+        budget = [MAX_METADATA_ITEMS]
     out = {}
     last = 0
     while head := exact(stream, 1)[0]:
@@ -92,23 +97,56 @@ def fields(stream, depth=0, budget=None):
     return out
 
 
-def _encode(kind, value):
-    if kind in (I16, I32, I64):
-        return varint(value * 2 if value >= 0 else -value * 2 - 1)
-    if kind == BINARY:
-        return varint(len(value)) + value
+def remaining_items(entries, budget):
+    """Charge compact struct fields and list members as the readers do."""
+    budget -= len(entries)
+    if budget < 0:
+        raise ValueError("Oversized compact metadata")
+    for _, kind, value in entries:
+        budget = _remaining_value_items(kind, value, budget)
+    return budget
+
+
+def _remaining_value_items(kind, value, budget):
     if kind == STRUCT:
-        return encode(value)
+        return remaining_items(value, budget)
     if kind == LIST:
         item, values = value
+        count = len(values)
+        budget -= count
+        if budget < 0 or count > _MAX_LIST_ITEMS:
+            raise ValueError("Oversized compact metadata")
+        if item in (STRUCT, LIST):
+            for entry in values:
+                budget = _remaining_value_items(item, entry, budget)
+    return budget
+
+
+def _encode_value(kind, value, out, max_bytes):
+    if kind in (I16, I32, I64):
+        out.extend(varint(value * 2 if value >= 0 else -value * 2 - 1))
+    elif kind == BINARY:
+        out.extend(varint(len(value)))
+        if len(value) > max_bytes - len(out):
+            raise ValueError("Oversized compact metadata bytes")
+        out.extend(value)
+    elif kind == STRUCT:
+        _encode_fields(value, out, max_bytes)
+    elif kind == LIST:
+        item, values = value
         n = len(values)
-        head = bytes([min(n, 15) * 16 + item])
-        return head + (varint(n) if n >= 15 else b"") + b"".join(_encode(item, v) for v in values)
-    raise ValueError(f"Unsupported compact type {kind}")
+        out.append(min(n, 15) * 16 + item)
+        if n >= 15:
+            out.extend(varint(n))
+        for entry in values:
+            _encode_value(item, entry, out, max_bytes)
+    else:
+        raise ValueError(f"Unsupported compact type {kind}")
+    if len(out) > max_bytes:
+        raise ValueError("Oversized compact metadata bytes")
 
 
-def encode(entries):
-    out = bytearray()
+def _encode_fields(entries, out, max_bytes):
     previous = 0
     for number, kind, value in entries:
         delta = number - previous
@@ -116,8 +154,15 @@ def encode(entries):
             out.append(delta * 16 + kind)
         else:
             out.append(kind)
-            out.extend(_encode(I16, number))
-        out.extend(_encode(kind, value))
+            _encode_value(I16, number, out, max_bytes)
+        _encode_value(kind, value, out, max_bytes)
         previous = number
     out.append(0)
+    if len(out) > max_bytes:
+        raise ValueError("Oversized compact metadata bytes")
+
+
+def encode(entries, *, max_bytes=sys.maxsize):
+    out = bytearray()
+    _encode_fields(entries, out, max_bytes)
     return bytes(out)
