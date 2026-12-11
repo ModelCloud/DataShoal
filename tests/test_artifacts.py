@@ -121,7 +121,7 @@ class ArtifactTests(unittest.TestCase):
             commits.append(list(map(json.loads, body)))
             return io.BytesIO(b'{"commitOid":"published"}')
 
-        def store(reader, session):
+        def store(reader, session, *, recent):
             self.assertEqual(reader.read(), blob.encode())
             return "digest", len(blob)
 
@@ -146,6 +146,40 @@ class ArtifactTests(unittest.TestCase):
         })
         self.assertEqual(ops[2]["key"], "file")
         self.assertEqual(ops[2]["value"]["content"], "")
+
+    def test_directory_upload_reuses_xorbs_between_files(self):
+        source = self.home / "upload"
+        source.mkdir()
+        payload = b"ordinary checkpoint data" * 1024
+        for name in ("a.bin", "b.bin"):
+            (source / name).write_bytes(payload)
+        requests, commits = [], []
+
+        def request(url, *, token, body, headers):
+            if "/preupload/" in url:
+                return io.BytesIO(json.dumps({"files": [
+                    {"path": entry["path"], "uploadMode": "lfs"}
+                    for entry in json.loads(body)["files"]
+                ]}).encode())
+            commits.append(list(map(json.loads, body)))
+            return io.BytesIO(b'{"commitOid":"published"}')
+
+        def cas(url, *, body, headers):
+            requests.append(url)
+            return io.BytesIO(b'{"type":"result"}\n' if url == "/v2/shards" else b"")
+
+        with (
+            patch("datashoal.hub._info", return_value={"sha": "a" * 40}),
+            patch("datashoal.xet._request", side_effect=request),
+            patch("datashoal.xet._Session.request", side_effect=cas),
+        ):
+            for _ in range(2):
+                requests.clear()
+                self.assertEqual(upload(source, "org/demo", type="model", token="write"), "published")
+                self.assertEqual(sum(url.startswith("/v1/xorbs/") for url in requests), 1)
+                self.assertEqual(requests.count("/v2/shards"), 2)
+        for operations in commits:
+            self.assertEqual([op["value"]["path"] for op in operations[1:]], ["a.bin", "b.bin"])
 
     def test_upload_skips_xet_only_when_local_and_parent_content_match(self):
         source = self.home / "upload"
@@ -187,7 +221,7 @@ class ArtifactTests(unittest.TestCase):
             committed.append(list(map(json.loads, body)))
             return io.BytesIO(b'{"commitOid":"published"}')
 
-        def store(reader, session):
+        def store(reader, session, *, recent):
             uploaded.append(reader.read())
             return oid(uploaded[-1]), len(uploaded[-1])
 

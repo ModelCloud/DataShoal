@@ -140,10 +140,11 @@ def _send_shard(session, file_info, indexes):
             raise ValueError("Xet shard registration ended without confirmation")
 
 
-def store(reader, session):
+def store(reader, session, *, recent=None):
     sha256 = hashlib.sha256()
     root = _FileRoot()
-    recent = OrderedDict()
+    if recent is None:
+        recent = OrderedDict()
     terms, checks, indexes = [], [], []
     index_size = 0
     packed = bytearray()
