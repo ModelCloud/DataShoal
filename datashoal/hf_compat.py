@@ -52,7 +52,7 @@ def _map_results(rows, function, batched, batch_size, kwargs):
 
 def _map_rows(results, batched, removed, columns=None):
     for inputs, output in results:
-        if output is None:
+        if output is None and columns is not None:
             raise TypeError("Map callbacks must return a mapping or None consistently")
         merged = {**{key: value for key, value in inputs.items() if key not in removed}, **output}
         if batched:
@@ -135,9 +135,9 @@ class Dataset(Sequence):
                 if output is not None:
                     raise TypeError("Map callbacks must return a mapping or None consistently")
             return self
-        columns = {} if batched else None
+        columns = {}
         mapped = Dataset(_map_rows(chain((first,), results), batched, removed, columns))
-        if not mapped and columns is not None:
+        if batched and not mapped:
             mapped._names = list(columns)
         return mapped
 
