@@ -8,11 +8,15 @@ permissions:
 jobs:
   gil-disabled:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.14t', '3.15t']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14t'
+          python-version: ${{ matrix.python }}
       - run: python -m pip install .
       - run: python -X gil=0 -c "import sys; from datashoal._jit import native; assert native() is not None and not sys._is_gil_enabled()"
       - run: python -X gil=0 tests/run_free_threaded.py
@@ -41,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ['3.11', '3.12', '3.13', '3.14']
+        python: ['3.11', '3.12', '3.13', '3.14', '3.15']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v5

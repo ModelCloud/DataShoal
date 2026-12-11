@@ -67,7 +67,9 @@ class MappedTests(unittest.TestCase):
         with small_windows() as regions, _mapped.mapped_file(path) as reader:
             self.assertEqual(reader.read(1), b"h")
             self.assertEqual(len(regions[0]), 5)
-            with self.assertRaises(OSError):
+            # A descriptor-free mapping cannot report its file size: CPython 3.13
+            # and 3.14 raise OSError (EBADF), and 3.15 raises ValueError.
+            with self.assertRaises((OSError, ValueError)):
                 regions[0].size()
 
     def test_readinto_validates_and_fills_typed_destination(self):
