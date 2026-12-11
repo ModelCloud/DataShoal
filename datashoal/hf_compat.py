@@ -4,11 +4,12 @@
 
 import json
 import random
-import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from itertools import islice
 from pathlib import Path
+
+import pcre
 
 from . import hub
 from .dataset import Dataset as RowStream
@@ -177,7 +178,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
     formats = {"arrow": {".arrow"}, "parquet": {".parquet"}, "json": {".json", ".jsonl"}, "csv": {".csv"}, "text": {".txt"}}
     for extension in readers:
         formats.setdefault(extension.lstrip("."), set()).add(extension)
-    prefix = re.fullmatch(r"([^\[\]]+)\[:(\d+)(%?)\]", split or "")
+    prefix = pcre.fullmatch(r"([^\[\]]+)\[:(\d+)(%?)\]", split or "")
     selected = prefix[1] if prefix else split
     root = Path(path).expanduser().absolute()
     if root.is_dir() and data_files is None:

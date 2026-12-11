@@ -2,8 +2,9 @@
 
 """Bounded syntax analysis for checkpoint chat templates."""
 
-import re
 from typing import NamedTuple
+
+import pcre
 
 from ._jit import accelerate
 
@@ -11,16 +12,16 @@ _MAX_SOURCE = 1 << 20
 _MAX_SEGMENTS = 32768
 _MAX_TOKENS = 65536
 _MAX_DEPTH = 64
-_OPEN = re.compile(rb"\{([{%#])")
+_OPEN = pcre.compile(rb"\{([{%#])")
 _CLOSE = {ord("{"): b"}}", ord("%"): b"%}", ord("#"): b"#}"}
 _BRACKETS = {ord("("): ord(")"), ord("["): ord("]"), ord("{"): ord("}")}
-_TOKEN = re.compile(
+_TOKEN = pcre.compile(
     r"""\s+|(?P<string>'(?:[^'\\]|\\[\s\S])*'|"(?:[^"\\]|\\[\s\S])*")"""
     r"|(?P<number>0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+"
     r"|\d[\d_]*(?:\.(?!\.)\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)"
     r"|(?P<name>[^\W\d]\w*)|(?P<op>==|!=|<=|>=|\*\*|//|[()\[\]{},.:%+*/~|=<>-])"
 )
-_VALID_NUMBER = re.compile(
+_VALID_NUMBER = pcre.compile(
     r"0[xX](?:_?[\da-fA-F])+|0[bB](?:_?[01])+|0[oO](?:_?[0-7])+"
     r"|\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?"
 )
@@ -113,7 +114,7 @@ def _tokens(source):
 
 
 class _Tag:
-    __slots__ = ("tokens", "pos", "parser", "depth")
+    __slots__ = ("depth", "parser", "pos", "tokens")
 
     def __init__(self, source, parser):
         self.tokens = []
@@ -166,6 +167,7 @@ class _Tag:
 
     def _expression(self, floor, conditional):
         node = self.primary()
+        comparisons = []
         while True:
             op = self.peek()
             if op == "not" and self.peek(1) == "in":
@@ -173,10 +175,18 @@ class _Tag:
             precedence = _PRECEDENCE.get(op, -1)
             if precedence < floor:
                 break
+            if comparisons and op not in _COMPARISONS:
+                node = ChatNode("comparisons", children=(node, *comparisons))
+                comparisons.clear()
             self.pos += 2 if op == "not in" else 1
             right = self.expression(precedence + 1, conditional=False)
             kind = "compare" if op in _COMPARISONS else "binary"
-            node = ChatNode(kind, op, (node, right))
+            if self.parser.rendering and kind == "compare":
+                comparisons.append(ChatNode("compare", op, (right,)))
+            else:
+                node = ChatNode(kind, op, (node, right))
+        if comparisons:
+            node = ChatNode("comparisons", children=(node, *comparisons))
         if floor == 0 and conditional and self.eat("if"):
             check = self.expression(conditional=False)
             alternate = (self.expression(),) if self.eat("else") else ()
@@ -231,6 +241,8 @@ class _Tag:
                 if self.peek() != ":":
                     items.append(self.expression())
                 if self.eat(":"):
+                    if self.parser.rendering and not items:
+                        items.append(ChatNode("constant", "none"))
                     items.extend(self.slice_tail())
                     key = ChatNode("slice", children=tuple(items))
                 else:
@@ -341,6 +353,8 @@ class _Tag:
         items = []
         if self.peek() not in (":", "]"):
             items.append(self.expression())
+        elif self.parser.rendering:
+            items.append(ChatNode("constant", "none"))
         if self.eat(":") and self.peek() != "]":
             items.append(self.expression())
         return items
@@ -371,12 +385,13 @@ class _Tag:
 
 
 class _Parser:
-    __slots__ = ("segments", "current", "tokens", "depth")
+    __slots__ = ("current", "depth", "rendering", "segments", "tokens")
 
-    def __init__(self, segments):
+    def __init__(self, segments, rendering=False):
         self.segments = iter(segments)
         self.current = next(self.segments, None)
         self.tokens = self.depth = 0
+        self.rendering = rendering
 
     def take(self):
         current = self.current
@@ -398,7 +413,10 @@ class _Parser:
                     continue
                 tag = _Tag(text, self)
                 if kind == ord("{"):
-                    result.append(ChatNode("output", children=tag.expressions()))
+                    expressions = tag.expressions()
+                    if self.rendering and (len(expressions) > 1 or text.rstrip().endswith(",")):
+                        expressions = (ChatNode("collection", "(", expressions),)
+                    result.append(ChatNode("output", children=expressions))
                     tag.done()
                     continue
                 keyword = tag.name()
@@ -437,11 +455,18 @@ class _Parser:
             tag.expect("in")
             iterable = tag.expressions(conditional=False)
             condition = (tag.expression(conditional=False),) if tag.eat("if") else ()
-            tag.eat("recursive")
+            recursive = tag.eat("recursive")
             tag.done()
             body, end, tag = self.block(("else", "endfor"))
             tag.done()
             alternate = (self.closed("endfor"),) if end == "else" else ()
+            if self.rendering:
+                return ChatNode("for", "recursive" if recursive else None, (
+                    ChatNode("targets", children=targets),
+                    ChatNode("iterable", children=iterable),
+                    ChatNode("condition", children=condition),
+                    ChatNode("body", children=body), *alternate,
+                ))
             return ChatNode("for", children=(*targets, *iterable, *condition,
                                               ChatNode("body", children=body), *alternate))
         if name in ("include", "extends", "import", "from"):
@@ -470,8 +495,12 @@ class _Parser:
             if tag.eat("="):
                 values = tag.expressions()
                 tag.done()
+                if self.rendering:
+                    return ChatNode("set", children=(ChatNode("targets", children=targets), *values))
                 return ChatNode("set", children=(*targets, *values))
             tag.done()
+            if self.rendering:
+                return ChatNode("set", children=(ChatNode("targets", children=targets), self.closed("endset")))
             return ChatNode("set", children=(*targets, self.closed("endset")))
         if name == "macro":
             identifier = tag.name()
@@ -491,7 +520,10 @@ class _Parser:
             while True:
                 name = tag.dotted_name()
                 args = tag.arguments() if tag.eat("(") else ()
-                children = (ChatNode("filter", name, (*children, *args)),)
+                if self.rendering:
+                    children += (ChatNode("filter", name, args),)
+                else:
+                    children = (ChatNode("filter", name, (*children, *args)),)
                 if not tag.eat("|"):
                     break
             tag.done()
@@ -515,30 +547,46 @@ class _Parser:
         raise ValueError("Unsupported chat template statement")
 
 
-def _source_segments(source):
+def _source_segments(source, rendering=False):
     if type(source) is not str:
         raise TypeError("Chat template source must be a str")
     if len(source) > _MAX_SOURCE or len(source.encode()) > _MAX_SOURCE:
         raise ValueError("Chat template source exceeds 1 MiB")
     wire = source.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").encode()
     spans = _segments(wire)
-    strip_next = False
+    strip_next = ""
     for index, (kind, start, end) in enumerate(spans):
         text = wire[start:end].decode()
         if kind == 0:
-            if strip_next:
+            if strip_next == "-":
                 text = text.lstrip()
+            elif strip_next == "\n":
+                text = text.removeprefix("\n")
             if index + 1 < len(spans):
-                _, next_start, _ = spans[index + 1]
-                if wire[next_start:next_start + 1] == b"-":
+                next_kind, next_start, _ = spans[index + 1]
+                prefix = wire[next_start:next_start + 1]
+                if prefix == b"-":
                     text = text.rstrip()
+                elif rendering and prefix != b"+" and next_kind != ord("{"):
+                    line = text.rsplit("\n", 1)[-1]
+                    original = wire[start:end]
+                    if not line.strip(" \t") and (start == 0 or b"\n" in original):
+                        text = text[:len(text) - len(line)]
+            strip_next = ""
         else:
             if text.startswith(("-", "+")):
                 text = text[1:]
-            strip_next = text.endswith("-")
+            strip_next = "-" if text.endswith("-") else ""
             if strip_next or (kind != ord("{") and text.endswith("+")):
                 text = text[:-1]
+            elif rendering and kind != ord("{"):
+                strip_next = "\n"
         yield kind, text
+
+
+def _parse(source, *, rendering=False):
+    body, _, _ = _Parser(_source_segments(source, rendering), rendering).block()
+    return ChatNode("template", children=body)
 
 
 def parse_chat_template(source):
@@ -547,5 +595,19 @@ def parse_chat_template(source):
     The parser supports the chat syntax documented for this API. Invalid or
     unsupported syntax and exceeded resource limits raise ValueError.
     """
-    body, _, _ = _Parser(_source_segments(source)).block()
-    return ChatNode("template", children=body)
+    return _parse(source)
+
+
+class ChatTemplate:
+    """Compile a data-only chat template once for repeated rendering."""
+
+    __slots__ = ("_tree",)
+
+    def __init__(self, source: str):
+        self._tree = _parse(source, rendering=True)
+
+    def render(self, **data) -> str:
+        """Render using a private snapshot of the supplied template variables."""
+        from ._chat_render import render
+
+        return render(self._tree, data)

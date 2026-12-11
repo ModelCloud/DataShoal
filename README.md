@@ -2,7 +2,7 @@
 
 <h1 align="center"><img src="https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/datashoal.png" width="520" alt="DataShoal"></h1>
 
-DataShoal is a fast, lightweight data ingestion and processing library for LLM modeling and quantization. It provides reusable building blocks for streaming calibration data, reading and writing checkpoint weights, moving model artifacts, and generating source from templates. Its only Python dependency is LogBar, a logging library with zero dependencies of its own. Local and cached reads work offline by default. [LogBar](https://github.com/ModelCloud/LogBar)
+DataShoal is a fast, lightweight data ingestion and processing library for LLM modeling and quantization. It provides reusable building blocks for streaming calibration data, reading and writing checkpoint weights, moving model artifacts, and rendering source and chat templates. Local and cached reads work offline by default. The runtime uses LogBar for logging and PyPcre for all regular expressions. [LogBar](https://github.com/ModelCloud/LogBar) · [PyPcre](https://github.com/ModelCloud/PyPcre)
 
 [Documentation wiki](https://github.com/ModelCloud/DataShoal/wiki) · [Python API](https://github.com/ModelCloud/DataShoal/wiki/API-Reference) · [Native ABI](https://github.com/ModelCloud/DataShoal/wiki/Native-Extension-ABI) · [Quickstart](https://github.com/ModelCloud/DataShoal/wiki/Installation-and-Quickstart)
 
@@ -15,6 +15,7 @@ DataShoal is a fast, lightweight data ingestion and processing library for LLM m
 | Model weights | SafeTensors files, in-memory archives, and sharded checkpoint indexes. | Validate metadata, read selected weights or byte ranges, stream tensor data, and write archives. PyTorch tensor and shard-index operations are optional. |
 | Model and dataset artifacts | Local paths, Hugging Face and ModelScope caches and repositories. | Resolve cached files and snapshots, opt in to downloads, or upload to Hugging Face through native Xet support. |
 | Source and plain-text templates | A Jinja2-compatible subset and plain Python dictionaries, lists, tuples, and scalar values. | Compile once and render repeatedly with the C11 engine or its Python fallback. See [native templates](#native-templates). |
+| Chat templates | Jinja-syntax checkpoint templates and JSON-like input data. | Compile, inspect, and render chat prompts. See [chat templates](#chat-templates). |
 
 DataShoal supports free-threaded CPython. Independent readers and renders can run concurrently with the GIL disabled.
 
@@ -123,7 +124,18 @@ assert template.render(kernels=[{"name": "pack"}, {"name": "unpack"}]) == "void 
 
 The C11 and Python implementations support the same subset. The subset excludes macros, filters, assignment, arithmetic, function calls, object attributes, file includes, template inheritance, and HTML autoescaping. Rendering copies and validates the input data, enforces limits on source size, nesting, work, and output, and inserts scalar text verbatim. Each template is limited to 1 MiB of source and 16 MiB of rendered output. Use caller-controlled templates and validate values for the destination language when generating source or HTML. [Template API and limits](https://github.com/ModelCloud/DataShoal/wiki/API-Reference#native-templates)
 
-### Inspect chat template syntax
+### Chat templates
+
+`datashoal.chat_templates.ChatTemplate(source)` compiles a checkpoint chat template for repeated calls to `template.render(**data)`. Rendering supports messages, tool and document data, indexing, conditions, assignments, filters, macros, and generation blocks. It copies plain input data into a private context and returns the rendered prompt as a string.
+
+```python
+from datashoal.chat_templates import ChatTemplate
+
+template = ChatTemplate("{% for message in messages %}{{ message.content }}{% endfor %}")
+assert template.render(messages=[{"role": "user", "content": "Hello"}]) == "Hello"
+```
+
+The renderer supports a data-only subset of Jinja syntax with a fixed set of helpers and methods. Unsupported syntax or operations raise an error. Source is limited to 1 MiB, output to 16 MiB, and evaluation to bounded work and nesting. A compiled template can render concurrently with independent data. [Chat template API](https://github.com/ModelCloud/DataShoal/wiki/API-Reference#chat-template-syntax)
 
 `datashoal.chat_templates.parse_chat_template(source)` returns immutable syntax nodes for checkpoint and tokenizer tooling. It recognizes the chat grammar used by the supported fixtures, including assignments, filters, macros, indexing, comparisons, and generation blocks. It performs no rendering or template lookup. The C11 scanner identifies source segments and a shared Python grammar builds the tree. A Python scanner provides the same bounds and output without compilation.
 
@@ -138,7 +150,7 @@ Source is limited to 1 MiB of UTF-8 with bounded segments, expression tokens, an
 
 ## Size and speed
 
-The full DataShoal implementation is **7,593 nonblank source lines** with **one Python dependency**, LogBar. Its source renderer accounts for 926 lines, including both backends and the Python API. On the workloads below, DataShoal rendered source **2.5× as fast as Jinja2**, read owned weight bytes **2.7× as fast as SafeTensors**, and collected Parquet chat rows **1.18× as fast as PyArrow** and **1.17× as fast as cached HF Datasets**.
+At the measured revision, DataShoal's plain-text source renderer accounted for 926 nonblank lines, including both backends and the Python API. On the workloads below, DataShoal rendered source **2.5× as fast as Jinja2**, read owned weight bytes **2.7× as fast as SafeTensors**, and collected Parquet chat rows **1.18× as fast as PyArrow** and **1.17× as fast as cached HF Datasets**.
 
 | Workload | Reference implementation | DataShoal LOC | Reference LOC | LOC factor | DataShoal time | Reference time | Speed factor |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

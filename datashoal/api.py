@@ -3,15 +3,15 @@
 """Cache-first model artifacts and calibration datasets."""
 
 import json
-import re
-from importlib.util import find_spec
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 
-from . import hub
+import pcre
+
+from . import hub, wire
 from .dataset import _read
-from . import wire
-from .safetensors import TensorLimits, _DEFAULT_LIMITS, _load_archive, _save_archive
+from .safetensors import _DEFAULT_LIMITS, TensorLimits, _load_archive, _save_archive
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -35,7 +35,7 @@ def _cached_split(repo, split, config, commit, token, force):
     if listing.get("format_version") != 1:
         return None
     groups = {}
-    pattern = re.compile(re.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(parquet|jsonl|json|csv|txt)(?:\.(gz|zst))?$")
+    pattern = pcre.compile(pcre.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(parquet|jsonl|json|csv|txt)(?:\.(gz|zst))?$")
     for name, meta in listing["files"].items():
         path = Path(hub._relative(name))
         match = pattern.fullmatch(path.name)

@@ -67,8 +67,7 @@ jobs:
         with:
           name: distributions
           path: dist
-      - run: python -m pip install --find-links dist --no-index --no-deps datashoal
-      - run: python -m pip install "logbar>=0.4.16"
+      - run: python -m pip install dist/*.whl
       - run: python -I -c "from datashoal._jit import native; assert native() is not None"
       - run: python -I -m unittest discover -s tests
 

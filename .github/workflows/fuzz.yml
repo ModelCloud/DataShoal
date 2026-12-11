@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - run: python -m pip install .
       - name: Exercise native and Python codecs with a logged replay seed
         env:
           PYTHONPATH: ${{ github.workspace }}
