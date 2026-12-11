@@ -63,9 +63,6 @@ class SafeTensorsTests(unittest.TestCase):
         if map_private is None:
             self.skipTest("POSIX JIT mapping unavailable")
         self.path.write_bytes(b"abcd")
-        with self.path.open("rb") as file:
-            with memoryview(map_private(file.fileno(), 0, 4)) as view:
-                first, second = view[:2], view[2:]
         overlap = threading.Barrier(2, timeout=10)
 
         def change_and_release(view, replacement):
@@ -75,14 +72,25 @@ class SafeTensorsTests(unittest.TestCase):
                 view[:] = replacement
                 return before, bytes(view)
 
+        # Each thread receives its own export of the mapping. Slices of one
+        # memoryview share a managed buffer whose export count free-threaded
+        # CPython does not update atomically, so releasing sibling slices
+        # concurrently can leave the buffer, and the mapping, held.
+        # Repeat so an owner that outlives its last released export fails.
         with ThreadPoolExecutor(2) as pool:
-            left = pool.submit(change_and_release, first, b"12")
-            right = pool.submit(change_and_release, second, b"34")
-            self.assertEqual(left.result(timeout=15), (b"ab", b"12"))
-            self.assertEqual(right.result(timeout=15), (b"cd", b"34"))
-        self.assertEqual(self.path.read_bytes(), b"abcd")
-        if sys.platform == "linux":
-            self.assertNotIn(str(self.path), Path("/proc/self/maps").read_text())
+            for _ in range(200):
+                with self.path.open("rb") as file:
+                    owner = map_private(file.fileno(), 0, 4)
+                first, second = memoryview(owner)[:2], memoryview(owner)[2:]
+                del owner
+                left = pool.submit(change_and_release, first, b"12")
+                right = pool.submit(change_and_release, second, b"34")
+                del first, second
+                self.assertEqual(left.result(timeout=15), (b"ab", b"12"))
+                self.assertEqual(right.result(timeout=15), (b"cd", b"34"))
+                self.assertEqual(self.path.read_bytes(), b"abcd")
+                if sys.platform == "linux":
+                    self.assertNotIn(str(self.path), Path("/proc/self/maps").read_text())
 
     def test_load_from_model_cache_without_network(self):
         revision = "a" * 40
