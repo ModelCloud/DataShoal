@@ -96,7 +96,9 @@ class ShardTests(unittest.TestCase):
                 expected = [{"id": 0}, {"id": 1}] if name == "between rows" else [{"id": 1}]
                 started = time.perf_counter()
                 self.assertEqual(load(path, type="dataset").collect(), expected)
-                self.assertLess(time.perf_counter() - started, 4 * inflate + 0.25)
+                # The character loop this guards against took 12-40x the inflate time
+                # (3-5 s); leave CI runners room for scheduling noise.
+                self.assertLess(time.perf_counter() - started, 6 * inflate + 1.0)
 
     def test_json_rows_after_leading_whitespace_keep_lines_and_block_boundaries(self):
         path = self.root / "rows.json"
