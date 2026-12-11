@@ -14,7 +14,9 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The sanitized worker allocates every Python object with ASan's malloc, about
+    # 4.5x slower than pymalloc, so the nightly 5000-case run needs a larger budget.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +31,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
           FUZZ_CASES: ${{ github.event_name == 'schedule' && '5000' || '250' }}
+          FUZZ_TIMEOUT: ${{ github.event_name == 'schedule' && '2400' || '240' }}
         run: |
           if [[ "${{ matrix.python }}" == '3.14t' ]]; then
             export PYTHON_GIL=0
@@ -39,4 +42,4 @@ jobs:
             export ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=32:abort_on_error=1
             export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
           fi
-          python tests/fuzz_codecs.py --cases "$FUZZ_CASES" --timeout 240 --memory-mib 768
+          python tests/fuzz_codecs.py --cases "$FUZZ_CASES" --timeout "$FUZZ_TIMEOUT" --memory-mib 768
