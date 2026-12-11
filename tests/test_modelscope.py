@@ -357,6 +357,90 @@ class ModelScopeTests(unittest.TestCase):
         with patch.object(modelscope, "_get", side_effect=AssertionError):
             self.assertEqual(modelscope_compat.snapshot_download("demo/shoal"), str(Path(paths[0]).parent))
 
+    def test_dataset_inventory_pins_later_pages(self):
+        old_rev, new_rev = "a" * 40, "b" * 40
+        calls = []
+
+        def respond(url, token):
+            params = parse_qs(urlsplit(url).query)
+            revision, = params["Revision"]
+            if "FilePath" in params:
+                self.assertEqual(revision, old_rev)
+                return io.BytesIO(self.body)
+            page = int(params["PageNumber"][0])
+            calls.append((revision, page))
+            if page == 1:
+                names, marker = [f"row-{i:03d}.jsonl" for i in range(100)], old_rev[:8]
+            elif revision == old_rev[:8]:
+                names, marker = ["old-last.jsonl"], old_rev[:8]
+            else:
+                names, marker = ["new-last.jsonl"], new_rev[:8]
+            files = [dict(self.entry, Path=name, Revision=old_rev if marker == old_rev[:8] else new_rev)
+                     for name in names]
+            return io.BytesIO(json.dumps({"Code": 200, "Data": {
+                "Files": files, "LatestCommitter": {"ShortId": marker},
+            }}).encode())
+
+        with patch.object(modelscope, "_get", side_effect=respond):
+            snapshot = load("demo/shoal", type="dataset", provider="modelscope",
+                            download=DownloadConfig(force=True))
+        self.assertEqual(calls, [("master", 1), (old_rev[:8], 2)])
+        self.assertEqual(len(list(snapshot.iterdir())), 101)
+        self.assertTrue((snapshot / "old-last.jsonl").is_file())
+
+    def test_cold_named_dataset_stops_at_matching_page(self):
+        calls = []
+
+        def respond(url, token):
+            params = parse_qs(urlsplit(url).query)
+            if "FilePath" in params:
+                return io.BytesIO(self.body)
+            number = int(params["PageNumber"][0])
+            calls.append(number)
+            files = [self.entry] + [dict(self.entry, Path=f"other-{i:03d}.jsonl")
+                                    for i in range(99)] if number == 1 else []
+            return io.BytesIO(json.dumps({"Code": 200, "Data": {
+                "Files": files, "LatestCommitter": {"ShortId": "a" * 8},
+            }}).encode())
+
+        with patch.object(modelscope, "_get", side_effect=respond):
+            cached = modelscope_compat.dataset_file_download("demo/shoal", "train.jsonl", local_files_only=False)
+        self.assertEqual(calls, [1])
+        with patch.object(modelscope, "_get", side_effect=AssertionError("network")):
+            self.assertEqual(modelscope_compat.dataset_file_download("demo/shoal", "train.jsonl"), cached)
+            with self.assertRaises(FileNotFoundError):
+                modelscope_compat.dataset_snapshot_download("demo/shoal")
+
+    def test_late_older_modelscope_refresh_keeps_published_ref(self):
+        started, resume = threading.Event(), threading.Event()
+        payloads = {"older": b"older", "newer": b"newer"}
+
+        def respond(url, token):
+            params = parse_qs(urlsplit(url).query)
+            payload = payloads[token]
+            if "FilePath" in params:
+                if token == "older":
+                    started.set()
+                    self.assertTrue(resume.wait(timeout=5))
+                return io.BytesIO(payload)
+            files = [dict(self.entry, Size=len(payload), Sha256=hashlib.sha256(payload).hexdigest())]
+            return io.BytesIO(json.dumps({"Code": 200, "Data": {"Files": files}}).encode())
+
+        def refresh(token):
+            return load("demo/shoal", type="model", provider="modelscope",
+                        token=token, download=DownloadConfig(force=True))
+
+        with patch.object(modelscope, "_get", side_effect=respond), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(refresh, "older")
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                newer = refresh("newer")
+            finally:
+                resume.set()
+            older = pending.result(timeout=5)
+        self.assertNotEqual(older, newer)
+        self.assertEqual(load("demo/shoal", type="model", provider="modelscope"), newer)
+
     def test_duplicate_page_rejected(self):
         with patch.object(modelscope, "_entries", return_value=[self.entry, self.entry]), self.assertRaises(ValueError):
             modelscope_compat.dataset_snapshot_download("demo/shoal", local_files_only=False)
