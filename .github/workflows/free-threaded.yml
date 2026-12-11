@@ -17,11 +17,13 @@ jobs:
       - run: python -X gil=0 -c "import sys; from datashoal._jit import native; assert native() is not None and not sys._is_gil_enabled()"
       - run: python -X gil=0 tests/run_free_threaded.py
 
-  linux-torch-ranges:
+  gil-enabled-torch:
+    # The full suite on the supported GIL-enabled floor through current CPython,
+    # with optional PyTorch so its interop tests run instead of skipping.
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ['3.11', '3.12', '3.13']
+        python: ['3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
@@ -30,4 +32,29 @@ jobs:
       - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
       - run: python -m pip install .
       - run: python -c "from datashoal._jit import native; assert callable(native().wire_map_private)"
-      - run: python -m unittest discover -s tests -p test_safetensors.py
+      - run: python -m unittest discover -s tests
+
+  python-fallback:
+    # The contract requires a Python implementation of every accelerated operation.
+    # Run the suites with a fresh JIT cache and no usable compiler.
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.14', '3.14t']
+    env:
+      CC: /nonexistent/datashoal-cc
+      DATASHOAL_JIT_CACHE: ${{ github.workspace }}/../datashoal-fallback-jit
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install .
+      - run: python -X gil=0 -c "from datashoal._jit import native; assert native() is None"
+        if: matrix.python == '3.14t'
+      - run: python -X gil=0 tests/run_free_threaded.py
+        if: matrix.python == '3.14t'
+      - run: python -c "from datashoal._jit import native; assert native() is None"
+        if: matrix.python == '3.14'
+      - run: python -m unittest discover -s tests
+        if: matrix.python == '3.14'
