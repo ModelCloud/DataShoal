@@ -58,7 +58,9 @@ def _relative(name):
 def _offline(local_only):
     if type(local_only) is not bool:
         raise TypeError("local_only must be a boolean")
-    return local_only or os.getenv("HF_HUB_OFFLINE", "").upper() in {"1", "YES", "TRUE", "ON"}
+    # huggingface_hub falls back to TRANSFORMERS_OFFLINE when HF_HUB_OFFLINE is unset or empty.
+    setting = os.getenv("HF_HUB_OFFLINE") or os.getenv("TRANSFORMERS_OFFLINE") or ""
+    return local_only or setting.upper() in {"1", "YES", "TRUE", "ON"}
 
 
 def _read_token(token):
