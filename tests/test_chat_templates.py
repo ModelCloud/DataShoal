@@ -198,6 +198,35 @@ class ChatRendererTests(unittest.TestCase):
         template = ChatTemplate("{{ '---user---'|trim(chars='-') }}|{{ ' ** ' | trim }}")
         self.assertEqual(template.render(), "user|**")
 
+    def test_attr_binds_the_name_keyword(self):
+        template = ChatTemplate("{{ obj|attr(name='items') is defined }}|{{ obj|attr(name='name') is defined }}")
+        self.assertEqual(template.render(obj={"name": 1}), "True|False")
+        with self.assertRaises(TypeError):
+            ChatTemplate("{{ obj|attr('items', name='get') }}").render(obj={})
+
+    def test_sequence_filters_are_lazy_and_single_pass(self):
+        template = ChatTemplate(
+            "{% set names = items | map(attribute='data.name') %}"
+            "{{ names|first }}|{{ [1, none]|select('gt', 0)|first }}|"
+            "{{ [1, 2]|select('gt', 3) and 'yes' or 'no' }}"
+        )
+        self.assertEqual(template.render(items=[{"data": {"name": "user"}}, {}]), "user|1|yes")
+        chain = ChatTemplate("{% set seq = range(6)|select('odd')|map('string') %}{{ seq|first }}|{{ seq|join(',') }}")
+        self.assertEqual(chain.render(), "1|3,5")
+
+    def test_filtered_loop_does_not_evaluate_predicates_after_break(self):
+        template = ChatTemplate("{% for item in [1,0] if 1/item > 0 %}{{ loop.index }}:{{ item }}{% break %}{% endfor %}")
+        self.assertEqual(template.render(), "1:1")
+
+    def test_lazy_loop_lookahead_and_length(self):
+        template = ChatTemplate(
+            "{% for outer in [1] %}{% for item in [0,1,2,3] if item > loop.index %}"
+            "{{ item }}:{{ loop.previtem|default('-') }}:{{ loop.nextitem|default('-') }}:"
+            "{{ loop.revindex }}:{{ loop.length }}:{{ loop.last }};"
+            "{% endfor %}{% endfor %}"
+        )
+        self.assertEqual(template.render(), "2:-:3:2:2:False;3:2:-:1:2:True;")
+
     def test_slices_namespace_and_filter_blocks(self):
         template = ChatTemplate(
             "{% set snippet|trim %} {{ items[1:]|join(',') }} {% endset %}"
