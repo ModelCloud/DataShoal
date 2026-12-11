@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 from unittest.mock import patch
 
+import datashoal
 from datashoal import Parquet, load
 from datashoal import _mapped
 
@@ -175,7 +176,7 @@ class MappedTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-c", script, str(path), mode],
                     capture_output=True, text=True, timeout=120,
-                    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                    env={**os.environ, "PYTHONPATH": str(Path(datashoal.__file__).resolve().parents[1])},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), "ValueError")

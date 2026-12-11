@@ -1070,7 +1070,7 @@ assert "torch" not in sys.modules, "raw save imported torch"
 """
         result = subprocess.run(
             [sys.executable, "-c", script, str(self.path)],
-            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "PYTHONPATH": str(Path(implementation.__file__).resolve().parents[1])},
             capture_output=True,
             text=True,
             timeout=120,
