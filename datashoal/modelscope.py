@@ -8,9 +8,12 @@ import os
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from itertools import count
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 import pcre
 
@@ -131,17 +134,23 @@ def _generation_path(generations, name):
 
 def _download_files(base, token, snapshot, files, names, checks, *, force):
     def fetch(name):
-        target = snapshot / hub._relative(name)
+        target = None if snapshot is None else snapshot / hub._relative(name)
         size, digest, commit = files[name]
         if not force and _matches(target, files[name], checks):
             return
         query = urlencode({"Revision": commit, "FilePath": name})
         checksum = hashlib.sha256()
-        with _get(f"{base}?{query}", token) as response, hub._atomic(target) as output:
+        total = 0
+        destination = nullcontext() if target is None else hub._atomic(target)
+        with _get(f"{base}?{query}", token) as response, destination as output:
             while block := response.read(1 << 20):
-                output.write(block)
+                total += len(block)
+                if total > size:
+                    break
                 checksum.update(block)
-            if output.tell() != size or checksum.hexdigest() != digest:
+                if output is not None:
+                    output.write(block)
+            if total != size or checksum.hexdigest() != digest:
                 raise ValueError(f"Invalid ModelScope download for {name}")
 
     if len(names) == 1:
@@ -152,18 +161,81 @@ def _download_files(base, token, snapshot, files, names, checks, *, force):
                 pass
 
 
-def _publish_generation(base, token, generations, ref, entries, checks):
-    generations.mkdir(parents=True, exist_ok=True)
-    snapshot = Path(tempfile.mkdtemp(dir=generations))
+def _same_generation(snapshot, entries, checks):
+    if not snapshot.is_dir() or snapshot.is_symlink():
+        return False
+    expected_dirs = {parent.as_posix() for name in entries for parent in Path(name).parents}
+    found = set()
+
+    def raise_walk_error(error):
+        raise error
+
     try:
-        _download_files(base, token, snapshot, entries, entries, checks, force=True)
-    except BaseException:
-        shutil.rmtree(snapshot, ignore_errors=True)
-        raise
-    # Publish only after every worker has validated its file. Once reference
-    # publication starts, the directory can be visible to other processes.
-    hub._write(ref, json.dumps({"snapshot": snapshot.name, "files": entries}).encode())
-    return snapshot
+        for root, dirs, files in os.walk(snapshot, onerror=raise_walk_error):
+            root = Path(root)
+            for name in dirs:
+                path = root / name
+                if path.is_symlink() or path.relative_to(snapshot).as_posix() not in expected_dirs:
+                    return False
+            for name in files:
+                path = root / name
+                name = path.relative_to(snapshot).as_posix()
+                if path.is_symlink() or name not in entries or not _matches(path, entries[name], checks):
+                    return False
+                found.add(name)
+    except OSError:
+        return False
+    return found == entries.keys()
+
+
+def _install_generation(staged, generations, address, entries, checks):
+    # A directory rename exposes only fully verified files. If the address
+    # is occupied by a damaged snapshot, try another deterministic slot.
+    for slot in count():
+        path = generations / (address if slot == 0 else f"{address}-{slot}")
+        try:
+            staged.rename(path)
+        except OSError:
+            if not path.exists() and not path.is_symlink():
+                raise
+            if not _same_generation(path, entries, checks):
+                continue
+        return path
+
+
+def _publish_generation(base, token, generations, ref, entries, checks, *, whole=False):
+    try:
+        state = _read_ref(ref)
+        existing = _generation_path(generations, state["snapshot"]) if state and state["files"] == entries else None
+    except (KeyError, TypeError, ValueError):
+        existing = None
+
+    if existing is not None and _same_generation(existing, entries, checks):
+        _download_files(base, token, None, entries, entries, checks, force=True)
+        if not _same_generation(existing, entries, checks):
+            existing = None
+    else:
+        existing = None
+
+    if existing is None:
+        # Namespace by the reference as well as the payload so named-file
+        # caches and complete snapshots remain independent.
+        signature = json.dumps([ref.relative_to(generations.parent).as_posix(), entries], sort_keys=True).encode()
+        address = hashlib.sha256(signature).hexdigest()
+        generations.mkdir(parents=True, exist_ok=True)
+        staged = Path(tempfile.mkdtemp(dir=generations))
+        try:
+            _download_files(base, token, staged, entries, entries, checks, force=True)
+            existing = _install_generation(staged, generations, address, entries, checks)
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+
+    state = {"snapshot": existing.name, "files": entries}
+    if whole:
+        # Even an unchanged whole refresh supersedes earlier named-file lookups.
+        state["generation"] = uuid4().hex
+    hub._write(ref, json.dumps(state).encode())
+    return existing
 
 
 def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, endpoint=None, *, force=False):
@@ -181,14 +253,15 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
     generations = root / "datashoal-snapshots"
     checks = root / "datashoal-verified"
     state = None if force and filename is None else _read_ref(current)
-    generation = state["snapshot"] if state is not None else None
-    snapshot = _generation_path(generations, generation) if state is not None else root / "snapshots" / revision
+    generation = state.get("generation", state["snapshot"]) if state is not None else None
+    snapshot = _generation_path(generations, state["snapshot"]) if state is not None else root / "snapshots" / revision
     files = state["files"] if state is not None else None
     if files is None and not force:
         files = _read_ref(manifest)
     if filename is not None:
         file_key = hashlib.sha256(filename.encode()).hexdigest()
-        file_ref = root / "datashoal-files" / revision_key / (generation or "legacy") / (file_key + ".json")
+        file_refs = _generation_path(root / "datashoal-files" / revision_key, generation or "legacy")
+        file_ref = file_refs / (file_key + ".json")
         refreshed = None if force else _read_ref(file_ref)
         if refreshed is not None:
             file_snapshot = _generation_path(generations, refreshed["snapshot"])
@@ -219,7 +292,7 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
             refreshed = _publish_generation(base, token, generations, file_ref,
                                             {filename: entries[filename]}, checks)
             return refreshed / filename
-        return _publish_generation(base, token, generations, current, entries, checks)
+        return _publish_generation(base, token, generations, current, entries, checks, whole=True)
 
     if filename is not None and file_entries is not None and filename in file_entries:
         _download_files(base, token, file_snapshot, file_entries, (filename,), checks, force=False)
