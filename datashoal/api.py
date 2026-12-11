@@ -34,6 +34,59 @@ def _snapshot_entries(snapshot, directories):
                 yield path.relative_to(snapshot), None
 
 
+# datasets maps these filename and directory keywords to the canonical splits.
+_SPLIT_KEYWORDS = {
+    "train": ("train", "training"),
+    "validation": ("validation", "valid", "dev", "val"),
+    "test": ("test", "testing", "eval", "evaluation"),
+}
+# datasets keeps the split files whose extensions belong to the inferred builder.
+_HF_FORMATS = {"json": "json", "jsonl": "json", "csv": "csv", "tsv": "csv",
+               "parquet": "parquet", "arrow": "arrow", "txt": "text"}
+# HF reads splits only from data/<split>-NNNNN-of-NNNNN* when any shard matches it.
+_HF_SHARDED = pcre.compile(r"data/[^/]+-[0-9]{5}-of-[0-9]{5}[^/]*\.[^/]+")
+
+
+def _hf_split_claims(split):
+    """Return matchers for names datasets would assign to ``split`` by keyword."""
+    keywords = "|".join(pcre.escape(keyword) for keyword in _SPLIT_KEYWORDS.get(split, (split,)))
+    token = r"(?:.*[-._ 0-9])?(?:" + keywords + ")"
+    return pcre.compile(token + r"[-._ 0-9].*"), pcre.compile(token + r"(?:[-._ 0-9].*)?")
+
+
+def _hf_claims_other(entries, chosen, directories, snapshot, split, config, form, sharded, files_only):
+    """Whether datasets would add files to the chosen split or read it from elsewhere.
+
+    Another file of the same data format with the split keyword in its name, or
+    a split-named directory, below the scanned directories joins or replaces
+    the split in datasets. An HF sharded data/ layout takes precedence over
+    keyword names.
+    """
+    if config == "default" and any(_HF_SHARDED.fullmatch(path.as_posix()) for path, _ in entries):
+        return not sharded
+    if sharded:
+        return False
+    file_claim, directory_claim = _hf_split_claims(split)
+    for path, _ in entries:
+        if path in chosen:
+            continue
+        base = next((parent for parent in path.parents if parent.as_posix() in directories), None)
+        if base is None:
+            continue
+        parts = path.relative_to(base).parts
+        # A tree inventory lists files; a snapshot scan also yields directories.
+        if not files_only and (snapshot / path).is_dir() and not (snapshot / path).is_symlink():
+            directories_below, name = parts, None
+        else:
+            directories_below, name = parts[:-1], parts[-1]
+        if any(directory_claim.fullmatch(part) for part in directories_below):
+            return True
+        if (name is not None and file_claim.fullmatch(name)
+                and any(_HF_FORMATS.get(suffix.lower()) == form for suffix in name.split(".")[1:])):
+            return True
+    return False
+
+
 def _cached_split(repo, split, config, commit, token, force):
     """Recognize an unambiguous, conventional source split at one cached commit."""
     root = hub._repo_dir(repo)
@@ -48,16 +101,17 @@ def _cached_split(repo, split, config, commit, token, force):
         if listing.get("format_version") != 1:
             return None
         tree = listing["files"]
-        entries = ((Path(hub._relative(name)), meta) for name, meta in tree.items())
+        entries = [(Path(hub._relative(name)), meta) for name, meta in tree.items()]
     elif not force:
         # The shared HF snapshot can be partial. Only accept one conventional
         # layout with all the shard indices advertised by its filenames.
         hub._relative(config)
-        entries = _snapshot_entries(snapshot, directories)
+        entries = list(_snapshot_entries(snapshot, directories))
     else:
         return None
 
     groups = {}
+    ignored = set()
     # Older datasets push_to_hub releases append each shard's 16-hex fingerprint,
     # as in train-00000-of-00002-0123456789abcdef.parquet; the HF sharded split
     # pattern ({split}-NNNNN-of-NNNNN*) reads those shards as the same split.
@@ -68,6 +122,8 @@ def _cached_split(repo, split, config, commit, token, force):
         if not match or path.parent.as_posix() not in directories:
             continue
         if match[3] in {"arrow", "parquet"} and match[4]:
+            # Compressed Arrow and Parquet shards are not split sources.
+            ignored.add(path)
             continue
         key = (path.parent, match[2], match[3], match[4])
         local = snapshot / path
@@ -77,7 +133,12 @@ def _cached_split(repo, split, config, commit, token, force):
     if len(groups) == 1:
         key, files = next(iter(groups.items()))
         files.sort()
-        if len(files) == int(key[1] or 1) and all(i == index for index, (i, _, _) in enumerate(files)):
+        chosen = {path.relative_to(snapshot) for _, path, _ in files}
+        sharded = (config == "default" and key[0].as_posix() == "data"
+                   and all(_HF_SHARDED.fullmatch(name.as_posix()) for name in chosen))
+        if (len(files) == int(key[1] or 1) and all(i == index for index, (i, _, _) in enumerate(files))
+                and not _hf_claims_other(entries, chosen | ignored, directories, snapshot, split, config,
+                                         _HF_FORMATS[key[2]], sharded, has_tree)):
             if force:
                 for _, path, meta in files:
                     name = path.relative_to(snapshot).as_posix()

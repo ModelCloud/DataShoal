@@ -714,6 +714,58 @@ class ShardTests(unittest.TestCase):
             self.assertEqual(load("demo/shoal", type="dataset", split="train", revision=COMMIT).collect(),
                              [{"id": 3}])
 
+    def test_offline_named_split_declines_layouts_where_hf_assigns_more_files(self):
+        # Expected HF assignments come from datasets.data_files.get_data_patterns
+        # (datasets 5.2.0) on the same file lists.
+        cases = [
+            # HF train: data/train.jsonl and data/train-extra.jsonl
+            ({"data/train.jsonl": b'{"id": 0}\n', "data/train-extra.jsonl": b'{"id": 1}\n'}, False),
+            # HF train: train.jsonl and train_v2.jsonl
+            ({"train.jsonl": b'{"id": 0}\n', "train_v2.jsonl": b'{"id": 1}\n'}, False),
+            # HF train: training.jsonl is a train keyword file too
+            ({"train.jsonl": b'{"id": 0}\n', "training.jsonl": b'{"id": 1}\n'}, False),
+            # HF train: train/a.jsonl only, the split directory takes precedence
+            ({"data/train.jsonl": b'{"id": 0}\n', "data/train/a.jsonl": b'{"id": 1}\n'}, False),
+            # HF train: data/train.jsonl and extra/train.jsonl
+            ({"data/train.jsonl": b'{"id": 0}\n', "extra/train.jsonl": b'{"id": 1}\n'}, True),
+            # HF sharded mode has no train split here, only test
+            ({"train.jsonl": b'{"id": 0}\n', "data/test-00000-of-00001.jsonl": b'{"id": 1}\n'}, False),
+        ]
+        for index, (files, tree_only) in enumerate(cases):
+            for with_tree in (True,) if tree_only else (False, True):
+                with self.subTest(files=sorted(files), tree=with_tree):
+                    repo = self.root / f"hub{index}{int(with_tree)}/datasets--demo--shoal"
+                    snapshot = repo / "snapshots" / COMMIT
+                    for name, data in files.items():
+                        (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+                        (snapshot / name).write_bytes(data)
+                    if with_tree:
+                        (repo / "trees").mkdir()
+                        (repo / "trees" / f"{COMMIT}.json").write_text(json.dumps({
+                            "format_version": 1,
+                            "files": {name: {"size": len(data)} for name, data in files.items()},
+                        }))
+                    with (
+                        patch.dict(os.environ, {"HF_HUB_CACHE": str(repo.parent)}, clear=True),
+                        patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+                        self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"),
+                    ):
+                        load("demo/shoal", type="dataset", revision=COMMIT, split="train").collect()
+
+    def test_offline_named_split_keeps_hf_sharded_split_next_to_prefixed_split(self):
+        # HF sharded mode: train = data/train-00000-of-00001.jsonl only, train_sft is its own split.
+        repo = self.root / "hub/datasets--demo--shoal"
+        folder = repo / "snapshots" / COMMIT / "data"
+        folder.mkdir(parents=True)
+        (folder / "train-00000-of-00001.jsonl").write_bytes(b'{"id": 0}\n')
+        (folder / "train_sft-00000-of-00001.jsonl").write_bytes(b'{"id": 1}\n')
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True),
+            patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+        ):
+            for split, rows in (("train", [{"id": 0}]), ("train_sft", [{"id": 1}])):
+                self.assertEqual(load("demo/shoal", type="dataset", revision=COMMIT, split=split).collect(), rows)
+
     def test_offline_split_prefers_tree_inventory_over_partial_snapshot(self):
         repo = self.root / "hub/datasets--demo--shoal"
         shard = repo / "snapshots" / COMMIT / "data/train.jsonl"
