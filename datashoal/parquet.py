@@ -894,6 +894,20 @@ def _shred(node, values, reps, defs, depth):
         yield from _shred(child, column, reps, levels, depth)
 
 
+def _number_error(name, fmt, values):
+    """Classify the first value struct.pack rejects: a non-number or an out-of-range number."""
+    for value in values:
+        try:
+            struct.pack("<" + fmt, value)
+        except (struct.error, OverflowError):
+            # struct accepts __index__ for integer formats and also __float__ for floats.
+            kind = type(value)
+            if not hasattr(kind, "__index__") and (fmt in "iq" or not hasattr(kind, "__float__")):
+                return TypeError(f"Expected {'integers' if fmt in 'iq' else 'numbers'} for {name}")
+            return ValueError(f"Number out of range for {name}")
+    return ValueError(f"Invalid numbers for {name}")
+
+
 def _write_column(file, column, path, compression):
     from ._compact import BINARY, I32, I64, LIST, STRUCT
 
@@ -923,7 +937,11 @@ def _write_column(file, column, path, compression):
             for start in range(0, len(present), 8)
         )
     else:
-        body = struct.pack(f"<{len(present)}{_NUMBERS[leaf.physical]}", *present)
+        fmt = _NUMBERS[leaf.physical]
+        try:
+            body = struct.pack(f"<{len(present)}{fmt}", *present)
+        except (struct.error, OverflowError) as exc:
+            raise _number_error(leaf.name, fmt, present) from exc
     raw_size = len(data) + len(body)
     if raw_size > _MAX_PAGE_BYTES or len(defs) > 16 << 20:
         raise ValueError("Parquet page too large, reduce row_group_size")
