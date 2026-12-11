@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import threading
 import hashlib
 import io
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from datashoal import DownloadConfig, load, modelscope, modelscope_compat
 
@@ -54,12 +56,110 @@ class ModelScopeTests(unittest.TestCase):
             old = fetch(DownloadConfig())
             self.assertEqual(fetch(DownloadConfig()), old)
             self.assertEqual(calls.call_count, 2)
-            self.assertEqual(fetch(DownloadConfig(force=True)), old)
+            refreshed = fetch(DownloadConfig(force=True))
+            self.assertEqual((refreshed / "train.jsonl").read_bytes(), self.body)
             self.assertEqual(calls.call_count, 4)
+            previous_body = self.body
             self.body = b'{"id":2}\n'
             self.entry["Sha256"] = hashlib.sha256(self.body).hexdigest()
-            self.assertEqual((fetch(DownloadConfig(force=True)) / "train.jsonl").read_bytes(), self.body)
-            self.assertEqual(fetch(False), old)
+            self.entry["Path"] = "new.jsonl"
+            current = fetch(DownloadConfig(force=True))
+            self.assertEqual({p.name for p in current.iterdir()}, {"new.jsonl"})
+            self.assertEqual((current / "new.jsonl").read_bytes(), self.body)
+            self.assertEqual(fetch(False), current)
+            self.assertEqual((old / "train.jsonl").read_bytes(), previous_body)
+
+    def test_failed_force_refresh_preserves_snapshot_during_concurrent_offline_read(self):
+        old_bodies = {"a": b"old a", "b": b"old b"}
+        new_bodies = {"a": b"new a", "b": b"new b"}
+        phase = old_bodies
+        replacement_ready = threading.Event()
+        finish_failed_download = threading.Event()
+
+        def respond(url, token):
+            params = parse_qs(urlsplit(url).query)
+            if "FilePath" not in params:
+                files = [dict(self.entry, Path=name, Size=len(body), Sha256=hashlib.sha256(body).hexdigest())
+                         for name, body in phase.items()]
+                return io.BytesIO(json.dumps({"Code": 200, "Data": {"Files": files}}).encode())
+            name, = params["FilePath"]
+            if phase is new_bodies and name == "b":
+                self.assertTrue(replacement_ready.wait(timeout=5))
+                self.assertTrue(finish_failed_download.wait(timeout=5))
+                return io.BytesIO(b"wrong")
+            return io.BytesIO(phase[name])
+
+        def fetch(download=False):
+            return load("demo/shoal", type="model", provider="modelscope", download=download)
+
+        atomic = modelscope.hub._atomic
+
+        @contextmanager
+        def monitor(path):
+            with atomic(path) as output:
+                yield output
+            if phase is new_bodies and path.name == "a":
+                replacement_ready.set()
+
+        with patch.object(modelscope, "_get", side_effect=respond), patch.object(modelscope.hub, "_atomic", monitor):
+            old = fetch(DownloadConfig())
+            phase = new_bodies
+            with ThreadPoolExecutor(1) as pool:
+                failed = pool.submit(fetch, DownloadConfig(force=True))
+                try:
+                    self.assertTrue(replacement_ready.wait(timeout=5))
+                    self.assertEqual(fetch(), old)
+                    self.assertEqual({p.name: p.read_bytes() for p in old.iterdir()}, old_bodies)
+                finally:
+                    finish_failed_download.set()
+                with self.assertRaisesRegex(ValueError, "Invalid ModelScope download for b"):
+                    failed.result(timeout=5)
+            self.assertEqual(fetch(), old)
+            self.assertEqual({p.name: p.read_bytes() for p in old.iterdir()}, old_bodies)
+
+    def test_forced_file_refresh_preserves_prior_complete_snapshot(self):
+        def fetch(download=False, **kwargs):
+            return load("demo/shoal", type="model", provider="modelscope", download=download, **kwargs)
+
+        with patch.object(modelscope, "_get", side_effect=self.response):
+            old = fetch(DownloadConfig())
+            original = self.body
+            self.body = b'{"id":2}\n'
+            self.entry["Sha256"] = hashlib.sha256(self.body).hexdigest()
+            current_file = fetch(DownloadConfig(force=True), file="train.jsonl")
+            self.assertEqual(current_file.read_bytes(), self.body)
+            self.assertEqual(fetch(file="train.jsonl"), current_file)
+            self.assertEqual(fetch(), old)
+            self.assertEqual((old / "train.jsonl").read_bytes(), original)
+
+            current = fetch(DownloadConfig(force=True))
+            self.assertEqual(fetch(file="train.jsonl"), current / "train.jsonl")
+            self.assertEqual(current_file.read_bytes(), self.body)
+
+    def test_concurrent_forced_refreshes_publish_separate_complete_generations(self):
+        beginning = threading.Barrier(2)
+
+        def respond(url, token):
+            params = parse_qs(urlsplit(url).query)
+            if "FilePath" not in params:
+                body = token.encode()
+                files = [dict(self.entry, Path=name, Size=len(body), Sha256=hashlib.sha256(body).hexdigest())
+                         for name in ("a", "b")]
+                beginning.wait(timeout=5)
+                return io.BytesIO(json.dumps({"Code": 200, "Data": {"Files": files}}).encode())
+            return io.BytesIO(token.encode())
+
+        def refresh(token):
+            return load("demo/shoal", type="model", provider="modelscope", token=token,
+                        download=DownloadConfig(force=True))
+
+        with patch.object(modelscope, "_get", side_effect=respond), ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(refresh, ("first", "second"))
+        self.assertNotEqual(first, second)
+        for folder, expected in ((first, b"first"), (second, b"second")):
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, {"a": expected, "b": expected})
+        offline = load("demo/shoal", type="model", provider="modelscope")
+        self.assertIn(offline, (first, second))
 
     def test_never_publish_invalid_payload(self):
         replies = [self.response("listing", None), io.BytesIO(b"?" * len(self.body))]

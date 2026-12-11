@@ -5,6 +5,8 @@
 import hashlib
 import json
 import os
+import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -114,41 +116,20 @@ def _matches(path, entry, checks):
     return True
 
 
-def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, endpoint=None, *, force=False):
-    hub._repo_key(repo, kind)
-    if repo.count("/") != 1:
-        raise ValueError("ModelScope requires an owner/repository ID")
-    hub._relative(revision)
-    if filename is not None:
-        hub._relative(filename)
-    cache = cache_dir or os.getenv("MODELSCOPE_CACHE") or os.getenv("MS_CACHE_HOME") or "~/.cache/modelscope"
-    root = Path(cache).expanduser() / (kind + "s") / repo.replace("/", "--")
-    snapshot = root / "snapshots" / revision
-    manifest = root / "datashoal-trees" / (hashlib.sha256(revision.encode()).hexdigest() + ".json")
-    checks = root / "datashoal-verified"
-    files = json.loads(manifest.read_bytes()) if not force and manifest.is_file() else None
-    if filename is not None and not force:
-        path = snapshot / filename
-        if path.is_file() and (files is None or filename in files and _matches(path, files[filename], checks)):
-            return path
-    elif files is not None and snapshot.is_dir() and all(
-        _matches(snapshot / hub._relative(name), entry, checks)
-        for name, entry in files.items()
-    ):
-        return snapshot
-    if not download:
-        raise FileNotFoundError(f"No complete cached ModelScope {kind} {repo}@{revision} for {filename or 'snapshot'}")
-    token = token or os.getenv("MODELSCOPE_API_TOKEN")
-    endpoint = (endpoint or os.getenv("MODELSCOPE_ENDPOINT") or _ENDPOINT).rstrip("/")
-    if endpoint not in {"https://modelscope.cn", _ENDPOINT, "https://modelscope.ai", "https://www.modelscope.ai"}:
-        raise ValueError("Expected an official HTTPS ModelScope endpoint")
-    base = f"{endpoint}/api/v1/{kind}s/{quote(repo)}/repo"
-    if files is None or filename is not None and filename not in files:
-        files = _inventory(base, kind, revision, token)
-        if not force:
-            hub._write(manifest, json.dumps(files).encode())
-    if filename is not None and filename not in files:
-        raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
+def _read_ref(path):
+    try:
+        return json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+def _generation_path(generations, name):
+    if "/" in hub._relative(name):
+        raise ValueError("Invalid ModelScope snapshot reference")
+    return generations / name
+
+
+def _download_files(base, token, snapshot, files, names, checks, *, force):
     def fetch(name):
         target = snapshot / hub._relative(name)
         size, digest, commit = files[name]
@@ -162,13 +143,99 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
                 checksum.update(block)
             if output.tell() != size or checksum.hexdigest() != digest:
                 raise ValueError(f"Invalid ModelScope download for {name}")
-    if filename is not None:
-        fetch(filename)
-    else:
+
+    if len(names) == 1:
+        fetch(next(iter(names)))
+    elif names:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            for _ in pool.map(fetch, files):
+            for _ in pool.map(fetch, names):
                 pass
+
+
+def _publish_generation(base, token, generations, ref, entries, checks):
+    generations.mkdir(parents=True, exist_ok=True)
+    snapshot = Path(tempfile.mkdtemp(dir=generations))
+    try:
+        _download_files(base, token, snapshot, entries, entries, checks, force=True)
+    except BaseException:
+        shutil.rmtree(snapshot, ignore_errors=True)
+        raise
+    # Publish only after every worker has validated its file. Once reference
+    # publication starts, the directory can be visible to other processes.
+    hub._write(ref, json.dumps({"snapshot": snapshot.name, "files": entries}).encode())
+    return snapshot
+
+
+def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, endpoint=None, *, force=False):
+    hub._repo_key(repo, kind)
+    if repo.count("/") != 1:
+        raise ValueError("ModelScope requires an owner/repository ID")
+    hub._relative(revision)
+    if filename is not None:
+        hub._relative(filename)
+    cache = cache_dir or os.getenv("MODELSCOPE_CACHE") or os.getenv("MS_CACHE_HOME") or "~/.cache/modelscope"
+    root = Path(cache).expanduser() / (kind + "s") / repo.replace("/", "--")
+    revision_key = hashlib.sha256(revision.encode()).hexdigest()
+    manifest = root / "datashoal-trees" / (revision_key + ".json")
+    current = root / "datashoal-current" / (revision_key + ".json")
+    generations = root / "datashoal-snapshots"
+    checks = root / "datashoal-verified"
+    state = None if force and filename is None else _read_ref(current)
+    generation = state["snapshot"] if state is not None else None
+    snapshot = _generation_path(generations, generation) if state is not None else root / "snapshots" / revision
+    files = state["files"] if state is not None else None
+    if files is None and not force:
+        files = _read_ref(manifest)
+    if filename is not None:
+        file_key = hashlib.sha256(filename.encode()).hexdigest()
+        file_ref = root / "datashoal-files" / revision_key / (generation or "legacy") / (file_key + ".json")
+        refreshed = None if force else _read_ref(file_ref)
+        if refreshed is not None:
+            file_snapshot = _generation_path(generations, refreshed["snapshot"])
+            file_entries = refreshed["files"]
+        else:
+            file_snapshot, file_entries = snapshot, files
+        path = file_snapshot / filename
+        if not force and path.is_file() and (
+            file_entries is None or filename in file_entries and _matches(path, file_entries[filename], checks)
+        ):
+            return path
+    elif not force and files is not None and snapshot.is_dir() and all(
+        _matches(snapshot / hub._relative(name), entry, checks) for name, entry in files.items()
+    ):
+        return snapshot
+    if not download:
+        raise FileNotFoundError(f"No complete cached ModelScope {kind} {repo}@{revision} for {filename or 'snapshot'}")
+    token = token or os.getenv("MODELSCOPE_API_TOKEN")
+    endpoint = (endpoint or os.getenv("MODELSCOPE_ENDPOINT") or _ENDPOINT).rstrip("/")
+    if endpoint not in {"https://modelscope.cn", _ENDPOINT, "https://modelscope.ai", "https://www.modelscope.ai"}:
+        raise ValueError("Expected an official HTTPS ModelScope endpoint")
+    base = f"{endpoint}/api/v1/{kind}s/{quote(repo)}/repo"
     if force:
+        entries = _inventory(base, kind, revision, token)
+        if filename is not None and filename not in entries:
+            raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
+        if filename is not None:
+            refreshed = _publish_generation(base, token, generations, file_ref,
+                                            {filename: entries[filename]}, checks)
+            return refreshed / filename
+        return _publish_generation(base, token, generations, current, entries, checks)
+
+    if filename is not None and file_entries is not None and filename in file_entries:
+        _download_files(base, token, file_snapshot, file_entries, (filename,), checks, force=False)
+        return file_snapshot / filename
+
+    if files is None or filename is not None and filename not in files:
+        files = _inventory(base, kind, revision, token)
+        if filename is not None:
+            if filename not in files:
+                raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
+            if generation is not None:
+                refreshed = _publish_generation(base, token, generations, file_ref,
+                                                {filename: files[filename]}, checks)
+                return refreshed / filename
         hub._write(manifest, json.dumps(files).encode())
+
     snapshot.mkdir(parents=True, exist_ok=True)
+    _download_files(base, token, snapshot, files, (filename,) if filename is not None else files, checks, force=False)
     return snapshot / filename if filename is not None else snapshot
