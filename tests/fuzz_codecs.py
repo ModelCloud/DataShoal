@@ -211,6 +211,7 @@ def check_case(rng, root, native, pool):
         ARROW_WITH_FLOATS,
         ARROW_WITH_NULL_UTF8,
         ARROW_WITH_PADDED_INTEGERS,
+        ARROW_UNDERFILLED_NESTED_BATCH,
         PARQUET,
         ROWS,
     )
@@ -258,6 +259,7 @@ def check_case(rng, root, native, pool):
         (ARROW_WITH_NULL_UTF8, ["text"], [{"text": None}, {"text": "a"}]),
         (ARROW_WITH_BOOL_STRUCT, ["id"], [{"id": 41}, {"id": 42}, {"id": 43}]),
         (ARROW_WITH_PADDED_INTEGERS, None, [{"id": 41}, {"id": 42}, {"id": 43}]),
+        (ARROW_UNDERFILLED_NESTED_BATCH, None, [{"x": [[1]]}, {"x": []}, {"x": [[2]]}]),
     ):
         wire = base64.b64decode(fixture)
         arrow.write_bytes(wire)
