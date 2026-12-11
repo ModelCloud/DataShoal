@@ -148,14 +148,17 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
             raise ValueError("provider must be hf or modelscope")
         _forced_offline(force, offline)
         revision = revision or "main"
+        root = hub._repo_dir(source)
+        previous_ref = hub._ref_contents(root, revision) if force else None
         commit = hub._resolve_commit(source, revision, offline, token, force=force)
         cached = _cached_split(source, split, config, commit, token, force)
         if cached is not None:
             if force:
-                hub._save_ref(hub._repo_dir(source), revision, commit)
+                hub._save_ref(root, revision, commit, previous=previous_ref)
             return cached
         return hub._split_rows(source, config, split, commit, token, offline,
-                               force=force, refresh_revision=revision if force else None)
+                               force=force, refresh_revision=revision if force else None,
+                               previous_ref=previous_ref)
     if type == "safetensors" and file is None and not (Path(source).expanduser().exists() or isinstance(source, Path)):
         raise ValueError("Select a SafeTensors repository shard with file=")
     path = _locate(source, repo_type, file, revision, download, token, provider)

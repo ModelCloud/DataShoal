@@ -239,6 +239,42 @@ class HubTests(unittest.TestCase):
             self.assertEqual(ref.read_text(), new_commit)
             self.assertEqual(fetch().collect(), [{"id": 2}, {"id": 3}])
 
+    def test_exact_viewer_prefix_and_competing_refresh_publication(self):
+        repo = "demo/rows"
+        ref = Path(self.home) / "hub/datasets--demo--rows/refs/main"
+        ref.parent.mkdir(parents=True)
+        ref.write_text(COMMIT)
+        old_target, new_target = "b" * 40, "c" * 40
+
+        def server(url, token):
+            revision = url.split("revision=")[-1]
+            response = Response(json.dumps({
+                "rows": [{"row_idx": 0, "row": {"id": revision[0]}}],
+                "num_rows_total": 1,
+            }).encode())
+            response.headers = {"X-Revision": revision}
+            return response
+
+        def refresh():
+            return load(repo, type="dataset", split="train", download=DownloadConfig(force=True))
+
+        with patch.object(hub, "_info", side_effect=[{"sha": old_target}, {"sha": new_target}]), \
+             patch.object(hub, "_open", side_effect=server):
+            older, newer = refresh(), refresh()
+            self.assertEqual(newer.take(1), [{"id": "c"}])
+            self.assertEqual(ref.read_text(), new_target)
+            self.assertEqual(older.collect(), [{"id": "b"}])
+            self.assertEqual(ref.read_text(), new_target)
+            self.assertEqual(load(repo, type="dataset", split="train").collect(), [{"id": "c"}])
+
+    def test_rejects_inconsistent_viewer_page_totals(self):
+        first = Response(b'{"num_rows_total":2,"rows":[{"row_idx":0,"row":{"id":1}}]}')
+        second = Response(b'{"num_rows_total":1,"rows":[]}')
+        with patch.object(hub, "_open", side_effect=[first, second]):
+            loaded = load("demo/rows", type="dataset", split="train", revision=COMMIT, download=True)
+            with self.assertRaisesRegex(ValueError, "Viewer row count changed"):
+                loaded.collect()
+
     def test_force_refreshes_viewer_page(self):
         def page(value):
             return Response(json.dumps({"rows": [{"row_idx": 0, "row": {"id": value}}],
