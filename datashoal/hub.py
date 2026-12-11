@@ -63,11 +63,27 @@ def _offline(local_only):
     return local_only or setting.upper() in {"1", "YES", "TRUE", "ON"}
 
 
+def _clean_token(token):
+    return token.replace("\r", "").replace("\n", "").strip() or None
+
+
+def _configured_token():
+    """Return the token huggingface_hub would use: ``HF_TOKEN``, then the stored login."""
+    if configured := _clean_token(os.getenv("HF_TOKEN") or ""):
+        return configured
+    # `hf auth login` stores the token at HF_TOKEN_PATH, by default $HF_HOME/token.
+    path = Path(os.path.expandvars(os.getenv("HF_TOKEN_PATH") or str(_home() / "token"))).expanduser()
+    try:
+        return _clean_token(path.read_text())
+    except FileNotFoundError:
+        return None
+
+
 def _read_token(token):
     """Resolve an HF-style ``token`` argument to the credential to send.
 
-    ``False`` requests anonymous access, ``None`` uses ``HF_TOKEN`` when set,
-    ``True`` requires ``HF_TOKEN`` and a string is sent as given.
+    ``False`` requests anonymous access, ``None`` uses ``HF_TOKEN`` or the stored
+    login when present, ``True`` requires one of them and a string is sent as given.
     """
     if token is False:
         return None
@@ -75,9 +91,9 @@ def _read_token(token):
         raise TypeError("token must be a string, True, False or None")
     if isinstance(token, str) and token:
         return token
-    configured = os.getenv("HF_TOKEN")
+    configured = _configured_token()
     if token is True and not configured:
-        raise ValueError("token=True requires the HF_TOKEN environment variable")
+        raise ValueError("token=True requires the HF_TOKEN environment variable or a stored `hf auth login` token")
     return configured
 
 
