@@ -280,6 +280,51 @@ def _write_regular_upload(output, reader, remote, size):
     output.write(b'"}}\n')
 
 
+def _open_upload_source(root, parts, item):
+    """Open one upload source as a regular file without following a symlink.
+
+    The walk only names files. A directory upload opens every component below the
+    source root relative to its parent descriptor, so a file or directory swapped
+    for a symlink after the walk is refused instead of read. A FIFO or device is
+    refused without blocking.
+    """
+    import errno
+    import os
+    import stat
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | cloexec | nofollow
+    try:
+        if parts and nofollow and os.open in os.supports_dir_fd:
+            directory_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow | cloexec
+            directory = os.open(root, directory_flags)
+            try:
+                for part in parts[:-1]:
+                    child = os.open(part, directory_flags, dir_fd=directory)
+                    os.close(directory)
+                    directory = child
+                descriptor = os.open(parts[-1], flags, dir_fd=directory)
+            finally:
+                os.close(directory)
+        else:
+            descriptor = os.open(item, flags)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise ValueError(f"Expected a regular file: {item}") from error
+        raise
+    try:
+        status = os.fstat(descriptor)
+        # Without O_NOFOLLOW the open may have followed a final symlink; the
+        # opened file must then still be the entry the path names itself.
+        if not stat.S_ISREG(status.st_mode) or (not nofollow and not os.path.samestat(status, os.lstat(item))):
+            raise ValueError(f"Expected a regular file: {item}")
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def upload(source, repo, *, type, file=None, revision=None, message="Upload with DataShoal", token=None):
     """Upload a file or directory into an existing repository in one Hub commit."""
     import base64
@@ -317,10 +362,11 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
                 item = Path(directory) / name
                 if item.is_symlink() or not item.is_file():
                     raise ValueError(f"Expected a regular file: {item}")
-                relative = item.relative_to(path).as_posix()
-                files.append((item, hub._relative(f"{file}/{relative}" if file else relative)))
+                relative = item.relative_to(path)
+                remote = hub._relative(f"{file}/{relative.as_posix()}" if file else relative.as_posix())
+                files.append((item, relative.parts, remote))
     elif path.is_file():
-        files = [(path, hub._relative(file or path.name))]
+        files = [(path, (), hub._relative(file or path.name))]
     else:
         raise FileNotFoundError(path)
     if not files:
@@ -344,8 +390,8 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
             batch = files[start : start + _PREUPLOAD_BATCH_SIZE]
             entries = []
             identities = {}
-            for item, remote in batch:
-                with item.open("rb") as reader:
+            for item, parts, remote in batch:
+                with _open_upload_source(path, parts, item) as reader:
                     stat = os.fstat(reader.fileno())
                     identities[remote] = hub._file_identity(stat)
                     sample = base64.b64encode(reader.read(512)).decode("ascii")
@@ -363,11 +409,11 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
                     raise ValueError("Unexpected path in Hub preupload response")
                 decisions[remote] = decision
 
-            for item, remote in batch:
+            for item, parts, remote in batch:
                 decision = decisions[remote]
                 if decision.get("shouldIgnore"):
                     continue
-                with item.open("rb") as reader:
+                with _open_upload_source(path, parts, item) as reader:
                     stat = os.fstat(reader.fileno())
                     if hub._file_identity(stat) != identities[remote]:
                         raise ValueError(f"Upload source changed after preupload: {item}")
