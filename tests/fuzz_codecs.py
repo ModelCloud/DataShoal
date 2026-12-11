@@ -218,6 +218,8 @@ def check_case(rng, root, native, pool):
     # Alter a Parquet payload byte while preserving its index and page structure.
     from test_parquet import (
         ARROW,
+        ARROW_LOGICAL_PREFIX,
+        ARROW_SKIPPED_NULL,
         ARROW_WITH_BOOL_STRUCT,
         ARROW_WITH_FLOATS,
         ARROW_WITH_NULL_UTF8,
@@ -271,10 +273,21 @@ def check_case(rng, root, native, pool):
         (ARROW_WITH_BOOL_STRUCT, ["id"], [{"id": 41}, {"id": 42}, {"id": 43}]),
         (ARROW_WITH_PADDED_INTEGERS, None, [{"id": 41}, {"id": 42}, {"id": 43}]),
         (ARROW_UNDERFILLED_NESTED_BATCH, None, [{"x": [[1]]}, {"x": []}, {"x": [[2]]}]),
+        (ARROW_SKIPPED_NULL, ["id"], [{"id": 42}]),
+        (ARROW_LOGICAL_PREFIX, None, [
+            {"id": 41, "text": "head", "ids": [[1], []]},
+            {"id": 42, "text": "tail-text", "ids": [[2, 3]]},
+            {"id": 43, "text": None, "ids": [[]]},
+        ]),
     ):
         wire = base64.b64decode(fixture)
         arrow.write_bytes(wire)
-        assert ArrowIPC.load(arrow, columns=columns).collect() == expected_rows
+        dataset = ArrowIPC.load(arrow, columns=columns)
+        assert dataset.collect() == expected_rows
+        count = rng.randrange(len(expected_rows) + 2)
+        assert dataset.take(count) == expected_rows[:count]
+        with patch.object(_jit, "_module", None):
+            assert dataset.take(count) == expected_rows[:count]
         # Vary all file truncation boundaries, including schema and batch frames.
         arrow.write_bytes(wire[: rng.randrange(len(wire))])
         ok, prefix = outcome(lambda: ArrowIPC.load(arrow, columns=columns).collect())
