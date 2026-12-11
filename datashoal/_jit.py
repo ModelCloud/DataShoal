@@ -14,10 +14,10 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
+from ._file_lock import file_lock
 from ._gear import TABLE
 
 _UNSET = object()
@@ -34,21 +34,6 @@ def _after_fork():
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork)
-
-
-@contextmanager
-def _build_lock(path):
-    with path.open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        yield
 
 
 def _check_cache_entry(path, expected):
@@ -96,7 +81,7 @@ def _compile_or_load():
     _check_cache_entry(directory, stat.S_ISDIR)
     library = directory / ("_native" + suffix)
     if not library.is_file():
-        with _build_lock(directory / "build.lock"):
+        with file_lock(directory / "build.lock"):
             if not library.is_file():
                 if executable is None:
                     raise FileNotFoundError(f"C compiler {cc!r} was not found on PATH")

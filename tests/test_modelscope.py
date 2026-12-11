@@ -258,6 +258,44 @@ class ModelScopeTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), b"{}")
             self.assertEqual(fetch(file="weights.bin").read_bytes(), old["weights.bin"])
 
+    def test_cold_named_fill_does_not_replace_an_inventory_published_while_waiting(self):
+        old = {"weights.bin": b"old weights"}
+        new = {"weights.bin": b"new weights", "config.json": b"{}"}
+        named_listing = threading.Event()
+        release_listing = threading.Event()
+
+        def respond(url, token):
+            params = parse_qs(urlsplit(url).query)
+            files = new if token == "named" else old
+            if "FilePath" in params:
+                name, = params["FilePath"]
+                return io.BytesIO(files[name])
+            if token == "named":
+                named_listing.set()
+                self.assertTrue(release_listing.wait(timeout=5))
+            inventory = [dict(self.entry, Path=name, Size=len(body), Sha256=hashlib.sha256(body).hexdigest())
+                         for name, body in files.items()]
+            return io.BytesIO(json.dumps({"Code": 200, "Data": {"Files": inventory}}).encode())
+
+        def fetch(**kwargs):
+            return load("demo/shoal", type="model", provider="modelscope", **kwargs)
+
+        with patch.object(modelscope, "_get", side_effect=respond), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(fetch, file="config.json", download=True, token="named")
+            try:
+                self.assertTrue(named_listing.wait(timeout=5))
+                snapshot = fetch(download=True)
+                self.assertEqual(fetch(), snapshot)
+            finally:
+                release_listing.set()
+            config = pending.result(timeout=5)
+
+        with patch.object(modelscope, "_get", side_effect=AssertionError("unexpected network")):
+            self.assertEqual(fetch(), snapshot)
+            self.assertEqual({path.name: path.read_bytes() for path in snapshot.iterdir()}, old)
+            self.assertEqual(fetch(file="config.json"), config)
+            self.assertEqual(config.read_bytes(), new["config.json"])
+
     def test_concurrent_forced_refreshes_publish_separate_complete_generations(self):
         beginning = threading.Barrier(2)
 
