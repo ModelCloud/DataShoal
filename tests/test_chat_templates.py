@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from datashoal._jit import native
-from datashoal.chat_templates import _python_segments, parse_chat_template
+from datashoal.chat_templates import ChatTemplate, _python_segments, parse_chat_template
 
 
 def walk(node):
@@ -91,3 +91,62 @@ class ChatParserTests(unittest.TestCase):
             self.assertEqual(parse_chat_template(self.source), expected)
         with ThreadPoolExecutor(4) as workers:
             self.assertEqual(list(workers.map(parse_chat_template, [self.source] * 32)), [expected] * 32)
+
+
+class ChatRendererTests(unittest.TestCase):
+    def test_prompt_whitespace_macros_tools_and_generation(self):
+        source = (
+            "{% macro turn(m) %}<{{ m.role }}>{{ m.content|trim }}{% endmacro %}\n"
+            "{% set ns = namespace(n=0) %}\n"
+            "  {% for m in messages if m.content is string %}\n"
+            "{{ turn(m) }}\n"
+            "  {% set ns.n = ns.n + 1 %}\n"
+            "  {% endfor %}\n"
+            "{% if tools %}{{ tools|tojson(indent=0) }}\n{% endif %}"
+            "{% if 0 < ns.n < 3 and add_generation_prompt %}"
+            "{% generation %}<assistant>{% endgeneration %}{% endif %}\n"
+        )
+        data = {
+            "messages": [{"role": "user", "content": "  你好  "}, {"role": "user", "content": []}],
+            "tools": ["搜索"],
+            "add_generation_prompt": True,
+        }
+        expected = '<user>你好\n[\n"搜索"\n]\n<assistant>'
+        self.assertEqual(ChatTemplate(source).render(**data), expected)
+        with patch("datashoal._jit._module", None):
+            self.assertEqual(ChatTemplate(source).render(**data), expected)
+
+    def test_slices_namespace_and_filter_blocks(self):
+        template = ChatTemplate(
+            "{% set snippet|trim %} {{ items[1:]|join(',') }} {% endset %}"
+            "{{ items[:1]|join }}:{{ items[::-1]|join(',') }}|"
+            "{% filter trim|upper %} {{ snippet }} {% endfilter %}"
+        )
+        self.assertEqual(template.render(items=["a", "b", "c"]), "a:c,b,a|B,C")
+
+    def test_render_context_is_data_only_and_thread_local(self):
+        template = ChatTemplate("{% set ns = namespace() %}{% set ns.value = row.value %}{{ ns.value }}")
+        with ThreadPoolExecutor(4) as workers:
+            self.assertEqual(
+                list(workers.map(lambda value: template.render(row={"value": value}), range(64))),
+                [str(i) for i in range(64)],
+            )
+        with self.assertRaises(TypeError):
+            template.render(row=object())
+        with self.assertRaises(ValueError) as failure:
+            ChatTemplate("{% set row.value = 3 %}").render(row={"value": 2})
+        self.assertIn("namespace", str(failure.exception))
+
+    def test_render_limits(self):
+        with self.assertRaises(ValueError) as failure:
+            ChatTemplate("{{ 'x' * 17000000 }}").render()
+        self.assertIn("size limit", str(failure.exception))
+        cyclic = []
+        cyclic.append(cyclic)
+        with self.assertRaises(ValueError) as failure:
+            ChatTemplate("{{ value }}").render(value=cyclic)
+        self.assertIn("nesting limit", str(failure.exception))
+        with patch("datashoal._chat_render._MAX_STEPS", 40):
+            with self.assertRaises(ValueError) as failure:
+                ChatTemplate("{% for x in range(50) %}{% endfor %}").render()
+            self.assertIn("work limit", str(failure.exception))

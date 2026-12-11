@@ -18,6 +18,8 @@ For each affected entry point, trace sizes and ownership from external input to 
 
 ## Parsers and renderers
 
+Route every regular expression through PyPcre (`import pcre` in Python, PyPcre's ABI in C). Python's `re`, the `regex` package, direct PCRE2 bindings, and all other regex engines are prohibited in runtime code, tests, and tools.
+
 1. Check bounded input spans before forming, advancing, or subtracting pointers. Prove pointer pairs refer to the same live allocation. Guard lookahead and empty input. Check allocation products before multiplying and buffer growth before adding or doubling.
 2. Reserve a cumulative budget before allocating or traversing children, including container snapshots. Cap source bytes, nesting, node and tag counts, identifier lengths, output bytes, and real work. Charge empty loop iterations, lookup steps, and sparse container traversal. A limit failure must unwind without returning a partial result.
 3. Track every size, pointer, and strong reference from acquisition through cleanup. Initialize each record before incrementing the count used by readers and cleanup. Preserve the old owner until a reallocation succeeds. Never read borrowed references from a mutable container across an unlock or free its owner before the last read.

@@ -2,14 +2,15 @@
 
 """Bounded, standard-library implementation of the native template subset."""
 
-import re
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import NamedTuple
 
+import pcre
+
 _SPACE = " \t\n\r\f\v"
-_OPEN = re.compile(r"\{([{%#])")
-_WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+_OPEN = pcre.compile(r"\{([{%#])")
+_WORD = pcre.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 _CLOSE = {"{": "}}", "%": "%}", "#": "#}"}
 _MAX_SOURCE = 1 << 20
 _MAX_BYTES = 16 << 20
@@ -138,9 +139,10 @@ def template_compile(source):
 
 
 class _Context:
-    def __init__(self):
+    def __init__(self, *, preserve_lists=False):
         self.items = 1
         self.text_bytes = self.dict_storage = 0
+        self.preserve_lists = preserve_lists
 
     def _reserve(self, count):
         if count > _MAX_ITEMS - self.items:
@@ -192,7 +194,10 @@ class _Context:
             entries = tuple(islice(value, count + 1)) if kind is list else value
             if len(entries) != count:
                 raise ValueError("Template sequence changed during snapshot")
-            return tuple(self.copy(item, depth + 1) for item in entries)
+            result = (self.copy(item, depth + 1) for item in entries)
+            if self.preserve_lists and kind is list:
+                return list(result)
+            return tuple(result)
         raise TypeError("Template data requires plain dicts, lists, tuples and scalars")
 
 

@@ -5,11 +5,12 @@
 import hashlib
 import json
 import os
-import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+import pcre
 
 from . import hub
 
@@ -75,8 +76,8 @@ def _inventory(base, kind, revision, token):
         if item["Type"] != "blob":
             raise ValueError("Unexpected ModelScope file listing")
         size, digest, commit = item["Size"], item["Sha256"], item["Revision"]
-        if (type(size) is not int or size < 0 or not re.fullmatch("[0-9a-f]{64}", digest or "")
-                or not re.fullmatch("[0-9a-f]{40}", commit or "")):
+        if (type(size) is not int or size < 0 or not pcre.fullmatch("[0-9a-f]{64}", digest or "")
+                or not pcre.fullmatch("[0-9a-f]{40}", commit or "")):
             raise ValueError(f"Incomplete ModelScope integrity metadata for {path}")
         files[path] = [size, digest, commit]
     return files

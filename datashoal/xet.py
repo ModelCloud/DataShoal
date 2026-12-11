@@ -5,12 +5,13 @@
 import io
 import json
 import os
-import re
 import time
 from email.parser import BytesParser
 from email.policy import default
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
+
+import pcre
 
 from . import hub
 from ._jit import accelerate
@@ -164,7 +165,7 @@ def reconstruct(repo, kind, commit, filename, size, file_id, token):
         with _request(url, token=token or os.getenv("HF_TOKEN"), body=urlencode({"paths": filename}).encode()) as r:
             entries = json.load(r)
         file_id = next((e.get("xetHash") for e in entries if e["path"] == filename), None)
-    if not isinstance(file_id, str) or not re.fullmatch("[a-f0-9]{64}", file_id):
+    if not isinstance(file_id, str) or not pcre.fullmatch("[a-f0-9]{64}", file_id):
         raise ValueError(f"Hub has no Xet file ID for {filename}")
     session = _Session(repo, kind, commit, "read", token)
     for start in range(0, size, 8 << 20):

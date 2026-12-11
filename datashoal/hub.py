@@ -5,7 +5,6 @@
 import hashlib
 import json
 import os
-import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,11 +12,13 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+import pcre
+
 from .dataset import Dataset
 
 _HUB = "https://huggingface.co"
 _VIEWER = "https://datasets-server.huggingface.co"
-_SHA = re.compile(r"[0-9a-f]{40}")
+_SHA = pcre.compile(r"[0-9a-f]{40}")
 
 
 def _home():
@@ -30,7 +31,7 @@ def _repo_key(repo, kind="dataset"):
         raise ValueError("type must be model or dataset")
     parts = repo.split("/")
     if len(parts) > 2 or any(
-        not re.fullmatch(r"[\w.-]+", part) or ".." in part or "--" in part or part.startswith(".")
+        not pcre.fullmatch(r"[\w.-]+", part) or ".." in part or "--" in part or part.startswith(".")
         for part in parts
     ):
         raise ValueError(f"Invalid dataset repo ID: {repo!r}")
@@ -144,7 +145,7 @@ def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=Fa
     if not force and snapshot.is_file() and snapshot.stat().st_size == size:
         return snapshot
     digest = entry.get("lfs_sha256") or entry["blob_id"]
-    if not re.fullmatch(r"[0-9a-f]{64}" if "lfs_sha256" in entry else r"[0-9a-f]{40}", digest):
+    if not pcre.fullmatch(r"[0-9a-f]{64}" if "lfs_sha256" in entry else r"[0-9a-f]{40}", digest):
         raise ValueError("Invalid blob digest in Hub metadata")
     blob = root / "blobs" / digest
     if force or not blob.is_file() or blob.stat().st_size != size:
