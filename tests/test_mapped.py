@@ -89,26 +89,37 @@ class MappedTests(unittest.TestCase):
             self.assertEqual(words.tobytes(), b"abcdefgh")
             self.assertEqual(reader.readinto(words), 0)
 
-    def test_shards_prefix_error_and_explicit_close(self):
+    def test_text_shards_close_files_on_prefix_error_and_explicit_close(self):
+        # Text shards are read, never mapped, so a truncating writer cannot fault them.
         size = mmap.ALLOCATIONGRANULARITY
         first = self.root / "a.txt"
         second = self.root / "b.txt"
         first.write_text("one\n")
         second.write_text("two\n" + "x" * size + "\n")
-        with small_windows() as regions:
+        opened = []
+
+        def track(path):
+            opened.append(open(path, "rb"))
+            return opened[-1]
+
+        with small_windows() as regions, patch("datashoal.dataset._open_shard", track):
             self.assertEqual(load([first, second], type="dataset").take(1), [{"text": "one"}])
-            self.assertTrue(all(r.closed for r in regions))
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(all(f.closed for f in opened))
             rows = iter(load([first, second], type="dataset"))
             self.assertEqual(next(rows)["text"], "one")
             self.assertEqual(next(rows)["text"], "two")
-            self.assertTrue(regions[1].closed)
+            self.assertTrue(opened[1].closed)
+            self.assertFalse(opened[2].closed)
             rows.close()
-            self.assertTrue(all(r.closed for r in regions))
-        invalid = self.root / "bad.jsonl"
-        invalid.write_text("broken\n" + "x" * size)
-        with small_windows() as regions, self.assertRaises(ValueError):
-            load(invalid, type="dataset").collect()
-        self.assertTrue(all(r.closed for r in regions))
+            self.assertTrue(all(f.closed for f in opened))
+            invalid = self.root / "bad.jsonl"
+            invalid.write_text("broken\n" + "x" * size)
+            with self.assertRaises(ValueError):
+                load(invalid, type="dataset").collect()
+            self.assertEqual(len(opened), 4)
+            self.assertTrue(all(f.closed for f in opened))
+        self.assertEqual(regions, [])
 
     def test_parquet_output_lives_independently_of_mappings(self):
         p = self.root / "ids.parquet"

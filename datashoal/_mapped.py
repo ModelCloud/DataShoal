@@ -150,17 +150,12 @@ class MappedReader(io.RawIOBase):
 
 
 @contextmanager
-def mapped_file(path, *, allow_stream=False, window=None):
-    opener = None
-    if not allow_stream:
-        def opener(name, flags):
-            return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+def mapped_file(path, *, window=None):
+    def opener(name, flags):
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
     with open(path, "rb", opener=opener) as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            if not allow_stream:
-                raise ValueError("Mapped binary shards require a regular file")
-            yield file
-        else:
-            with MappedReader(_Source(file, window)) as cursor:
-                yield cursor
+            raise ValueError("Mapped binary shards require a regular file")
+        with MappedReader(_Source(file, window)) as cursor:
+            yield cursor

@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
+import subprocess
 import sys
 import tempfile
 import time
@@ -83,7 +85,7 @@ class ShardTests(unittest.TestCase):
         ):
             with self.subTest(bad_row=bad_row):
                 source = StringIO("[" + bad_row + ",{}" * 65536 + "]")
-                with patch("datashoal.dataset._mapped_text", return_value=nullcontext(source)):
+                with patch("datashoal.dataset._shard_text", return_value=nullcontext(source)):
                     with self.assertRaises(ValueError) as failure:
                         load([path], type="dataset").take(1)
                 self.assertIn(message, str(failure.exception))
@@ -108,12 +110,50 @@ class ShardTests(unittest.TestCase):
         with os.fdopen(read_fd, "rb") as reader:
             with os.fdopen(write_fd, "wb") as writer:
                 writer.write(b' \r\n\n  {"id": 1}\n{"id": 2}\ninvalid\n')
-            with patch("datashoal.dataset.mapped_file", return_value=nullcontext(reader)):
+            with patch("datashoal.dataset._open_shard", return_value=nullcontext(reader)):
                 rows = iter(hf_compat.load_dataset("json", data_files=path, split="train", streaming=True))
                 self.assertEqual(next(rows), {"id": 1})
                 self.assertEqual(next(rows), {"id": 2})
                 with self.assertRaisesRegex(ValueError, r"rows\.json:5: Expecting value"):
                     next(rows)
+
+    def test_text_shard_truncated_while_streaming_ends_without_killing_the_reader(self):
+        # A writer that rewrites a shard in place truncates it under the reader.
+        # A mapped shard faults (SIGBUS) on the next copy and kills the
+        # interpreter; an ordinary read just sees the shorter file. Run the
+        # reader in a child so a fault fails the test instead of the suite.
+        script = (
+            "import os, sys\n"
+            "from datashoal import load\n"
+            "path, kind = sys.argv[1], sys.argv[2]\n"
+            "with open(path, 'w', encoding='utf-8') as out:\n"
+            "    if kind == '.csv':\n"
+            "        out.write('id,text\\n')\n"
+            "    for i in range(4096):\n"
+            "        text = 'x' * 40\n"
+            "        out.write({'.csv': f'{i},{text}\\n', '.txt': f'{i} {text}\\n'}.get(kind,"
+            " f'{{\"id\": {i}, \"text\": \"{text}\"}}\\n'))\n"
+            "rows = iter(load(path, type='dataset'))\n"
+            "next(rows)\n"
+            "os.truncate(path, 0)\n"
+            "count = 1\n"
+            "try:\n"
+            "    for _ in rows:\n"
+            "        count += 1\n"
+            "except ValueError:\n"
+            "    pass\n"
+            "print(count)\n"
+        )
+        for kind in (".jsonl", ".json", ".csv", ".txt"):
+            with self.subTest(kind=kind):
+                path = self.root / ("rows" + kind)
+                result = subprocess.run(
+                    [sys.executable, "-c", script, str(path), kind],
+                    capture_output=True, text=True, timeout=120,
+                    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertLess(int(result.stdout), 4096)
 
     def test_json_short_reads_decode_split_utf8_and_line_endings(self):
         from datashoal.dataset import _AvailableJSONText
@@ -128,7 +168,7 @@ class ShardTests(unittest.TestCase):
         path = self.root / "rows.json"
         reader_socket, writer_socket = socket.socketpair()
         with reader_socket, writer_socket, reader_socket.makefile("rb") as reader, ThreadPoolExecutor(1) as pool:
-            with patch("datashoal.dataset.mapped_file", return_value=nullcontext(reader)):
+            with patch("datashoal.dataset._open_shard", return_value=nullcontext(reader)):
                 rows = iter(hf_compat.load_dataset("json", data_files=path, split="train", streaming=True))
                 first = pool.submit(next, rows)
                 try:
@@ -272,7 +312,7 @@ class ShardTests(unittest.TestCase):
                 attempts.append(len(source))
                 return super().raw_decode(source, idx)
 
-        with patch("datashoal.dataset._mapped_text", return_value=nullcontext(text)), \
+        with patch("datashoal.dataset._shard_text", return_value=nullcontext(text)), \
              patch("datashoal.dataset.json.JSONDecoder", CountedDecoder):
             actual = load([self.root / "rows.json"], type="dataset").collect()
         self.assertTrue(actual == expected)
