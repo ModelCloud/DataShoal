@@ -187,6 +187,38 @@ class ShardTests(unittest.TestCase):
             self.assertEqual(list(dataset), [{"id": 0}, {"id": 1}])
             self.assertEqual(visits, [0, 1, 2, 3, 4, 0, 1])
 
+    def test_materialized_percentage_prefix_replays_regular_shard(self):
+        from datashoal import Dataset
+
+        path = self.root / "rows.jsonl"
+        path.write_text("fixture")
+        visits = []
+
+        def factory():
+            for i in range(4):
+                visits.append(i)
+                yield {"id": i}
+
+        with patch("datashoal.hf_compat._read", return_value=Dataset(factory)):
+            dataset = hf_compat.load_dataset("json", data_files=path, split="train[:50%]")
+        self.assertEqual(list(dataset), [{"id": 0}, {"id": 1}])
+        self.assertEqual(visits, [0, 1, 2, 3, 0, 1])
+
+    def test_materialized_percentage_prefix_keeps_one_pass_for_custom_readers(self):
+        source = self.root / "rows.custom"
+        source.touch()
+        reads = []
+
+        def reader(path):
+            reads.append(path)
+            yield from ({"id": i} for i in range(4))
+
+        result = hf_compat.load_dataset(
+            "custom", data_files=source, split="train[:50%]", readers={".custom": reader},
+        )
+        self.assertEqual(list(result), [{"id": 0}, {"id": 1}])
+        self.assertEqual(reads, [source])
+
     def test_streaming_full_percentage_prefix_stops_early(self):
         path = self.root / "rows.jsonl"
         path.write_bytes(b'{"id": 1}\nBAD\n')

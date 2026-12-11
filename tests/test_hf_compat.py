@@ -10,6 +10,18 @@ from datashoal import hf_compat
 
 
 class CompatTests(unittest.TestCase):
+    def test_index_only_selections_share_storage_and_detach_public_rows(self):
+        source = hf_compat.Dataset.from_list([{"ids": [1, 2]}, {"ids": [3]}])
+        selection = source.select([0, 0, 1])
+        self.assertIs(selection._rows[0], source._rows[0])
+        self.assertIs(selection._rows[1], source._rows[0])
+        selection[0]["ids"].append(9)
+        self.assertEqual(selection["ids"], [[1, 2], [1, 2], [3]])
+        filtered = source.filter(lambda row: row["ids"].pop(0) == 1)
+        self.assertEqual(filtered["ids"], [[1, 2]])
+        self.assertIs(filtered._rows[0], source._rows[0])
+        self.assertEqual(source["ids"], [[1, 2], [3]])
+
     def test_selection_and_indexing(self):
         ds = hf_compat.Dataset.from_dict({"x": [0, 1, 2], "text": ["a", "b", "c"]})
         self.assertEqual(ds.select([2, 1, 2])["x"], [2, 1, 2])
