@@ -35,6 +35,15 @@ ARROW_WITH_FLOATS = (
     "AAAAAAQAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA"
     "ADgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADEAAAAAAAwAAAOa1twAAAAAA/////wAAAAA="
 )
+ARROW_WITH_NULL_UTF8 = (
+    "/////6AAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAIAAABAAAAABAAAANj///8AAAEU"
+    "EAAAABgAAAAEAAAAAAAAAAUAAABsYXJnZQAAAMj///8QABQACAAGAAcADAAAABAAEAAAAAAAAQUQAAAAHAAAAAQAAAAAAAAA"
+    "BAAAAHRleHQAAAAABAAEAAQAAAAAAAAA/////9gAAAAUAAAAAAAAAAwAFgAGAAUACAAMAAwAAAAAAwQAGAAAAEgAAAAAAAAA"
+    "AAAKABgADAAEAAgACgAAAHwAAAAQAAAAAgAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAQAAAAAAAAAIAAAAAAAAAAwAAAAAAAAA"
+    "GAAAAAAAAAACAAAAAAAAACAAAAAAAAAAAQAAAAAAAAAoAAAAAAAAABgAAAAAAAAAQAAAAAAAAAACAAAAAAAAAAAAAAACAAAA"
+    "AgAAAAAAAAABAAAAAAAAAAIAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAAAAAABAAAAAgAAAAAAAAD/YQAAAAAAAAIAAAAAAAAA"
+    "AAAAAAAAAAABAAAAAAAAAAIAAAAAAAAA/2EAAAAAAAD/////AAAAAA=="
+)
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
@@ -88,6 +97,30 @@ class ParquetTests(unittest.TestCase):
                         _arrow_values(pack("<2" + fmt, 0, 1), payload, width, True)
                     with self.assertRaisesRegex(TypeError, "immutable"):
                         _arrow_values(offsets, memoryview(bytearray(payload)).toreadonly(), width, False)
+
+    def test_arrow_null_utf8_slots_are_not_decoded(self):
+        path = self.path.with_suffix(".arrow")
+        path.write_bytes(base64.b64decode(ARROW_WITH_NULL_UTF8))
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(ArrowIPC.load(path).collect(), [
+                    {"text": None, "large": None},
+                    {"text": "a", "large": "a"},
+                ])
+
+    def test_arrow_byte_array_validity_buffers_on_both_backends(self):
+        offsets = pack("<3i", 0, 1, 2)
+        payload = b"\xffa"
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(_arrow_values(offsets, payload, 4, True, memoryview(b"\x02")), [None, "a"])
+                self.assertEqual(_arrow_values(offsets, payload, 4, False, b"\x02"), [None, b"a"])
+                with self.assertRaisesRegex(ValueError, "Missing Arrow validity bits"):
+                    _arrow_values(offsets, payload, 4, True, b"")
+                with self.assertRaisesRegex(TypeError, "immutable"):
+                    _arrow_values(offsets, payload, 4, True, memoryview(bytearray(b"\x02")).toreadonly())
+                with self.assertRaises(UnicodeDecodeError):
+                    _arrow_values(offsets, payload, 4, True, b"\x03")
 
     def test_arrow_stream(self):
         path = self.path.with_suffix(".arrow")

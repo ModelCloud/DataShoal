@@ -185,7 +185,7 @@ def check_case(rng, root, native, pool):
             assert Parquet.load(path).collect() == nested
 
     # Alter a Parquet payload byte while preserving its index and page structure.
-    from test_parquet import ARROW, ARROW_WITH_FLOATS, PARQUET, ROWS
+    from test_parquet import ARROW, ARROW_WITH_FLOATS, ARROW_WITH_NULL_UTF8, PARQUET, ROWS
 
     encoded = bytearray(base64.b64decode(PARQUET))
     encoded[28] ^= 1 << rng.randrange(8)
@@ -203,22 +203,31 @@ def check_case(rng, root, native, pool):
               for _ in range(rng.randrange(30))]
     payload = bytearray()
     offsets = bytearray(width)
-    for value in values:
-        payload.extend(value.encode() if text else value)
+    validity = bytearray((len(values) + 7) // 8) if rng.choice([True, False]) else None
+    for i, value in enumerate(values):
+        if validity is not None and rng.randrange(3) == 0:
+            values[i] = None
+            payload.extend(b"\xff")
+        else:
+            if validity is not None:
+                validity[i // 8] |= 1 << (i % 8)
+            payload.extend(value.encode() if text else value)
         offsets.extend(struct.pack(fmt, len(payload)))
     payload, offsets = bytes(payload), bytes(offsets)
-    assert native.arrow_values(offsets, payload, width, text) == values
+    validity = bytes(validity) if validity is not None else None
+    assert native.arrow_values(offsets, payload, width, text, validity) == values
     damaged = mutate(rng, offsets)
-    fast = outcome(lambda: native.arrow_values(damaged, payload, width, text))
+    fast = outcome(lambda: native.arrow_values(damaged, payload, width, text, validity))
     with patch.object(_jit, "_module", None):
-        assert _arrow_values(offsets, payload, width, text) == values
-        assert fast == outcome(lambda: _arrow_values(damaged, payload, width, text))
+        assert _arrow_values(offsets, payload, width, text, validity) == values
+        assert fast == outcome(lambda: _arrow_values(damaged, payload, width, text, validity))
 
     arrow = root / "rows.arrow"
     for fixture, columns, expected_rows in (
         (ARROW, None, ROWS),
         (ARROW, ["ids"], [{"ids": row["ids"]} for row in ROWS]),
         (ARROW_WITH_FLOATS, ["text"], [{"text": "a"}, {"text": "海"}]),
+        (ARROW_WITH_NULL_UTF8, ["text"], [{"text": None}, {"text": "a"}]),
     ):
         wire = base64.b64decode(fixture)
         arrow.write_bytes(wire)
