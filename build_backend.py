@@ -8,10 +8,12 @@ import gzip
 import hashlib
 import io
 import os
+import secrets
 import tarfile
 import time
 import tomllib
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from sys import implementation as _implementation
 
@@ -45,6 +47,34 @@ def _sources():
     )
 
 
+@contextmanager
+def _publish(directory, filename):
+    """Write a distribution to a private sibling, then rename it over ``filename``.
+
+    A failed build leaves no partial archive and keeps a previous distribution of
+    the same name. The file is created with the umask's permissions.
+    """
+    target = Path(directory) / filename
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    while True:
+        partial = target.with_name(f".{filename}.{secrets.token_hex(8)}.partial")
+        try:
+            fd = os.open(partial, flags, 0o666)
+        except FileExistsError:
+            continue
+        break
+    try:
+        with open(fd, "wb") as stream:
+            yield target, stream
+        os.replace(partial, target)
+    except BaseException:
+        try:
+            partial.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def _check_runtime():
     if _implementation.name != "cpython":
         raise RuntimeError("Building DataShoal requires CPython 3.11 or newer")
@@ -70,7 +100,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     files[f"{info}/RECORD"] = record.getvalue().encode("utf-8")
     epoch = os.environ.get("SOURCE_DATE_EPOCH")
     timestamp = time.gmtime(max(315532800, int(epoch)))[:6] if epoch is not None else None
-    with zipfile.ZipFile(Path(wheel_directory) / filename, "w", zipfile.ZIP_DEFLATED) as wheel:
+    with _publish(wheel_directory, filename) as (_, stream), \
+            zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as wheel:
         for name, data in files.items():
             member = name if timestamp is None else zipfile.ZipInfo(name, timestamp)
             wheel.writestr(member, data, compress_type=zipfile.ZIP_DEFLATED)
@@ -93,7 +124,9 @@ def build_sdist(sdist_directory, config_settings=None):
             member.mode = 0o644
         return member
 
-    with gzip.GzipFile(Path(sdist_directory) / filename, "wb", mtime=timestamp) as compressed, \
+    # The gzip header records the target's name, as when the backend opened it directly.
+    with _publish(sdist_directory, filename) as (target, stream), \
+            gzip.GzipFile(str(target), "wb", fileobj=stream, mtime=timestamp) as compressed, \
             tarfile.open(fileobj=compressed, mode="w") as archive:
         for path in paths:
             archive.add(path, arcname=f"{DIST}/{path.relative_to(ROOT).as_posix()}", filter=normalize)

@@ -60,6 +60,45 @@ class BuildTests(unittest.TestCase):
                 metadata = next(name for name in archive.namelist() if name.endswith("/METADATA"))
                 self.assertIn(b"https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/", archive.read(metadata))
 
+    def test_failed_build_keeps_previous_distribution_and_leaves_no_partial_file(self):
+        # A frontend rebuilding into dist/ (same version) must not lose the previous
+        # artifact or publish a truncated one when writing fails part-way, for example
+        # when the disk fills. A truncated sdist is still a readable gzip/tar stream.
+        def fail_on_third(owner, method):
+            real = getattr(owner, method)
+            calls = []
+
+            def flaky(self, *args, **kwargs):
+                calls.append(None)
+                if len(calls) == 3:
+                    raise OSError(28, "No space left on device")
+                return real(self, *args, **kwargs)
+
+            return patch.object(owner, method, flaky)
+
+        for build, failure in (
+            (build_sdist, fail_on_third(tarfile.TarFile, "addfile")),
+            (build_wheel, fail_on_third(zipfile.ZipFile, "writestr")),
+        ):
+            with self.subTest(build=build.__name__), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                name = build(output)
+                previous = (output / name).read_bytes()
+                with failure, self.assertRaisesRegex(OSError, "No space left"):
+                    build(output)
+                self.assertEqual([path.name for path in output.iterdir()], [name])
+                self.assertEqual((output / name).read_bytes(), previous)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_distributions_are_created_with_umask_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for build in (build_sdist, build_wheel):
+                with self.subTest(build=build.__name__):
+                    mode = (Path(directory) / build(directory)).stat().st_mode & 0o777
+                    umask = os.umask(0o022)
+                    os.umask(umask)
+                    self.assertEqual(mode, 0o666 & ~umask)
+
 
 # Runs in a fresh interpreter whose only DataShoal is the unpacked distribution: it must
 # compile the native extension from the shipped C sources and round-trip real data.
