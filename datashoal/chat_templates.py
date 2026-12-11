@@ -103,14 +103,19 @@ _segments = accelerate(_python_segments, "chat_template_segments")
 
 
 def _tokens(source):
+    # One scan keeps PyPcre's resume offset internal. Matching from a str
+    # position per token would convert that offset from the start of the tag
+    # each time, which is quadratic once the tag holds non-ASCII text. No
+    # alternative matches empty text, so a gap marks an invalid token.
     cursor = 0
-    while cursor < len(source):
-        match = _TOKEN.match(source, cursor)
-        if match is None:
-            raise ValueError("Invalid chat template token")
+    for match in _TOKEN.finditer(source):
+        if match.start() != cursor:
+            break
         cursor = match.end()
         if match.lastgroup:
             yield match.lastgroup, match.group()
+    if cursor != len(source):
+        raise ValueError("Invalid chat template token")
 
 
 class _Tag:

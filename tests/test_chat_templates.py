@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import random
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -62,6 +63,28 @@ class ChatParserTests(unittest.TestCase):
         ):
             with self.subTest(prefix=source[:30]), self.assertRaises(ValueError):
                 parse_chat_template(source)
+
+    def test_non_ascii_tag_tokenizes_in_linear_time(self):
+        # A non-ASCII character early in a long tag must not make each token
+        # lookup rescan the tag from its start.
+        def source(prefix):
+            return "{{ " + prefix + (" " * 28 + "~ x") * 8000 + " }}"
+
+        def elapsed(text):
+            best = float("inf")
+            for _ in range(2):
+                start = time.perf_counter()
+                tree = parse_chat_template(text)
+                best = min(best, time.perf_counter() - start)
+            return best, tree
+
+        ascii_time, ascii_tree = elapsed(source('"a"'))
+        unicode_time, unicode_tree = elapsed(source('"\u00e9"'))
+        self.assertEqual(
+            [node.value for node in walk(unicode_tree) if node.kind == "string"], ["\u00e9"]
+        )
+        self.assertEqual(len(list(walk(unicode_tree))), len(list(walk(ascii_tree))))
+        self.assertLess(unicode_time, 3 * ascii_time + 0.05)
 
     def test_native_segments_match_python_with_truncations(self):
         module = native()
