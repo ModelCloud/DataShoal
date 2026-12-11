@@ -166,9 +166,10 @@ def _multipart_headers(response, boundary):
     marker = b"--" + boundary
     final = marker + b"--"
 
-    def line():
+    def line(*, allow_final=False):
         data = response.readline(_HEADER_BYTES + 1)
-        if not data.endswith(b"\n") or len(data) > _HEADER_BYTES:
+        terminated = data.endswith(b"\n") or (allow_final and data.rstrip(b" \t") == final)
+        if not terminated or len(data) > _HEADER_BYTES:
             raise ValueError("Invalid Xet multipart header line")
         return data
 
@@ -189,7 +190,7 @@ def _multipart_headers(response, boundary):
         yield BytesHeaderParser(policy=default).parsebytes(bytes(header))
         if line().strip(b"\r\n"):
             raise ValueError("Missing Xet multipart separator")
-        delimiter = line()
+        delimiter = line(allow_final=True)
 
 
 def _ranges(entry):
