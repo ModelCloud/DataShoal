@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
@@ -136,6 +136,55 @@ class ShardTests(unittest.TestCase):
                     self.assertEqual(first.result(timeout=5), {"text": "海"})
                     writer.write('{"text":"次"}]'.encode("utf-8"))
                 self.assertEqual(list(rows), [{"text": "次"}])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_gzip_json_pipe_releases_complete_row_before_the_writer_closes(self):
+        path = self.root / "rows.json.gz"
+        os.mkfifo(path)
+        rows = iter(load(path, type="dataset"))
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(next, rows)
+            with gzip.open(path, "wb") as writer:
+                writer.write(b'[{"id":1},')
+                writer.flush()
+                self.assertEqual(first.result(timeout=2), {"id": 1})
+                writer.write(b'{"id":2}]')
+            self.assertEqual(list(rows), [{"id": 2}])
+
+    def test_json_pipe_gzip_decoder_handles_members_and_reports_truncation(self):
+        from datashoal.dataset import _GzipBlocks
+
+        first = b'[{"id":1},'
+        second = b'{"id":2}]'
+        wire = gzip.compress(first) + b"\0" * 3 + gzip.compress(second)
+        decoder = _GzipBlocks(BytesIO(wire))
+        self.assertEqual(b"".join(iter(lambda: decoder.read1(2), b"")), first + second)
+        truncated = _GzipBlocks(BytesIO(wire[:-1]))
+        with self.assertRaises(EOFError):
+            b"".join(iter(lambda: truncated.read1(2), b""))
+
+    def test_long_json_pipe_rows_do_not_restart_decoding_for_every_block(self):
+        from datashoal.dataset import _AvailableJSONText
+
+        value = ('海 {"label":"literal"} ' + chr(92)) * 50000
+        expected = [{"text": value}, {"id": 2}]
+        wire = json.dumps(expected, ensure_ascii=False).encode()
+        reader = Mock()
+        reader.read1.side_effect = [wire[i:i + 1535] for i in range(0, len(wire), 1535)] + [b""]
+        text = _AvailableJSONText(reader, "utf-8")
+        attempts = []
+        original = json.JSONDecoder
+
+        class CountedDecoder(original):
+            def raw_decode(self, source, idx=0):
+                attempts.append(len(source))
+                return super().raw_decode(source, idx)
+
+        with patch("datashoal.dataset._mapped_text", return_value=nullcontext(text)), \
+             patch("datashoal.dataset.json.JSONDecoder", CountedDecoder):
+            actual = load([self.root / "rows.json"], type="dataset").collect()
+        self.assertTrue(actual == expected)
+        self.assertLess(len(attempts), 20)
 
     def test_csv_rejects_unfinished_quotes_after_a_valid_multiline_record(self):
         path = self.root / "rows.csv"

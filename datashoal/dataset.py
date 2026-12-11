@@ -5,6 +5,7 @@ import gzip
 import io
 import json
 import random
+import zlib
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from itertools import chain, islice
@@ -13,6 +14,8 @@ from string import hexdigits
 from threading import RLock
 from typing import Any
 from contextlib import closing, contextmanager, nullcontext
+
+import pcre
 
 from ._mapped import mapped_file
 
@@ -131,6 +134,55 @@ def _incomplete_json(error):
     return False
 
 
+
+_JSON_MARKS = pcre.compile(rb'["{}\\]')
+
+
+class _ObjectEnd:
+    """Find the closing brace of an object without revisiting previous blocks."""
+
+    def __init__(self):
+        self.depth = 0
+        self.quoted = False
+        self.escaped = False
+
+    def scan(self, text):
+        wire = text.encode()
+        escaped_at = 0 if self.escaped else -1
+        for mark in _JSON_MARKS.finditer(wire):
+            offset = mark.start()
+            symbol = mark[0]
+            if self.quoted and offset == escaped_at:
+                continue
+            if symbol == b'"':
+                self.quoted = not self.quoted
+            elif self.quoted:
+                if symbol == b"\\":
+                    escaped_at = offset + 1
+            elif symbol == b"{":
+                self.depth += 1
+            elif symbol == b"}":
+                self.depth -= 1
+                if self.depth == 0:
+                    return True
+        self.escaped = self.quoted and escaped_at == len(wire)
+        return False
+
+
+def _resume_pipe_row(stream, tail):
+    size = len(tail)
+    threshold = max(65536, size * 2)
+    pieces = [tail]
+    boundary = _ObjectEnd()
+    boundary.scan(tail)
+    while more := stream.read(65536):
+        pieces.append(more)
+        size += len(more)
+        if boundary.scan(more) or size >= threshold:
+            break
+    return "".join(pieces)
+
+
 def _array_rows(stream, path):
     """Read a top-level JSON array one object at a time, after the opening bracket."""
     decoder = json.JSONDecoder()
@@ -160,12 +212,15 @@ def _array_rows(stream, path):
                 except json.JSONDecodeError as exc:
                     if not _incomplete_json(exc):
                         raise ValueError(f"{path}: {exc.msg}") from exc
-                    # A row may span chunks. Grow geometrically for long records.
                     tail = buf[pos:]
-                    more = stream.read(max(65536, len(tail)))
-                    if not more:
+                    if isinstance(stream, _AvailableJSONText):
+                        # A short pipe read need not reach the growth threshold.
+                        expanded = _resume_pipe_row(stream, tail)
+                    else:
+                        expanded = tail + stream.read(max(65536, len(tail)))
+                    if len(expanded) == len(tail):
                         raise ValueError(f"{path}: {exc.msg}") from exc
-                    buf, pos = tail + more, 0
+                    buf, pos = expanded, 0
             yield row
             delimiter = peek()
             if delimiter == "]":
@@ -220,6 +275,54 @@ class _AvailableJSONText:
         return iter(self.readline, "")
 
 
+class _GzipBlocks:
+    """Incrementally decode available gzip pipe blocks with bounded output."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.pending = b""
+        self.member = None
+        self.completed = False
+
+    def read1(self, size):
+        while True:
+            if not self.pending:
+                if self.member is not None:
+                    # Drain any output buffered by zlib before waiting for the pipe.
+                    data = self.member.decompress(b"", size)
+                    if data:
+                        return data
+                self.pending = self.stream.read1(65536)
+                if not self.pending:
+                    if self.member is not None:
+                        raise EOFError("Compressed JSON ended before the gzip member finished")
+                    return b""
+            if self.member is None:
+                if self.completed:
+                    self.pending = self.pending.lstrip(b"\0")
+                    if not self.pending:
+                        continue
+                self.member = zlib.decompressobj(31)
+            try:
+                data = self.member.decompress(self.pending, size)
+            except zlib.error as exc:
+                raise gzip.BadGzipFile(str(exc)) from exc
+            if self.member.eof:
+                self.pending = self.member.unused_data
+                self.member = None
+                self.completed = True
+            else:
+                self.pending = self.member.unconsumed_tail
+            if data:
+                return data
+
+
+@contextmanager
+def _gzip_pipe_text(path, mode, *, encoding, newline):
+    with path.open("rb") as stream:
+        yield _AvailableJSONText(_GzipBlocks(stream), encoding)
+
+
 @contextmanager
 def _mapped_text(path, mode, *, encoding, newline, short_reads=False):
     with mapped_file(path, allow_stream=True) as raw:
@@ -235,7 +338,7 @@ def _mapped_text(path, mode, *, encoding, newline, short_reads=False):
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
     opener = partial(_mapped_text, short_reads=kind == ".json")
     if path.suffix.lower() == ".gz":
-        opener = gzip.open
+        opener = _gzip_pipe_text if kind == ".json" and path.is_fifo() else gzip.open
     elif path.suffix.lower() == ".zst":
         try:
             from compression import zstd
