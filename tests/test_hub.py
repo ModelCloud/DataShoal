@@ -436,6 +436,60 @@ class HubTests(unittest.TestCase):
         self.assertLessEqual(body.served, len(data) + 1)
         self.assertEqual(list((Path(self.home) / "hub/models--demo--model/blobs").iterdir()), [])
 
+    def retained_failure(self, call):
+        # Keep the exception and its traceback frames as an ordinary caller would;
+        # assertRaises clears the frames and would hide what they still reference.
+        try:
+            call()
+        except ValueError as error:
+            return error
+        self.fail("expected ValueError")
+
+    def test_failed_blob_download_releases_its_source_before_raising(self):
+        # A caller that keeps the exception (assertRaises, retry loops, logging)
+        # also keeps the failed download's frames alive. The open Hub response
+        # and the suspended Xet window must not outlive the failure with them.
+        data = b"{}"
+        git_listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "config.json", "blobId": hashlib.sha1(b"blob 2\0" + data).hexdigest(), "size": 2},
+        ]}).encode()
+
+        class Body(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+                return False
+
+        for payload in (data + b"extra", b"xy"):
+            body = Body(payload)
+            with self.subTest(payload=payload), \
+                    patch("datashoal.hub._open", side_effect=[Response(git_listing), body]):
+                caught = self.retained_failure(
+                    lambda: load("demo/model", type="model", file="config.json", download=DownloadConfig(force=True)))
+            self.assertIn("do not match", str(caught))
+            self.assertTrue(body.closed, "the Hub response stays open while the exception is retained")
+
+        oid = hashlib.sha256(data).hexdigest()
+        lfs_listing = json.dumps({"sha": COMMIT, "siblings": [
+            {"rfilename": "weights.bin", "blobId": "b" * 40, "size": 2, "lfs": {"sha256": oid}},
+        ]}).encode()
+        released = []
+
+        def reconstruct(*_):
+            try:
+                yield data + b"extra"
+                yield data
+            finally:
+                released.append(True)
+
+        with patch("datashoal.hub._open", side_effect=[Response(lfs_listing)]), \
+                patch("datashoal.xet.reconstruct", reconstruct):
+            caught = self.retained_failure(lambda: load("demo/model", type="model", file="weights.bin", download=True))
+        self.assertIn("do not match", str(caught))
+        self.assertEqual(released, [True], "the Xet reconstruction stays suspended while the exception is retained")
+
     def test_hub_listing_rejects_invalid_sizes(self):
         for size in (-1, True, 1.5, "2", None):
             listing = json.dumps({"sha": COMMIT, "siblings": [
