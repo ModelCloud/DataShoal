@@ -274,6 +274,7 @@ def _write_regular_upload(output, reader, remote, size):
 def upload(source, repo, *, type, file=None, revision=None, message="Upload with DataShoal", token=None):
     """Upload a file or directory into an existing repository in one Hub commit."""
     import base64
+    import hashlib
     import os
     from tempfile import TemporaryFile
     from urllib.parse import quote
@@ -314,7 +315,12 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
         raise FileNotFoundError(path)
     if not files:
         raise ValueError("Upload source is empty")
-    parent = hub._info(repo, revision, token, kind=type)["sha"]
+    info = hub._info(repo, revision, token, blobs=True, kind=type)
+    parent = info["sha"]
+    parent_lfs = {
+        entry["rfilename"]: (entry["size"], entry["lfs"]["sha256"])
+        for entry in info.get("siblings", ()) if entry.get("lfs")
+    }
     base = f"{hub._HUB}/api/{type}s/{quote(repo)}"
     ref = quote(revision, safe="")
     session = _Session(repo, type, revision, "write", token)
@@ -322,6 +328,7 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     with TemporaryFile() as body:
         body.write(json.dumps(header).encode() + b"\n")
         header_end = body.tell()
+        skipped_unchanged = False
         for start in range(0, len(files), _PREUPLOAD_BATCH_SIZE):
             batch = files[start : start + _PREUPLOAD_BATCH_SIZE]
             entries = []
@@ -356,6 +363,17 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
                     if decision["uploadMode"] == "regular" or stat.st_size == 0:
                         _write_regular_upload(body, reader, remote, stat.st_size)
                     elif decision["uploadMode"] == "lfs":
+                        oid = decision.get("oid")
+                        # The branch can move between reading its parent and preupload.
+                        # Omit an operation only when the commit's parent has those bytes.
+                        if oid is not None and parent_lfs.get(remote) == (stat.st_size, oid):
+                            digest = hashlib.file_digest(reader, "sha256").hexdigest()
+                            if hub._file_identity(os.fstat(reader.fileno())) != identities[remote]:
+                                raise ValueError(f"Upload source changed while reading: {item}")
+                            if digest == oid:
+                                skipped_unchanged = True
+                                continue
+                            reader.seek(0)
                         digest, count = store(reader, session)
                         op = {"key": "lfsFile",
                               "value": {"path": remote, "algo": "sha256", "oid": digest, "size": count}}
@@ -366,6 +384,8 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
                         raise ValueError(f"Upload source changed while reading: {item}")
         length = body.tell()
         if length == header_end:
+            if skipped_unchanged:
+                return parent
             raise ValueError("All files were ignored by the Hub")
         body.seek(0)
         with _request(f"{base}/commit/{ref}", token=token, body=body,

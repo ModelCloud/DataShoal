@@ -147,6 +147,67 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(ops[2]["key"], "file")
         self.assertEqual(ops[2]["value"]["content"], "")
 
+    def test_upload_skips_xet_only_when_local_and_parent_content_match(self):
+        source = self.home / "upload"
+        source.mkdir()
+        config = source / "config.json"
+        config.write_bytes(b"{}")
+        unchanged = source / "same.bin"
+        unchanged.write_bytes(b"same")
+        changed = source / "local-change.bin"
+        changed.write_bytes(b"change")
+        branch_changed = source / "branch-change.bin"
+        branch_changed.write_bytes(b"new")
+
+        def oid(data):
+            return hashlib.sha256(data).hexdigest()
+
+        parent = "a" * 40
+        parent_files = {
+            unchanged.name: b"same",
+            changed.name: b"before",
+            branch_changed.name: b"old",
+        }
+        advertised = {**parent_files, branch_changed.name: b"new"}
+        info = {"sha": parent, "siblings": [
+            {"rfilename": name, "size": len(data), "lfs": {"sha256": oid(data)}}
+            for name, data in parent_files.items()
+        ]}
+        committed, uploaded = [], []
+
+        def request(url, *, token, body, headers):
+            if "/preupload/" in url:
+                files = []
+                for entry in json.loads(body)["files"]:
+                    name = entry["path"]
+                    files.append({"path": name, "uploadMode": "lfs", "oid": oid(advertised[name])}
+                                 if name in advertised else {"path": name, "uploadMode": "regular"})
+                return io.BytesIO(json.dumps({"files": files}).encode())
+            self.assertIn("/commit/", url)
+            committed.append(list(map(json.loads, body)))
+            return io.BytesIO(b'{"commitOid":"published"}')
+
+        def store(reader, session):
+            uploaded.append(reader.read())
+            return oid(uploaded[-1]), len(uploaded[-1])
+
+        with (
+            patch("datashoal.hub._info", return_value=info) as metadata,
+            patch("datashoal.xet._request", side_effect=request),
+            patch("datashoal._xet_upload.store", side_effect=store),
+        ):
+            self.assertEqual(upload(source, "org/demo", type="model", token="write"), "published")
+            self.assertEqual(upload(unchanged, "org/demo", type="model", token="write"), parent)
+            self.assertEqual(metadata.call_count, 2)
+            metadata.assert_called_with("org/demo", "main", "write", blobs=True, kind="model")
+
+        self.assertEqual(uploaded, [b"new", b"change"])
+        self.assertEqual(len(committed), 1)
+        header, *operations = committed[0]
+        self.assertEqual(header["value"]["parentCommit"], parent)
+        self.assertEqual([op["value"]["path"] for op in operations],
+                         [branch_changed.name, config.name, changed.name])
+
     def test_upload_rejects_incomplete_or_mismatched_preupload_decisions(self):
         source = self.home / "upload"
         source.mkdir()
