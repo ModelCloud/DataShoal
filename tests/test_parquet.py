@@ -8,7 +8,7 @@ import tempfile
 from threading import Barrier
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from struct import calcsize, pack, pack_into
 from unittest.mock import patch
@@ -1416,6 +1416,47 @@ class ParquetTests(unittest.TestCase):
                         Parquet.load(self.path).collect()
                     with self.assertRaisesRegex(ValueError, "Parquet"):
                         list(Parquet.load(self.path))
+
+    def test_struct_columns_without_lists_use_the_native_assembler(self):
+        # Top-level struct columns (HF "meta"/"metadata" fields) hold no repeated
+        # node, so every leaf has one level per row. They must not fall back to
+        # per-row Python event assembly, in single-page or multi-page groups.
+        rows = [
+            {
+                "id": i,
+                "meta": None if i % 7 == 0 else {
+                    "source": None if i % 5 == 0 else f"s{i % 50}",
+                    "score": i / 4,
+                    "inner": None if i % 3 == 0 else {"ok": i % 2 == 0, "n": None if i % 11 == 0 else i},
+                },
+                "pair": {"x": i, "y": None if i % 4 == 0 else -i},
+            }
+            for i in range(30_000)
+        ]
+        schema = {
+            "id": "int64",
+            "meta": {"source": "string", "score": "float64", "inner": {"ok": "bool", "n": "int64"}},
+            "pair": {"x": "int32", "y": "int32"},
+        }
+        size = len(rows)
+        projected = [{"pair": row["pair"], "id": row["id"]} for row in rows]
+        for group_size in (size, 4096):
+            Parquet.save(self.path, rows, schema=schema, row_group_size=group_size)
+            for recut in (False, True):
+                with self.subTest(group_size=group_size, recut=recut), (
+                    self._recut_pages(7) if recut else nullcontext()
+                ), patch.object(parquet, "_insert", side_effect=AssertionError("per-row event assembly")):
+                    data = Parquet.load(self.path)
+                    self.assertEqual(data.collect(), rows)
+                    self.assertEqual(list(data), rows)
+                    self.assertEqual(list(data.batches(4099)), [rows[i : i + 4099] for i in range(0, size, 4099)])
+                    for count in (1, 2, 1023, 1024, 1025, 4097, 8193, size, size + 1):
+                        self.assertEqual(data.take(count), rows[:count])
+                    self.assertEqual(Parquet.load(self.path, columns=["pair", "id"]).collect(), projected)
+                    self.assertEqual(
+                        Parquet.load(self.path, columns=["meta"]).take(5000),
+                        [{"meta": row["meta"]} for row in rows[:5000]],
+                    )
 
     def test_flat_column_value_count_must_match_its_row_group(self):
         # A flat chunk declaring more values than its row group has no row to hold them.

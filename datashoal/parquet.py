@@ -359,9 +359,14 @@ def _element_is_wrapped(node):
     )
 
 
+def _repeated(path):
+    return any(node.repetition == 2 for node in path)
+
+
 def _simple_path(path):
-    if len(path) == 1:
-        return path[0].repetition != 2
+    if not _repeated(path):
+        # A flat column, or a leaf below groups without lists: one level per row.
+        return True
     if (
         len(path) not in (3, 4)
         or path[0].annotation != "list"
@@ -369,6 +374,49 @@ def _simple_path(path):
     ):
         return False
     return len(path) == 3 or (not path[2].annotation and path[3].repetition != 2)
+
+
+def _struct_column(node, leaves, pages, count, row_limit):
+    """Assemble a column of nested groups without repeated nodes, one level per row per leaf.
+
+    Each optional group is null where its leaves' definition levels stop below it;
+    every leaf below the group must agree on that, as the event assembler checks.
+    """
+    stop = count if row_limit is None else row_limit
+    columns = {}
+    for path, (_, defs, values, maximum) in zip(leaves, pages):
+        if len(defs) != count:
+            raise ValueError("Invalid flat Parquet column length")
+        defs = bytes(defs[:stop])
+        present = defs.count(maximum)
+        values = tuple(islice(values, present))
+        if present != stop:
+            values = iter(values)
+            values = tuple([next(values) if d == maximum else None for d in defs])
+        columns[id(path[-1])] = defs, values
+
+    def build(node, level):
+        if node.repetition:
+            level += 1
+        if not node.children:
+            return columns[id(node)][1]
+        rows = codec.records(
+            tuple(child.name for child in node.children),
+            tuple(build(child, level) for child in node.children),
+            0,
+            stop,
+        )
+        if node.repetition:
+            clamp = bytes(min(value, level) for value in range(256))
+            shapes = {columns[id(path[-1])][0].translate(clamp) for path in _paths(node)}
+            if len(shapes) != 1:
+                raise ValueError("Inconsistent Parquet sibling levels")
+            (shape,) = shapes
+            if shape.count(level) != stop:
+                rows = [row if d == level else None for d, row in zip(shape, rows)]
+        return tuple(rows)
+
+    return build(node, 0)
 
 
 def _assemble(selected, leaves, pages, count, batch_size, row_limit):
@@ -387,6 +435,10 @@ def _assemble(selected, leaves, pages, count, batch_size, row_limit):
                 values = iter(values)
                 values = [next(values) if d == maximum else None for d in defs]
             columns[name] = tuple(values)
+        elif not _repeated(path):
+            columns[name] = _struct_column(
+                path[0], [leaves[i] for i in indices], [pages[i] for i in indices], count, row_limit
+            )
         else:
             reps = bytes(reps)
             if any(bytes(pages[i][0]) != reps for i in indices[1:]):
@@ -536,7 +588,7 @@ class _RowWindows:
 
 def _window_batches(selected, paths, columns, count, batch_size, row_limit):
     """Assemble simple columns whose pages split rows, a bounded window of rows at a time."""
-    leaves = [_RowWindows(column, len(path) > 1) for path, column in zip(paths, columns)]
+    leaves = [_RowWindows(column, _repeated(path)) for path, column in zip(paths, columns)]
     stop = count if row_limit is None else row_limit
     window = batch_size or _NESTED_WINDOW_ROWS
     for start in range(0, stop, window):
