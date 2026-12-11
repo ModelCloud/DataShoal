@@ -204,6 +204,17 @@ def check_case(rng, root, native, pool):
         )
         assert path.read_bytes() == saved
 
+    from test_parquet import DUCKDB_PADDED_LEVELS, FASTPARQUET_PADDED_PLAIN
+
+    for fixture, expected in (
+        (DUCKDB_PADDED_LEVELS, [{"names": None}, {"names": ["a", "b"]}]),
+        (FASTPARQUET_PADDED_PLAIN, [{"id": 1, "text": "a"}, {"id": 2, "text": "bb"}]),
+    ):
+        path.write_bytes(base64.b64decode(fixture))
+        assert Parquet.load(path).collect() == expected
+        with patch.object(_jit, "_module", None):
+            assert Parquet.load(path).collect() == expected
+
     # Alter a Parquet payload byte while preserving its index and page structure.
     from test_parquet import (
         ARROW,

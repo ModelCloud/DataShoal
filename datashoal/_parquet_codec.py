@@ -91,9 +91,13 @@ def hybrid(data, width, count):
             raise ValueError("Empty Parquet run")
         remaining = count - len(out)
         if header & 1:
-            if n * 8 > remaining + 7:
+            size = n * width
+            if n * 8 > 0x7fffffff or size > len(data) - stream.tell():
                 raise ValueError("Oversized Parquet packed run")
-            raw = exact(stream, n * width)
+            raw = exact(stream, size)
+            needed = (remaining + 7) // 8 * width
+            if size > needed and any(memoryview(raw)[needed:]):
+                raise ValueError("Nonzero padding in Parquet packed run")
             out.extend(unpack_bits(raw, width, min(n * 8, remaining)))
         else:
             if n > remaining:

@@ -81,6 +81,28 @@ ARROW_WITH_BOOL_STRUCT = (
     "AAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYAAABzZWNvbmQAAAAAAAAAAAAA"
     "AAAAAAAAAAAAAAAAAAAAACsAAAAAAAAA/////wAAAAA="
 )
+FASTPARQUET_PADDED_PLAIN = (
+    "UEFSMRUAFTwVPCwVBBUAFQYVCAAAAgAAAAQBAQAAAAAAAAACAAAAAAAAAAAAAAAAAAAAFQAVMhUyLBUEFQAVBhUIAAACAAAA"
+    "BAEBAAAAYQIAAABiYgAAAAAAAAAAFQIZPEgGc2NoZW1hFQQAFQQVgAEVAhgCaWQAFQwlAhgEdGV4dCUAABYEGRwZLCYIHBUE"
+    "GRUAGRgCaWQVABYEFl4WXhkAFgg8GAgCAAAAAAAAABgIAQAAAAAAAAAWAAAZHBUAFQAVAgAAACZmHBUMGRUAGRgEdGV4dBUA"
+    "FgQWVBZUGQAWZjw2AAAZHBUAFQAVAgAAABayARYEABkcGAZwYW5kYXMYpgR7ImNvbHVtbl9pbmRleGVzIjogW3siZmllbGRf"
+    "bmFtZSI6IG51bGwsICJtZXRhZGF0YSI6IG51bGwsICJuYW1lIjogbnVsbCwgIm51bXB5X3R5cGUiOiAic3RyIiwgInBhbmRh"
+    "c190eXBlIjogIm1peGVkLWludGVnZXIifV0sICJjb2x1bW5zIjogW3siZmllbGRfbmFtZSI6ICJpZCIsICJtZXRhZGF0YSI6"
+    "IG51bGwsICJuYW1lIjogImlkIiwgIm51bXB5X3R5cGUiOiAiaW50NjQiLCAicGFuZGFzX3R5cGUiOiAiaW50NjQifSwgeyJm"
+    "aWVsZF9uYW1lIjogInRleHQiLCAibWV0YWRhdGEiOiBudWxsLCAibmFtZSI6ICJ0ZXh0IiwgIm51bXB5X3R5cGUiOiAib2Jq"
+    "ZWN0IiwgInBhbmRhc190eXBlIjogInVuaWNvZGUifV0sICJjcmVhdG9yIjogeyJsaWJyYXJ5IjogImZhc3RwYXJxdWV0Iiwg"
+    "InZlcnNpb24iOiAiMjAyNi4xMS4wIn0sICJpbmRleF9jb2x1bW5zIjogW3sia2luZCI6ICJyYW5nZSIsICJuYW1lIjogbnVs"
+    "bCwgInN0YXJ0IjogMCwgInN0ZXAiOiAxLCAic3RvcCI6IDJ9XSwgInBhbmRhc192ZXJzaW9uIjogIjMuMS4yIiwgInBhcnRp"
+    "dGlvbl9jb2x1bW5zIjogW119ABguZmFzdHBhcnF1ZXQtcHl0aG9uIHZlcnNpb24gMjAyNi4xMS4wIChidWlsZCAwKQD/AgAA"
+    "UEFSMQ=="
+)
+DUCKDB_PADDED_LEVELS = (
+    "UEFSMRUAFegBFegBLBUGFQAVBhUGAAAhAAAAQQQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQAAAEE8AAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAGEBAAAAYhUCGUw1"
+    "ABgNZHVja2RiX3NjaGVtYRUCADUCGAVuYW1lcxUCFQYANQQYBGxpc3QVAgAVDCUCGAdlbGVtZW50JQAAFgQZHBkcJgAcFQwZ"
+    "FQAZOAVuYW1lcwRsaXN0B2VsZW1lbnQVABYGFo4CFo4CJgg8GAFiGAFhFgIoAWIYAWEREQAZHBUAFQAVAgAAABaOAhYEJggW"
+    "jgIAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGRwcAAAAyAAAAFBBUjE="
+)
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
@@ -109,6 +131,40 @@ class ParquetTests(unittest.TestCase):
             load([self.path], type="model")
         with self.assertRaises(FileNotFoundError):
             Parquet.load(folder, file="missing.parquet")
+
+    def test_duckdb_parquet_padded_levels(self):
+        self.path.write_bytes(base64.b64decode(DUCKDB_PADDED_LEVELS))
+        expected = [{"names": None}, {"names": ["a", "b"]}]
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+
+    def test_fastparquet_padded_plain_pages(self):
+        self.path.write_bytes(base64.b64decode(FASTPARQUET_PADDED_PLAIN))
+        expected = [{"id": 1, "text": "a"}, {"id": 2, "text": "bb"}]
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+                self.assertEqual([v for page in Parquet.load_buffers(self.path, "id") for v in page], [1, 2])
+
+    def test_parquet_padded_runs_validate_whole_group_and_expose_logical_values(self):
+        # Two logical one-bit values, another filled slot within the same byte,
+        # and a complete trailing zero byte.
+        valid = b"\x05\x05\x00"
+        bad = (valid[:-1], valid[:-1] + b"\x01")
+        self.assertEqual(parquet.codec.hybrid(valid, 1, 2), [1, 0])
+        for raw in bad:
+            with self.assertRaises(ValueError):
+                parquet.codec.hybrid(raw, 1, 2)
+        native = _jit.native()
+        if native is not None:
+            self.assertEqual(native.binary_levels(valid, 2), b"\x01\x00")
+            self.assertEqual(native.dictionary_values(b"\x01" + valid, ("a", "b"), 2), ("b", "a"))
+            for raw in bad:
+                with self.assertRaises(ValueError):
+                    native.binary_levels(raw, 2)
+                with self.assertRaises(ValueError):
+                    native.dictionary_values(b"\x01" + raw, ("a", "b"), 2)
 
     def test_external_pages(self):
         self.path.write_bytes(base64.b64decode(PARQUET))
