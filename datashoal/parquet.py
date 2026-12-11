@@ -344,15 +344,28 @@ def _events_from_pages(pages, path):
             yield rep, d, next(values) if d == maximum else None
 
 
+def _element_is_wrapped(node):
+    """Apply the LIST backward-compatibility rules (parquet-format LogicalTypes.md).
+
+    The repeated child is itself the element when it is a primitive, has several
+    fields, has one repeated field, or is named ``array`` or ``<list>_tuple``.
+    Otherwise its only field is the element.
+    """
+    (child,) = node.children
+    return (
+        len(child.children) == 1
+        and child.children[0].repetition != 2
+        and child.name not in ("array", node.name + "_tuple")
+    )
+
+
 def _simple_path(path):
     if len(path) == 1:
         return path[0].repetition != 2
     if (
         len(path) not in (3, 4)
         or path[0].annotation != "list"
-        or len(path[1].children) != 1
-        or path[1].name in ("array", path[0].name + "_tuple")
-        or path[2].repetition == 2
+        or not _element_is_wrapped(path[0])
     ):
         return False
     return len(path) == 3 or (not path[2].annotation and path[3].repetition != 2)
@@ -600,7 +613,7 @@ def _normalize(node, data):
     if node.annotation == "list":
         (child,) = node.children
         items = data[child.name]
-        if len(child.children) == 1 and child.name not in ("array", node.name + "_tuple"):
+        if _element_is_wrapped(node):
             (element,) = child.children
             return [_normalize(element, item[element.name]) for item in items]
         return [_normalize(child, item) for item in items]
