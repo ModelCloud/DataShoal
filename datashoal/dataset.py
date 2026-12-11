@@ -1,16 +1,18 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
+import codecs
 import gzip
 import io
 import json
 import random
 from collections.abc import Callable, Iterable, Iterator
+from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 from string import hexdigits
 from threading import RLock
 from typing import Any
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 
 from ._mapped import mapped_file
 
@@ -168,15 +170,62 @@ def _array_rows(stream, path):
         raise ValueError(f"{path}: unexpected content after JSON array")
 
 
+class _AvailableJSONText:
+    """Decode one available block at a time on a nonseekable JSON stream."""
+
+    def __init__(self, stream, encoding):
+        self.stream = stream
+        self.decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(encoding)(), True)
+        self.text = ""
+        self.pos = 0
+        self.eof = False
+
+    def _fill(self, size):
+        while self.pos == len(self.text) and not self.eof:
+            block = self.stream.read1(min(65536, max(io.DEFAULT_BUFFER_SIZE, size)))
+            self.eof = not block
+            self.text = self.decoder.decode(block, final=self.eof)
+            self.pos = 0
+        return self.pos < len(self.text)
+
+    def read(self, size):
+        if not self._fill(size):
+            return ""
+        end = min(self.pos + size, len(self.text))
+        text = self.text[self.pos:end]
+        self.pos = end
+        return text
+
+    def readline(self):
+        parts = []
+        while self._fill(65536):
+            end = self.text.find("\n", self.pos)
+            if end >= 0:
+                parts.append(self.text[self.pos:end + 1])
+                self.pos = end + 1
+                break
+            parts.append(self.text[self.pos:])
+            self.pos = len(self.text)
+        return "".join(parts)
+
+    def __iter__(self):
+        return iter(self.readline, "")
+
+
 @contextmanager
-def _mapped_text(path, mode, *, encoding, newline):
+def _mapped_text(path, mode, *, encoding, newline, short_reads=False):
     with mapped_file(path, allow_stream=True) as raw:
-        with io.TextIOWrapper(io.BufferedReader(raw), encoding=encoding, newline=newline) as stream:
-            yield stream
+        context = nullcontext(raw) if isinstance(raw, io.BufferedReader) else io.BufferedReader(raw)
+        with context as buffered:
+            if short_reads and not raw.seekable():
+                yield _AvailableJSONText(buffered, encoding)
+            else:
+                with io.TextIOWrapper(buffered, encoding=encoding, newline=newline) as stream:
+                    yield stream
 
 
 def _read_shard(path: Path, kind: str) -> Iterator[Row]:
-    opener = _mapped_text
+    opener = partial(_mapped_text, short_reads=kind == ".json")
     if path.suffix.lower() == ".gz":
         opener = gzip.open
     elif path.suffix.lower() == ".zst":
