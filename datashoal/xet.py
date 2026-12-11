@@ -38,7 +38,7 @@ class _Session:
     def request(self, path, **kwargs):
         if self.expires < time.time() + 30:
             with hub._open(self.url, self.hub_token) as response:
-                auth = json.load(response)
+                auth = _json(response, _TOKEN_BYTES, "Xet access token")
             self.endpoint = auth["casUrl"].rstrip("/")
             self.token = auth["accessToken"]
             self.expires = int(auth["exp"])
@@ -159,6 +159,9 @@ _HEADER_BYTES = 4096
 # A live 8 MiB window plan is about 1 KiB. Even a window split into one term
 # and one signed fetch entry per minimum-size chunk stays near 1 MiB.
 _PLAN_BYTES = 16 << 20
+# Access tokens and one-path metadata are a few hundred bytes from the Hub.
+_TOKEN_BYTES = 64 << 10
+_PATHS_INFO_BYTES = 1 << 20
 _CONTENT_RANGE = pcre.compile(r"bytes ([0-9]{1,20})-([0-9]{1,20})/(?:[0-9]{1,20}|\*)")
 
 
@@ -194,11 +197,15 @@ class _Window:
         self.visited += count
 
 
-def _plan(response):
-    body = response.read(_PLAN_BYTES + 1)
-    if len(body) > _PLAN_BYTES:
-        raise ValueError("Oversized Xet reconstruction plan")
+def _json(response, limit, name):
+    body = response.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError(f"Oversized {name}")
     return json.loads(body)
+
+
+def _plan(response):
+    return _json(response, _PLAN_BYTES, "Xet reconstruction plan")
 
 
 class _RangeReader:
@@ -316,7 +323,7 @@ def reconstruct(repo, kind, commit, filename, size, file_id, token):
     if not file_id:
         url = f"{hub._HUB}/api/{kind}s/{quote(repo)}/paths-info/{commit}"
         with _request(url, token=hub._read_token(token), body=urlencode({"paths": filename}).encode()) as r:
-            entries = json.load(r)
+            entries = _json(r, _PATHS_INFO_BYTES, "Hub paths-info response")
         file_id = next((e.get("xetHash") for e in entries if e["path"] == filename), None)
     if not isinstance(file_id, str) or not pcre.fullmatch("[a-f0-9]{64}", file_id):
         raise ValueError(f"Hub has no Xet file ID for {filename}")

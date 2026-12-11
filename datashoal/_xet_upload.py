@@ -19,6 +19,8 @@ _HEADER = bytes.fromhex("48465265706f4d6574614461746100556967456a7b815783a5bdd95
 _END = b"\xff" * 32 + bytes(16)
 _XORB_BYTES = 64 << 20
 _RECENT_XORBS = 256
+# A registration event is one short JSON object per line.
+_EVENT_BYTES = 64 << 10
 
 
 def _hex(digest):
@@ -138,7 +140,9 @@ def _send_shard(session, file_info, indexes):
     body = _HEADER + file_info + _END + b"".join(indexes) + _END
     with session.request("/v2/shards", body=body, headers={"Content-Type": "application/octet-stream"}) as response:
         event_type = None
-        for line in response:
+        while line := response.readline(_EVENT_BYTES + 1):
+            if len(line) > _EVENT_BYTES:
+                raise ValueError("Oversized Xet shard registration event")
             event = json.loads(line)
             event_type = event["type"]
             if event_type == "error":
