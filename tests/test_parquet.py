@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
 import base64
+import copy
+import io
 import random
 import tempfile
 from threading import Barrier
@@ -726,6 +728,74 @@ class ParquetTests(unittest.TestCase):
         for compressed, size in ((packed, 3), (packed[:-1], 4)):
             with self.subTest(codec=codec, size=size), self.assertRaises(ValueError):
                 parquet._decompress(compressed, codec, size)
+        # Corrupt the codec stream itself, in the first frame and in a later one.
+        first, second = compress(b"ab"), compress(b"cd")
+        corrupt = {2: b"\x1f\x8b\x08" + bytes(7) + b"\xff", 6: b"\x28\xb5\x2f\xfd\xff" + bytes(8)}[codec]
+        for compressed in (corrupt + second, first + corrupt):
+            with self.subTest(codec=codec, corrupt=compressed.hex()), self.assertRaises(ValueError):
+                parquet._decompress(compressed, codec, 4)
+
+    def test_malformed_metadata_and_page_headers_raise_value_error(self):
+        def entries(fields):
+            # Re-encode decoded compact fields; DataShoal footers hold no booleans.
+            def kind(value):
+                if isinstance(value, int):
+                    return _compact.I64, value
+                if isinstance(value, bytes):
+                    return _compact.BINARY, value
+                if isinstance(value, dict):
+                    return _compact.STRUCT, entries(value)
+                item = kind(value[0])[0] if value else _compact.I32
+                return _compact.LIST, (item, [kind(v)[1] for v in value])
+            return [(number, *kind(value)) for number, value in sorted(fields.items())]
+
+        Parquet.save(self.path, [{"id": 1}, {"id": 2}], schema={"id": "int64"})
+        original = self.path.read_bytes()
+        size = int.from_bytes(original[-8:-4], "little")
+        footer = _compact.fields(io.BytesIO(original[-8 - size : -8]))
+        header_end = 4 + len(_compact.encode(entries(_compact.fields(io.BytesIO(original[4:])))))
+        header = _compact.fields(io.BytesIO(original[4:header_end]))
+
+        def build(footer_edit=None, header_edit=None):
+            meta, head = copy.deepcopy(footer), copy.deepcopy(header)
+            if header_edit is not None:
+                header_edit(head)
+            encoded = _compact.encode(entries(head))
+            chunk = meta[4][0][1][0][3]
+            chunk[7] += len(encoded) - (header_end - 4)
+            if footer_edit is not None:
+                footer_edit(meta)
+            body = b"PAR1" + encoded + original[header_end : len(original) - 8 - size]
+            raw = _compact.encode(entries(meta))
+            return body + raw + pack("<I4s", len(raw), b"PAR1")
+
+        self.path.write_bytes(build())
+        self.assertEqual(Parquet.load(self.path).collect(), [{"id": 1}, {"id": 2}])
+        chunk = lambda meta: meta[4][0][1][0][3]
+        cases = {
+            "missing row groups": lambda meta: meta.pop(4),
+            "row group columns not a list": lambda meta: meta[4][0].update({1: 7}),
+            "schema name not bytes": lambda meta: meta[2][1].update({4: 7}),
+            "schema children not an integer": lambda meta: meta[2][0].update({5: b"x"}),
+            "missing data page offset": lambda meta: chunk(meta).pop(9),
+            "compressed size not an integer": lambda meta: chunk(meta).update({7: {1: 1}}),
+        }
+        headers = {
+            "missing data page header": lambda head: head.pop(5),
+            "page value count not an integer": lambda head: head[5].update({1: b"x"}),
+        }
+        variants = [(name, build(footer_edit=edit)) for name, edit in cases.items()]
+        variants += [(name, build(header_edit=edit)) for name, edit in headers.items()]
+        # A footer cut before its final stop byte; the native reader reports EOFError.
+        variants.append(("truncated footer", original[:-9] + pack("<I4s", size - 1, b"PAR1")))
+        for name, data in variants:
+            self.path.write_bytes(data)
+            for backend in (_jit.native(), None):
+                with self.subTest(name, native=backend is not None), patch.object(_jit, "_module", backend):
+                    with self.assertRaises(ValueError):
+                        Parquet.load(self.path).collect()
+                    with self.assertRaises(ValueError):
+                        list(Parquet.load(self.path))
 
     def test_writer_rejects_a_gzip_page_past_its_packed_limit(self):
         schema = {"payload": "binary"}

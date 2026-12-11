@@ -244,6 +244,12 @@ def check_case(rng, root, native, pool):
     fast = outcome(lambda: Parquet.load(path).collect())
     with patch.object(_jit, "_module", None):
         assert fast == outcome(lambda: Parquet.load(path).collect())
+    # Mutate any byte, including footer and page header structure; both
+    # backends must reject malformed metadata with ValueError and agree.
+    path.write_bytes(mutate(rng, base64.b64decode(PARQUET)))
+    fast = outcome(lambda: Parquet.load(path).collect())
+    with patch.object(_jit, "_module", None):
+        assert fast == outcome(lambda: Parquet.load(path).collect())
 
     from datashoal import ArrowIPC
     from datashoal.arrow import _arrow_values
