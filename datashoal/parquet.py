@@ -408,6 +408,52 @@ def _assemble(selected, leaves, pages, count, batch_size, row_limit):
         yield codec.records(names, values, start, min(size, stop - start))
 
 
+def _flat_pages(pages):
+    """Yield one tuple per page of a flat column, with None for null slots."""
+    for _, defs, values, maximum in pages:
+        if defs.count(maximum) == len(defs):
+            yield values if type(values) is tuple else tuple(values)
+        else:
+            values = iter(values)
+            yield tuple([next(values) if d == maximum else None for d in defs])
+
+
+def _flat_batches(selected, paths, columns, count, batch_size, row_limit):
+    """Stream rows of flat columns page by page; column page boundaries may differ."""
+    sources = {path[0].name: _flat_pages(column) for path, column in zip(paths, columns)}
+    names = tuple(selected)
+    current = dict.fromkeys(sources, ((), 0))
+    stop = count if row_limit is None else row_limit
+    done = 0
+    while done < stop:
+        size = stop - done if batch_size is None else min(batch_size, stop - done)
+        for name, source in sources.items():
+            page, offset = current[name]
+            while offset == len(page):
+                page = next(source, None)
+                if page is None:
+                    raise ValueError("Short Parquet column")
+                offset = 0
+            current[name] = page, offset
+            size = min(size, len(page) - offset)
+        offsets = {offset for _, offset in current.values()}
+        if len(offsets) == 1:
+            (start,) = offsets
+            values = tuple(current[name][0] for name in names)
+        else:
+            start = 0
+            values = tuple(current[name][0][current[name][1] : current[name][1] + size] for name in names)
+        for name, (page, offset) in current.items():
+            current[name] = page, offset + size
+        yield codec.records(names, values, start, size)
+        done += size
+    if row_limit is None:
+        for name, source in sources.items():
+            page, offset = current[name]
+            if offset != len(page) or any(page for page in source):
+                raise ValueError("Long Parquet column")
+
+
 def _leaf_rows(events):
     """Group repetition events by row; indexes identify shared list elements across leaves."""
     row = []
@@ -557,6 +603,12 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
         columns.append(_pages(file, meta, leaf, footer, padded_plain=padded_plain))
         totals.append(meta[5])
         decoded_bytes += meta[6]
+    if columns and all(len(leaf) == 1 and leaf[0].repetition != 2 for leaf in paths) and all(
+        map(_simple_path, paths)
+    ):
+        # Flat rows never span pages, so assemble one page window at a time.
+        yield from _flat_batches(selected, paths, columns, group[3], batch_size, row_limit)
+        return
     if columns and group[3] and all(map(_simple_path, paths)):
         first = [next(column, None) for column in columns]
         if any(page is None for page in first):
