@@ -295,6 +295,26 @@ def check_case(rng, root, native, pool):
         )
         assert path.read_bytes() == saved
 
+    # parquet-mr before 1.12 wrote dictionary_page_offset 0 without a dictionary.
+    # Every backend ignores a dictionary offset that is not positive.
+    from datashoal import parquet as parquet_module
+
+    offset = rng.choice([0, -1, rng.randrange(-8, 0), -(1 << 40), rng.randrange(1, 4)])
+    write_column = parquet_module._write_column
+
+    def with_dictionary_offset(*args):
+        chunk, size = write_column(*args)
+        chunk[1][2].append((11, _compact.I64, offset))
+        return chunk, size
+
+    with patch.object(parquet_module, "_write_column", with_dictionary_offset):
+        Parquet.save(path, rows, schema=schema, row_group_size=1)
+    # Offsets 1..3 precede every data page and point into the file magic.
+    want = (False, None) if 0 < offset < 4 else (True, rows)
+    for _, backend in backends():
+        with backend:
+            assert outcome(lambda: Parquet.load(path).collect()) == want, offset
+
     # Point one group's chunk at another group's pages. Shared extents would
     # decode those pages once per footer reference, so both backends reject them.
     if group_count > 1:

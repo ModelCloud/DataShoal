@@ -223,13 +223,25 @@ class _HeaderReader:
         return self.file.read(size)
 
 
+def _chunk_start(meta):
+    """Return the offset of a column chunk's first page.
+
+    parquet-mr before 1.12 (PARQUET-1850) wrote dictionary_page_offset 0 for
+    chunks without a dictionary; parquet-mr and Arrow ignore an offset that is
+    not positive. PyArrow writes data_page_offset 0 for a chunk that holds only
+    a dictionary page, so a positive dictionary offset still starts the chunk.
+    """
+    dictionary = meta.get(11, 0)
+    return dictionary if dictionary > 0 else meta[9]
+
+
 def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     maxdef = sum(n.repetition != 0 for n in path)
     maxrep = sum(n.repetition == 2 for n in path)
-    if not meta[5] and not meta[7] and 11 not in meta:
+    if not meta[5] and not meta[7] and not meta.get(11):
         # PyArrow writes a chunk without values and pages at offset 0.
         return
-    pos = meta.get(11, meta[9])
+    pos = _chunk_start(meta)
     end = pos + meta[7]
     if pos < 4 or not pos <= end <= footer:
         raise ValueError("Invalid Parquet column extent")
@@ -583,7 +595,7 @@ def _metadata(file, columns):
     # Each local column chunk owns its pages. Shared or overlapping extents
     # would let footer entries of a few bytes each decode one page repeatedly.
     extents = sorted(
-        (meta.get(11, meta[9]), meta[7])
+        (_chunk_start(meta), meta[7])
         for meta in (chunk[3] for group in groups for chunk in group[1] if not chunk.get(1))
         if meta[7]
     )
