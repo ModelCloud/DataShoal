@@ -236,6 +236,7 @@ def check_case(rng, root, native, pool):
         ARROW_UNDERFILLED_NESTED_BATCH,
         PARQUET,
         ROWS,
+        shared_struct_schema,
     )
 
     encoded = bytearray(base64.b64decode(PARQUET))
@@ -302,6 +303,20 @@ def check_case(rng, root, native, pool):
         ok, prefix = outcome(lambda: ArrowIPC.load(arrow, columns=columns).collect())
         if ok:
             assert prefix == expected_rows[: len(prefix)]
+
+    # Schemas whose struct levels share child tables. Every path through the
+    # tree is one field visit, so a fanout above one must exhaust the
+    # metadata-sized budget once the paths outnumber the 4-byte references.
+    depth, fanout = rng.randrange(33), rng.randrange(1, 9)
+    wire = shared_struct_schema(depth, fanout)
+    references = sum(fanout**level for level in range(1, depth + 1)) + 1
+    for data in (wire, mutate(rng, wire)):
+        arrow.write_bytes(data)
+        ok, rows = outcome(lambda: ArrowIPC.load(arrow, columns=[]).take(1))
+        if data is wire:
+            assert ok == (references <= (len(wire) - 16) // 4), (depth, fanout)
+        if ok:
+            assert rows == []
 
 
 def worker(args):

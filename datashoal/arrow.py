@@ -58,17 +58,26 @@ class _Table:
             raise ValueError("Invalid Arrow vector")
         return self.data[start : start + count * width]
 
-    def children(self, slot):
+    def children(self, slot, budget):
         if self.field(slot) is None:
             return []
         start = self.target(slot) + 4
+        vector = self.vector(slot, 4)
+        # Flatbuffer offsets may point several entries at one shared table, so
+        # a schema DAG of a few hundred bytes could expand into billions of
+        # fields. A tree spends 4 metadata bytes on each child reference, so
+        # charging every reference against len(data) // 4 bounds the visits
+        # without rejecting any unshared schema.
+        budget[0] -= len(vector) // 4
+        if budget[0] < 0:
+            raise ValueError("Arrow schema has more field references than its metadata")
         return [
             _Table(self.data, start + i * 4 + off)
-            for i, (off,) in enumerate(struct.iter_unpack("<I", self.vector(slot, 4)))
+            for i, (off,) in enumerate(struct.iter_unpack("<I", vector))
         ]
 
 
-def _field(table, decode, depth=0):
+def _field(table, decode, budget, depth=0):
     if depth > 32 or table.field(4) is not None:
         raise ValueError("Unsupported nested or dictionary Arrow schema")
     kind = table.scalar(2, "B")
@@ -87,13 +96,13 @@ def _field(table, decode, depth=0):
             raise ValueError("Invalid Arrow floating-point precision")
     elif kind not in (4, 5, 12, 19, 20, 21) and (decode or kind not in (1, 6, 13)):
         raise ValueError(f"Unsupported Arrow IPC fixture field type {kind}")
-    children = table.children(5)
+    children = table.children(5, budget)
     if kind in (12, 21):
         if len(children) != 1:
             raise ValueError("Arrow list fields require one child")
     elif kind != 13 and children:
         raise ValueError("Arrow scalar fields cannot have children")
-    return kind, fmt, [_field(child, decode, depth + 1) for child in children]
+    return kind, fmt, [_field(child, decode, budget, depth + 1) for child in children]
 
 
 def _offset_pairs(data, width, limit):
@@ -251,13 +260,14 @@ def _batches(path, columns, *, wanted=None, row_limit=None, expected_identity=No
                 wanted_names = set(columns) if columns is not None else None
                 fields = []
                 names = set()
-                for table in header.children(1):
+                budget = [len(data) // 4]
+                for table in header.children(1, budget):
                     name = table.vector(0, 1).decode()
                     decode = wanted_names is None or name in wanted_names
                     if decode and name in names:
                         raise ValueError(f"Duplicate selected Arrow IPC column: {name!r}")
                     names.add(name)
-                    fields.append((name, decode, _field(table, decode)))
+                    fields.append((name, decode, _field(table, decode, budget)))
                 read_all = all(decode for _, decode, _ in fields)
                 if wanted_names is not None and wanted_names - names:
                     raise ValueError("Unknown Arrow IPC column")
