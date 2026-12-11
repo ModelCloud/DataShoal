@@ -25,42 +25,59 @@ class DownloadConfig:
             raise TypeError("force must be a boolean")
 
 
-def _cached_split(repo, split, config, commit, token, force):
-    """Recognize unambiguous, conventional source shards in a complete cached tree."""
+def _snapshot_entries(snapshot, directories):
+    root = snapshot.resolve()
+    for name in directories:
+        directory = snapshot / name
+        if directory.is_dir() and directory.resolve().is_relative_to(root):
+            for path in directory.iterdir():
+                yield path.relative_to(snapshot), None
+
+
+def _cached_split(repo, split, config, commit, token, force, *, offline):
+    """Recognize an unambiguous, conventional source split at one cached commit."""
     root = hub._repo_dir(repo)
+    snapshot = root / "snapshots" / commit
     manifest = root / "trees" / f"{commit}.json"
-    if not manifest.is_file():
+    directories = {config, f"{config}/data", f"data/{config}"}
+    if config == "default":
+        directories.update({".", "data"})
+    if manifest.is_file():
+        listing = json.loads(manifest.read_bytes())
+        if listing.get("format_version") != 1:
+            return None
+        tree = listing["files"]
+        entries = ((Path(hub._relative(name)), meta) for name, meta in tree.items())
+    elif offline and not force:
+        # The shared HF snapshot can be partial. Only accept one conventional
+        # layout with all the shard indices advertised by its filenames.
+        hub._relative(config)
+        entries = _snapshot_entries(snapshot, directories)
+    else:
         return None
-    listing = json.loads(manifest.read_bytes())
-    if listing.get("format_version") != 1:
-        return None
+
     groups = {}
     pattern = pcre.compile(pcre.escape(split) + r"(?:-(\d+)-of-(\d+))?\.(arrow|parquet|jsonl|json|csv|txt)(?:\.(gz|zst))?$")
-    for name, meta in listing["files"].items():
-        path = Path(hub._relative(name))
+    for path, meta in entries:
         match = pattern.fullmatch(path.name)
-        directories = {config, f"{config}/data", f"data/{config}"}
-        if config == "default":
-            directories.update({".", "data"})
         if not match or path.parent.as_posix() not in directories:
             continue
         if match[3] in {"arrow", "parquet"} and match[4]:
             continue
         key = (path.parent, match[2], match[3], match[4])
-        local = root / "snapshots" / commit / path
-        if not force and (not local.is_file() or local.stat().st_size != meta["size"]):
+        local = snapshot / path
+        if not force and (not local.is_file() or (meta is not None and local.stat().st_size != meta["size"])):
             return None
-        groups.setdefault(key, []).append((int(match[1] or 0), local))
+        groups.setdefault(key, []).append((int(match[1] or 0), local, meta))
     if len(groups) == 1:
         key, files = next(iter(groups.items()))
         files.sort()
-        if len(files) == int(key[1] or 1) and all(i == index for index, (i, _) in enumerate(files)):
-            paths = [path for _, path in files]
+        if len(files) == int(key[1] or 1) and all(i == index for index, (i, _, _) in enumerate(files)):
             if force:
-                for path in paths:
-                    name = path.relative_to(root / "snapshots" / commit).as_posix()
-                    hub._snapshot_file(repo, "dataset", root, commit, name, listing["files"][name], token, force=True)
-            return _read(*paths)
+                for _, path, meta in files:
+                    name = path.relative_to(snapshot).as_posix()
+                    hub._snapshot_file(repo, "dataset", root, commit, name, meta, token, force=True)
+            return _read(*(path for _, path, _ in files))
     return None
 
 
@@ -130,7 +147,7 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
             raise ValueError("provider must be hf or modelscope")
         _forced_offline(force, offline)
         commit = hub._resolve_commit(source, revision or "main", offline, token, force=force)
-        cached = _cached_split(source, split, config, commit, token, force)
+        cached = _cached_split(source, split, config, commit, token, force, offline=offline)
         return cached if cached is not None else hub._split_rows(source, config, split, commit, token, offline, force=force)
     if type == "safetensors" and file is None and not (Path(source).expanduser().exists() or isinstance(source, Path)):
         raise ValueError("Select a SafeTensors repository shard with file=")

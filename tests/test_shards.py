@@ -169,6 +169,85 @@ class ShardTests(unittest.TestCase):
             data = load("demo/shoal", type="dataset", revision=COMMIT, split="train")
             self.assertEqual(data.collect(), ROWS)
 
+    def test_offline_named_split_from_standard_hf_cache(self):
+        repo = self.root / "hub/datasets--demo--shoal"
+        blob = repo / "blobs" / ("b" * 40)
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(b'{"id":7}\n')
+        shard = repo / "snapshots" / COMMIT / "data/train.jsonl"
+        shard.parent.mkdir(parents=True)
+        if os.name == "nt":
+            shard.write_bytes(blob.read_bytes())
+        else:
+            shard.symlink_to(os.path.relpath(blob, shard.parent))
+        refs = repo / "refs"
+        refs.mkdir()
+        (refs / "main").write_text(COMMIT)
+
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True),
+            patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+        ):
+            self.assertEqual(load("demo/shoal", type="dataset", file="data/train.jsonl").collect(), [{"id": 7}])
+            self.assertEqual(load("demo/shoal", type="dataset", split="train").collect(), [{"id": 7}])
+            self.assertEqual(
+                list(hf_compat.load_dataset("demo/shoal", split="train[:1]", streaming=True)),
+                [{"id": 7}],
+            )
+            with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}):
+                self.assertEqual(
+                    load("demo/shoal", type="dataset", split="train", download=True).collect(),
+                    [{"id": 7}],
+                )
+
+    def test_offline_named_split_requires_all_numbered_shards_and_one_layout(self):
+        repo = self.root / "hub/datasets--demo--shoal"
+        folder = repo / "snapshots" / COMMIT / "calibration/data"
+        folder.mkdir(parents=True)
+        (folder / "train-00001-of-00002.jsonl").write_bytes(b'{"id": 1}\n')
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True),
+            patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+        ):
+            def read_split():
+                return load("demo/shoal", type="dataset", revision=COMMIT, split="train", config="calibration").collect()
+
+            with self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"):
+                read_split()
+            (folder / "train-00000-of-00002.jsonl").write_bytes(b'{"id": 0}\n')
+            start = Barrier(2)
+
+            def concurrent_read(_):
+                start.wait(timeout=5)
+                return read_split()
+
+            expected = [{"id": 0}, {"id": 1}]
+            with ThreadPoolExecutor(2) as pool:
+                self.assertEqual(list(pool.map(concurrent_read, range(2))), [expected, expected])
+            (folder / "train.jsonl").write_bytes(b'{"id": 9}\n')
+            with self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"):
+                read_split()
+
+    def test_offline_split_prefers_tree_inventory_over_partial_snapshot(self):
+        repo = self.root / "hub/datasets--demo--shoal"
+        shard = repo / "snapshots" / COMMIT / "data/train.jsonl"
+        shard.parent.mkdir(parents=True)
+        shard.write_bytes(b'{"id": 1}\n')
+        (repo / "trees").mkdir()
+        (repo / "trees" / f"{COMMIT}.json").write_text(json.dumps({
+            "format_version": 1,
+            "files": {
+                "data/train.jsonl": {"size": shard.stat().st_size},
+                "data/train.csv": {"size": 9},
+            },
+        }))
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True),
+            patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
+            self.assertRaisesRegex(FileNotFoundError, "Missing cached Viewer"),
+        ):
+            load("demo/shoal", type="dataset", revision=COMMIT, split="train").collect()
+
     def test_pinned_remote_json_shard_and_offline_replay(self):
         entry = b'{"id":7}\ninvalid unread row'
         oid = hashlib.sha1(b"blob %d\0" % len(entry) + entry).hexdigest()
