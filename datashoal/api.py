@@ -97,10 +97,9 @@ def _cached_split(repo, split, config, commit, token, force):
         directories.update({".", "data"})
     has_tree = manifest.is_file()
     if has_tree:
-        listing = json.loads(manifest.read_bytes())
-        if listing.get("format_version") != 1:
+        tree = hub._cached_tree(root, commit)
+        if tree is None:
             return None
-        tree = listing["files"]
         entries = [(Path(hub._relative(name)), meta) for name, meta in tree.items()]
     elif not force:
         # The shared HF snapshot can be partial. Only accept one conventional
