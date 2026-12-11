@@ -600,6 +600,8 @@ class _ParquetDataset(Dataset):
         """Read a prefix without assembling unused rows or scheduling later groups."""
         if count < 0:
             raise ValueError("count must be nonnegative")
+        if count == 0:
+            return []
         with closing(self._chunks(streaming=True, prefix=count)) as chunks:
             return list(islice(chain.from_iterable(chunks), count))
 

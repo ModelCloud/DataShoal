@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from datashoal import Dataset, load
+from datashoal import Dataset, Parquet, hf_compat, load
 
 
 class DatasetTests(unittest.TestCase):
@@ -59,6 +59,49 @@ class DatasetTests(unittest.TestCase):
         self.assertCountEqual(dataset.sample(101, seed=42), dataset)
         # A zero-size sample never opens the missing shard.
         self.assertEqual(load([self.root / "missing.txt"], type="dataset").sample(0, seed=42), [])
+
+    def test_zero_row_prefix_does_not_open_source(self):
+        def unexpected():
+            self.fail("zero-row prefix opened the source")
+
+        self.assertEqual(Dataset(unexpected).take(0), [])
+        self.assertEqual(list(hf_compat.IterableDataset(unexpected).take(0)), [])
+        invalid = self.root / "shard.parquet"
+        invalid.write_bytes(b"not parquet")
+        self.assertEqual(Parquet.load(invalid).take(0), [])
+
+    def test_derived_cursors_close_the_owned_source(self):
+        class Rows:
+            def __init__(self):
+                self.rows = iter([{"id": 1}, {"id": 2}])
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.rows)
+
+            def close(self):
+                self.closed = True
+
+        for constructor in (Dataset, hf_compat.IterableDataset):
+            for transform in (lambda ds: ds.map(lambda row: row), lambda ds: ds.filter(bool)):
+                source = Rows()
+                cursor = iter(transform(constructor(lambda: source)))
+                self.assertEqual(next(cursor), {"id": 1})
+                cursor.close()
+                self.assertTrue(source.closed)
+        source = Rows()
+        batches = Dataset(lambda: source).batches(1)
+        self.assertEqual(next(batches), [{"id": 1}])
+        batches.close()
+        self.assertTrue(source.closed)
+        source = Rows()
+        rows = iter(hf_compat.IterableDataset(lambda: source).take(1))
+        self.assertEqual(next(rows), {"id": 1})
+        rows.close()
+        self.assertTrue(source.closed)
 
     def test_transforms_and_partial_batches(self):
         ds = Dataset(lambda: ({"id": i} for i in range(6)))

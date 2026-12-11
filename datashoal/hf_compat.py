@@ -139,17 +139,19 @@ class IterableDataset(RowStream):
     def take(self, count):
         if count < 0:
             raise ValueError("count must be nonnegative")
-        return IterableDataset(lambda: islice(self, count))
+        if count == 0:
+            return IterableDataset(tuple)
+        return IterableDataset(self._derive(lambda rows: islice(rows, count)))
 
     def map(self, function, *, batched=False, batch_size=1000, remove_columns=None, fn_kwargs=None):
         removed = {remove_columns} if isinstance(remove_columns, str) else set(remove_columns or ())
         kwargs = dict(fn_kwargs or {})
         return IterableDataset(
-            lambda: _map_rows(_map_results(self, function, batched, batch_size, kwargs), batched, removed)
+            self._derive(lambda rows: _map_rows(_map_results(rows, function, batched, batch_size, kwargs), batched, removed))
         )
 
     def filter(self, function):
-        return IterableDataset(lambda: filter(function, self))
+        return IterableDataset(self._derive(lambda rows: filter(function, rows)))
 
 
 class _SplitMap(dict):
