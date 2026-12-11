@@ -295,6 +295,38 @@ class ShardTests(unittest.TestCase):
         with self.assertRaises(EOFError):
             b"".join(iter(lambda: truncated.read1(2), b""))
 
+    def test_gzip_shard_of_many_empty_members_decodes_in_linear_time(self):
+        # gzip.GzipFile copied the rest of its input block for every member,
+        # so 4 MB of empty members took 4 to 14 seconds to yield one row.
+        rows = [{"id": 1}, {"id": 2}]
+        wire = gzip.compress(b"", mtime=0) * 200000 + gzip.compress(b'{"id":1}\n', mtime=0) + b"\0" * 3
+        wire += gzip.compress(b'{"id":2}\n', mtime=0)
+        for suffix in (".jsonl.gz", ".json.gz", ".txt.gz"):
+            with self.subTest(suffix=suffix):
+                path = self.root / ("train" + suffix)
+                path.write_bytes(wire)
+                started = time.perf_counter()
+                actual = load(path, type="dataset").collect()
+                elapsed = time.perf_counter() - started
+                expected = [{"text": json.dumps(row, separators=(",", ":"))} for row in rows] if suffix == ".txt.gz" else rows
+                self.assertEqual(actual, expected)
+                self.assertLess(elapsed, 2.0)
+
+    def test_gzip_shard_rejects_corrupt_trailing_and_truncated_members(self):
+        payload = gzip.compress(b'{"id":1}\n', mtime=0)
+        corrupt = bytearray(payload)
+        corrupt[-8] ^= 1
+        for name, wire, error in (
+            ("trailing", payload + b"junk", gzip.BadGzipFile),
+            ("crc", bytes(corrupt), gzip.BadGzipFile),
+            ("truncated", payload[:-1], EOFError),
+        ):
+            with self.subTest(name):
+                path = self.root / "train.jsonl.gz"
+                path.write_bytes(wire)
+                with self.assertRaises(error):
+                    load(path, type="dataset").collect()
+
     def test_long_json_pipe_rows_do_not_restart_decoding_for_every_block(self):
         from datashoal.dataset import _AvailableJSONText
 
