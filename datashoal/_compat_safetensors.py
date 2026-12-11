@@ -30,19 +30,28 @@ class _SafeTensorsSlice:
         leading = index[0] if isinstance(index, tuple) and index else index
         rest = index[1:] if isinstance(index, tuple) else ()
         shape = self._ref.shape
-        if shape and all(isinstance(part, slice) and part == slice(None) for part in rest):
-            if len(rest) >= len(shape) and (type(leading) is int or isinstance(leading, slice)):
+        if (
+            shape
+            and (type(leading) is int or isinstance(leading, slice))
+            and all(
+                type(part) is int or isinstance(part, slice) or part is None or part is Ellipsis
+                for part in rest
+            )
+            and sum(part is Ellipsis for part in rest) <= 1
+        ):
+            if sum(part is not None and part is not Ellipsis for part in rest) >= len(shape):
                 raise IndexError(f"too many indices for tensor of dimension {len(shape)}")
             if type(leading) is int:
                 start = leading + shape[0] if leading < 0 else leading
                 if not 0 <= start < shape[0]:
                     raise IndexError(f"index {leading} is out of bounds for dimension 0 with size {shape[0]}")
                 row = _load_one(self._ref, self._device, rows=(start, start + 1), limits=self._limits)
-                return row.squeeze(0)
-            if isinstance(leading, slice) and leading.step in (None, 1):
+                return row[(0, *rest)] if rest else row.squeeze(0)
+            if leading.step in (None, 1):
                 start, stop, _ = leading.indices(shape[0])
                 stop = max(start, stop)
-                return _load_one(self._ref, self._device, rows=(start, stop), limits=self._limits)
+                rows = _load_one(self._ref, self._device, rows=(start, stop), limits=self._limits)
+                return rows[(slice(None), *rest)] if rest else rows
         return _load_one(self._ref, self._device, limits=self._limits)[index]
 
 
