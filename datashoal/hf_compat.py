@@ -54,7 +54,10 @@ def _map_rows(results, batched, removed, columns=None):
     for inputs, output in results:
         if output is None and columns is not None:
             raise TypeError("Map callbacks must return a mapping or None consistently")
-        merged = {**{key: value for key, value in inputs.items() if key not in removed}, **output}
+        # Like HF, a callback that updates and returns its input loses the
+        # removed columns; a new output mapping may still restore one.
+        kept = {key: value for key, value in inputs.items() if key not in removed}
+        merged = kept if output is inputs else {**kept, **output}
         if batched:
             if columns is not None:
                 columns.update(dict.fromkeys(merged))

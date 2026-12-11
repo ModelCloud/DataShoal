@@ -42,6 +42,31 @@ class CompatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "equal lengths"):
             ds.map(lambda batch: {"mismatch": [1]}, batched=True)
 
+    def test_map_removes_columns_from_a_returned_input_row(self):
+        # HF callbacks often update the input row or batch in place and return it.
+        def update_row(row):
+            row["n"] = len(row["text"])
+            return row
+
+        def update_batch(batch):
+            batch["n"] = [len(text) for text in batch["text"]]
+            return batch
+
+        source = [{"text": "ab", "id": 1}, {"text": "c", "id": 2}]
+        expected = [{"id": 1, "n": 2}, {"id": 2, "n": 1}]
+        for batched, callback in ((False, update_row), (True, update_batch)):
+            with self.subTest(batched=batched, streaming=False):
+                mapped = hf_compat.Dataset.from_list(source).map(callback, batched=batched, remove_columns="text")
+                self.assertEqual(mapped.column_names, ["id", "n"])
+                self.assertEqual(list(mapped), expected)
+            with self.subTest(batched=batched, streaming=True):
+                stream = hf_compat.IterableDataset(lambda: iter([dict(row) for row in source]))
+                mapped = stream.map(callback, batched=batched, remove_columns=["text"])
+                self.assertEqual(list(mapped), expected)
+        # A new output mapping may still deliberately restore a removed column.
+        restored = hf_compat.Dataset.from_list(source).map(lambda row: {"text": "x"}, remove_columns="text")
+        self.assertEqual(restored["text"], ["x", "x"])
+
     def test_materialized_map_rejects_unknown_removed_columns_before_callback(self):
         def unexpected(_):
             self.fail("map called the callback before validating remove_columns")
