@@ -699,19 +699,22 @@ class _Render:
             raise ValueError(f"Unsupported chat template test {name!r}")
         return checks[name]
 
+    def unpack(self, targets, value, frame):
+        values = list(self.items(value))
+        if len(values) != len(targets):
+            raise ValueError("Wrong number of values for chat template assignment")
+        for target, entry in zip(targets, values):
+            self.bind((target,), entry, frame)
+
     def bind(self, targets, value, frame):
         if len(targets) != 1:
-            values = list(self.items(value))
-            if len(values) != len(targets):
-                raise ValueError("Wrong number of values for chat template assignment")
-            for target, entry in zip(targets, values):
-                self.bind((target,), entry, frame)
+            self.unpack(targets, value, frame)
             return
         target = targets[0]
         if target.kind == "name":
             frame[target.value] = value
         elif target.kind == "collection":
-            self.bind(target.children, value, frame)
+            self.unpack(target.children, value, frame)
         elif target.kind == "attribute":
             receiver = self.eval(target.children[0])
             if type(receiver) is not _Namespace or target.value.startswith("_"):
