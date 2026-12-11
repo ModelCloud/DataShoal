@@ -159,6 +159,10 @@ def _try_symlink(path, target):
     return True
 
 
+class _CachedBlobMismatch(ValueError):
+    """A regular snapshot copy could not verify its cached source."""
+
+
 def _publish_snapshot(snapshot, blob, size, lfs, *, force):
     target = os.path.relpath(blob, snapshot.parent)
     snapshot.parent.mkdir(parents=True, exist_ok=True)
@@ -185,7 +189,7 @@ def _publish_snapshot(snapshot, blob, size, lfs, *, force):
             checksum.update(chunk)
             remaining -= len(chunk)
         if remaining or source.read(1) or checksum.hexdigest() != blob.name:
-            raise ValueError(f"Cached bytes do not match {blob}")
+            raise _CachedBlobMismatch(f"Cached bytes do not match {blob}")
 
 
 def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=False):
@@ -198,7 +202,8 @@ def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=Fa
     if not pcre.fullmatch(r"[0-9a-f]{64}" if lfs else r"[0-9a-f]{40}", digest):
         raise ValueError("Invalid blob digest in Hub metadata")
     blob = root / "blobs" / digest
-    if force or not blob.is_file() or blob.stat().st_size != size:
+
+    def download_blob():
         with _atomic(blob) as tmp:
             checksum = _blob_checksum(size, lfs)
             if lfs:
@@ -217,7 +222,16 @@ def _snapshot_file(repo, kind, root, commit, filename, entry, token, *, force=Fa
                 checksum.update(chunk)
             if tmp.tell() != size or checksum.hexdigest() != digest:
                 raise ValueError(f"Downloaded bytes do not match {repo}@{commit}/{filename}")
-    _publish_snapshot(snapshot, blob, size, lfs, force=force)
+    reused_blob = not force and blob.is_file() and blob.stat().st_size == size
+    if not reused_blob:
+        download_blob()
+    try:
+        _publish_snapshot(snapshot, blob, size, lfs, force=force)
+    except _CachedBlobMismatch:
+        if not reused_blob:
+            raise
+        download_blob()
+        _publish_snapshot(snapshot, blob, size, lfs, force=force)
     return snapshot
 
 
