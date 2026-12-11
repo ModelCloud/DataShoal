@@ -1044,3 +1044,37 @@ class SafeTensorsTests(unittest.TestCase):
         loaded["matrix"][0, 0] = 0
         for key, tensor in tensors.items():
             torch.testing.assert_close(loaded[key], tensor)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch adapter requires optional torch install")
+    def test_torch_save_accepts_contiguous_tensors_with_non_unit_strides(self):
+        import torch
+
+        # PyTorch reports a tensor of at most one element as contiguous whatever
+        # its strides, so contiguous() keeps a stride that a dtype view rejects.
+        def tensors():
+            return {
+                "strided_row": torch.arange(4, dtype=torch.float32)[::2][:1],
+                "expanded": torch.tensor(7, dtype=torch.int64).expand(1),
+                "deep": torch.arange(30, dtype=torch.float16).as_strided((1, 1, 1), (3, 9, 2), 5),
+                "empty": torch.arange(4, dtype=torch.bfloat16)[::2][:0],
+                "bytes": torch.arange(4, dtype=torch.uint8)[::2][:1],
+            }
+
+        with torch.inference_mode():
+            frozen = tensors()
+        for case, values in (("tensor", tensors()), ("inference", frozen)):
+            self.assertTrue(all(value.is_contiguous() for value in values.values()))
+            self.assertEqual(values["strided_row"].stride(), (2,))
+            for path in (self.path, None):
+                with self.subTest(case=case, path=path):
+                    if path is None:
+                        context = st.loads(st.dumps(values))
+                    else:
+                        st.save(path, values)
+                        context = st.load(path)
+                    with context as archive:
+                        for key, tensor in values.items():
+                            loaded = archive.torch(key)
+                            self.assertEqual(loaded.dtype, tensor.dtype)
+                            self.assertEqual(loaded.shape, tensor.shape)
+                            self.assertEqual(loaded.tolist(), tensor.tolist())

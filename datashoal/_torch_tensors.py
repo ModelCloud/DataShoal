@@ -59,6 +59,16 @@ def describe_tensor(tensor):
     return dtype, shape
 
 
+def _flat_bytes(source):
+    flat = source.reshape(-1)
+    if flat.numel() <= 1:
+        # PyTorch calls a tensor of at most one element contiguous whatever its
+        # strides, and keeps them, but a byte view needs a unit stride. Such a
+        # tensor reads at most its first element, so restriding cannot leave it.
+        flat = flat.as_strided((flat.numel(),), (1,))
+    return flat.view(torch.uint8)
+
+
 def write_tensor(file, tensor, nbytes, limits, *, mapped=False):
     # PyTorch exposes no Python buffer for Tensor. Copy through a bounded, writable
     # CPU byte buffer via its public API, without NumPy or raw pointer access.
@@ -70,12 +80,12 @@ def write_tensor(file, tensor, nbytes, limits, *, mapped=False):
         raise ValueError("Copying this PyTorch tensor exceeds max_materialized_bytes")
     source = tensor.detach().resolve_conj().resolve_neg().contiguous()
     try:
-        src = source.reshape(-1).view(torch.uint8)
+        src = _flat_bytes(source)
     except RuntimeError as exc:
         if "version counter" not in str(exc) or nbytes > limits.max_materialized_bytes:
             raise
         with torch.inference_mode(False):
-            src = source.clone().reshape(-1).view(torch.uint8)
+            src = _flat_bytes(source.clone())
     if src.numel() != nbytes:
         raise ValueError("PyTorch tensor changed size during serialization")
     if not src.numel():
