@@ -2,12 +2,14 @@
 
 import mmap
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from array import array
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from unittest.mock import patch
 
 from datashoal import Parquet, load
@@ -15,18 +17,16 @@ from datashoal import _mapped
 
 
 @contextmanager
-def small_windows():
-    size = mmap.ALLOCATIONGRANULARITY
+def no_mappings():
+    """Record any memory mapping; binary shard cursors must only read."""
     mappings = []
     open_map = mmap.mmap
 
-    def track(fd, length, *, access, offset, **options):
-        assert 0 < length <= size and offset % size == 0
-        region = open_map(fd, length, access=access, offset=offset, **options)
-        mappings.append(region)
-        return region
+    def track(*args, **options):
+        mappings.append(open_map(*args, **options))
+        return mappings[-1]
 
-    with patch.object(_mapped, "_WINDOW", size), patch.object(_mapped.mmap, "mmap", track):
+    with patch.object(mmap, "mmap", track):
         yield mappings
 
 
@@ -36,41 +36,54 @@ class MappedTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def test_cross_window_reads_and_last_cursor_release(self):
+    def test_forked_cursors_read_independently_without_mapping(self):
         size = mmap.ALLOCATIONGRANULARITY
         path = self.root / "data"
         with path.open("wb") as out:
             out.seek(size - 2)
             out.write(b"abcdef")
-        with small_windows() as regions, _mapped.mapped_file(path) as a, a.fork() as b:
+        with no_mappings() as regions, _mapped.mapped_file(path) as a, a.fork() as b:
             a.seek(size - 2)
             b.seek(size - 2)
             self.assertEqual(a.read(1), b"a")
             self.assertEqual(b.read(1), b"a")
-            self.assertEqual(len(regions), 1)
             self.assertEqual(a.read(4), b"bcde")
-            self.assertFalse(regions[0].closed)
             b.close()
-            self.assertTrue(regions[0].closed)
             self.assertEqual(a.read(3), b"f")
-            self.assertTrue(all(r.closed for r in regions))
             self.assertEqual(a.seek(-3, os.SEEK_END), size + 1)
             self.assertEqual(a.read(), b"def")
+            self.assertEqual(a.read(), b"")
+        self.assertEqual(regions, [])
 
-    @unittest.skipUnless(
-        os.name == "posix" and sys.implementation.name == "cpython" and sys.version_info >= (3, 13),
-        "descriptor-free CPython mmap",
-    )
-    def test_mapping_window_does_not_retain_a_descriptor(self):
+    def test_read_past_a_truncation_raises_instead_of_ending_early(self):
         path = self.root / "data"
-        path.write_bytes(b"hello")
-        with small_windows() as regions, _mapped.mapped_file(path) as reader:
-            self.assertEqual(reader.read(1), b"h")
-            self.assertEqual(len(regions[0]), 5)
-            # A descriptor-free mapping cannot report its file size: CPython 3.13
-            # and 3.14 raise OSError (EBADF), and 3.15 raises ValueError.
-            with self.assertRaises((OSError, ValueError)):
-                regions[0].size()
+        path.write_bytes(bytes(range(200)))
+        with _mapped.mapped_file(path) as reader:
+            self.assertEqual(reader.read(10), bytes(range(10)))
+            os.truncate(path, 50)
+            self.assertEqual(reader.read(40), bytes(range(10, 50)))
+            for size in (1, -1):
+                with self.assertRaisesRegex(ValueError, "truncated"):
+                    reader.read(size)
+            self.assertEqual(reader.tell(), 50)
+            reader.seek(200)
+            self.assertEqual(reader.read(), b"")
+
+    def test_partial_and_locked_positional_reads_join_pieces(self):
+        path = self.root / "data"
+        payload = bytes(range(256)) * 4
+        path.write_bytes(payload)
+        with _mapped.mapped_file(path) as reader:
+            # The seek-and-read path used where os.pread is unavailable.
+            reader.source.lock = Lock()
+            reader.seek(7)
+            self.assertEqual(reader.read(300), payload[7:307])
+            reader.source.lock = None
+            if hasattr(os, "pread"):
+                pread = os.pread
+                with patch.object(_mapped.os, "pread", lambda fd, n, at: pread(fd, min(n, 3), at)):
+                    self.assertEqual(reader.read(10), payload[307:317])
+                    self.assertEqual(reader.read(), payload[317:])
 
     def test_readinto_validates_and_fills_typed_destination(self):
         size = mmap.ALLOCATIONGRANULARITY
@@ -78,7 +91,7 @@ class MappedTests(unittest.TestCase):
         with path.open("wb") as stream:
             stream.seek(size - 2)
             stream.write(b"abcdefgh")
-        with small_windows(), _mapped.mapped_file(path) as reader:
+        with _mapped.mapped_file(path) as reader:
             reader.seek(size - 2)
             for bad in (b"123", memoryview(bytearray(8))[::2]):
                 with self.assertRaises(TypeError):
@@ -102,7 +115,7 @@ class MappedTests(unittest.TestCase):
             opened.append(open(path, "rb"))
             return opened[-1]
 
-        with small_windows() as regions, patch("datashoal.dataset._open_shard", track):
+        with no_mappings() as regions, patch("datashoal.dataset._open_shard", track):
             self.assertEqual(load([first, second], type="dataset").take(1), [{"text": "one"}])
             self.assertEqual(len(opened), 1)
             self.assertTrue(all(f.closed for f in opened))
@@ -121,34 +134,77 @@ class MappedTests(unittest.TestCase):
             self.assertTrue(all(f.closed for f in opened))
         self.assertEqual(regions, [])
 
-    def test_parquet_output_lives_independently_of_mappings(self):
+    def test_parquet_output_lives_independently_of_the_file(self):
         p = self.root / "ids.parquet"
         n = mmap.ALLOCATIONGRANULARITY // 2
         Parquet.save(p, ({"id": i} for i in range(n)), schema={"id": "int32"}, row_group_size=n // 2)
-        with small_windows() as regions:
+        with no_mappings() as regions:
             pages = Parquet.load_buffers(p, "id")
             first = next(pages)
             pages.close()
-            self.assertTrue(all(r.closed for r in regions))
             self.assertEqual(list(first), list(range(n // 2)))
             self.assertEqual(load(p, type="dataset").take(2), [{"id": 0}, {"id": 1}])
-            self.assertTrue(all(r.closed for r in regions))
+        self.assertEqual(regions, [])
 
-    def test_parallel_batches_release_all_mappings_on_close(self):
+    def test_parquet_truncated_while_streaming_raises_without_killing_the_reader(self):
+        # A writer that rewrites a shard in place truncates it under the reader.
+        # A mapped window then faults (SIGBUS) on the next copy and kills the
+        # interpreter; a positional read just sees the shorter file. Run the
+        # reader in a child so a fault fails the test instead of the suite.
+        script = (
+            "import os, sys\n"
+            "from datashoal import Parquet\n"
+            "path, mode = sys.argv[1], sys.argv[2]\n"
+            "Parquet.save(path, ({'id': i, 'text': 'x' * 100} for i in range(3000)),\n"
+            "             schema={'id': 'int64', 'text': 'string'}, row_group_size=1000)\n"
+            "if mode == 'rows':\n"
+            "    items = iter(Parquet.load(path))\n"
+            "else:\n"
+            "    items = Parquet.load_buffers(path, 'id')\n"
+            "next(items)\n"
+            "os.truncate(path, 4096)\n"
+            "try:\n"
+            "    for _ in items:\n"
+            "        pass\n"
+            "except ValueError:\n"
+            "    print('ValueError')\n"
+        )
+        for mode in ("rows", "buffers"):
+            with self.subTest(mode=mode):
+                path = self.root / f"{mode}.parquet"
+                result = subprocess.run(
+                    [sys.executable, "-c", script, str(path), mode],
+                    capture_output=True, text=True, timeout=120,
+                    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "ValueError")
+
+    def test_parallel_batches_read_without_mapping_and_close_the_file(self):
         path = self.root / "parallel.parquet"
         # Eight independent groups exceed the parallel threshold together.
         rows = ({"text": "x" * 8192} for _ in range(1024))
         Parquet.save(path, rows, schema={"text": "string"}, row_group_size=128)
-        with small_windows() as regions:
+        opened = []
+        mapped_file = _mapped.mapped_file
+
+        @contextmanager
+        def track(path):
+            with mapped_file(path) as cursor:
+                opened.append(cursor.source.file)
+                yield cursor
+
+        with no_mappings() as regions, patch("datashoal.parquet.mapped_file", track):
             batches = load(path, type="dataset").batches(128)
             self.assertEqual(len(next(batches)), 128)
+            self.assertFalse(opened[0].closed)
             batches.close()
-            self.assertGreater(len(regions), 1)
-            self.assertTrue(all(region.closed for region in regions))
+            self.assertTrue(opened[0].closed)
+        self.assertEqual(regions, [])
 
     def test_empty_text_shard_opens_no_window(self):
         p = self.root / "empty.txt"
         p.touch()
-        with small_windows() as regions:
+        with no_mappings() as regions:
             self.assertEqual(load(p, type="dataset").collect(), [])
-            self.assertEqual(regions, [])
+        self.assertEqual(regions, [])

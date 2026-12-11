@@ -263,14 +263,11 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         ):
             raise ValueError("Invalid Parquet page extent")
         decoded_budget -= size
-        if page in (0, 2) and meta[4] == 1 and 4 not in head:
-            data = file.decode_snappy(packed, size, module)
-        else:
-            data = thrift.exact(file, packed)
-            if 4 in head and zlib.crc32(data) != head[4] & 0xFFFFFFFF:
-                raise ValueError("Parquet page CRC mismatch")
-            if page in (0, 2):
-                data = _decompress(data, meta[4], size)
+        data = thrift.exact(file, packed)
+        if 4 in head and zlib.crc32(data) != head[4] & 0xFFFFFFFF:
+            raise ValueError("Parquet page CRC mismatch")
+        if page in (0, 2):
+            data = _decompress(data, meta[4], size)
         pos = file.tell()
         if page == 1:  # INDEX_PAGE
             continue
@@ -537,8 +534,6 @@ def _normalize(node, data):
 
 
 def _metadata(file, columns):
-    # Read the small header and footer directly before starting mapped data cursors.
-    file = file.source.file
     if thrift.exact(file, 4) != b"PAR1":
         raise ValueError("Invalid Parquet magic")
     if file.seek(0, 2) < 12:
@@ -722,7 +717,7 @@ class _ParquetDataset(Dataset):
             yield from chain.from_iterable(chunks)
 
     def _chunks(self, *, streaming, batch_size=1, prefix=None):
-        with mapped_file(self.path, window=None if streaming else 32 << 20) as file:
+        with mapped_file(self.path) as file:
             root, selected, leaves, groups, footer, padded_plain = _metadata(file, self.columns)
             args = root, selected, leaves, footer, padded_plain
             partial = None
@@ -774,13 +769,11 @@ class _ParquetDataset(Dataset):
             if streaming and batch_size <= groups[0][3]:
                 # A prefix confined to the first group opens no later groups.
                 yield from read_group(file, next(remaining), row_chunk)
-            file.release()
             pool = _reader_pool(os.getpid())
             for eligible, run in groupby(remaining, parallel):
                 if not eligible:
                     for group in run:
                         yield from read_group(file, group, row_chunk)
-                    file.release()
                     continue
                 pending = deque()
                 try:
