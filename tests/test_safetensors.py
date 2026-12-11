@@ -527,6 +527,39 @@ class SafeTensorsTests(unittest.TestCase):
                 matrix_view[0, :, :]
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_compat_safe_open_applies_basic_trailing_selectors_to_targeted_rows(self):
+        import torch
+
+        from datashoal import hf_compat
+
+        tensor = torch.arange(24, dtype=torch.uint8).reshape(3, 2, 4)
+        st.save(self.path, {"x": tensor})
+        cases = (
+            (1, Ellipsis),
+            (1, 1, 2),
+            (-1, Ellipsis, -1),
+            (1, None, Ellipsis, 2),
+            (slice(1, 2), slice(None), slice(1, 4, 2)),
+            (slice(1, 2), Ellipsis, -1),
+            (slice(2, 1), Ellipsis, 1),
+        )
+        with hf_compat.safe_open(self.path, limits=st.TensorLimits(max_materialized_bytes=8)) as handle:
+            view = handle.get_slice("x")
+            for index in cases:
+                with self.subTest(index=index):
+                    torch.testing.assert_close(view[index], tensor[index])
+            with self.assertRaises(IndexError):
+                view[1, 2, Ellipsis]
+            with self.assertRaisesRegex(ValueError, "max_materialized_bytes"):
+                view[:2, 0, 0]
+
+        with hf_compat.safe_open(self.path) as handle:
+            view = handle.get_slice("x")
+            for index in ((1, [0, 1]), (1, True), (Ellipsis, 2), (slice(None, None, 2), 1)):
+                with self.subTest(index=index):
+                    torch.testing.assert_close(view[index], tensor[index])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_packed_ref_metadata_matches_reads(self):
         import torch
 
