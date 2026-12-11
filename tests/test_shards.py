@@ -659,6 +659,40 @@ class ShardTests(unittest.TestCase):
         self.assertTrue(callable(load(path, type="dataset").collect))
         self.assertTrue(callable(hf_compat.load_dataset(path, streaming=True).collect))
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_streaming_size_dependent_slice_reads_a_pipe_once(self):
+        # Counting a pipe consumes it; a second pass would reopen the pipe and
+        # wait for another writer instead of returning the slice.
+        cases = {"train[-2:]": [2, 3], "train[:50%]": [0, 1], "train[1:-1]": [1, 2]}
+        for split, expected in cases.items():
+            with self.subTest(split=split):
+                path = self.root / "rows.jsonl"
+                os.mkfifo(path)
+                dataset = hf_compat.load_dataset("json", data_files=path, split=split, streaming=True)
+                pool = ThreadPoolExecutor(1)
+                try:
+                    result = pool.submit(list, dataset)
+                    with open(path, "w", encoding="utf-8") as writer:
+                        writer.write("".join(json.dumps({"id": i}) + "\n" for i in range(4)))
+                    try:
+                        rows = result.result(timeout=5)
+                    except TimeoutError:
+                        # Release a reader blocked on a second open of the pipe.
+                        try:
+                            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+                        except OSError:
+                            pass
+                        self.fail("the slice reopened the pipe for a second pass")
+                    self.assertEqual([row["id"] for row in rows], expected)
+                    # Each pass reads one writer's rows.
+                    replay = pool.submit(list, dataset)
+                    with open(path, "w", encoding="utf-8") as writer:
+                        writer.write("".join(json.dumps({"id": i}) + "\n" for i in range(4)))
+                    self.assertEqual([row["id"] for row in replay.result(timeout=5)], expected)
+                finally:
+                    pool.shutdown()
+                    path.unlink()
+
     def test_reader_scope_manifest_order_and_shared_cursor(self):
         split = self.root / "train"
         split.mkdir()

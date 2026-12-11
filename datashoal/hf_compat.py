@@ -391,14 +391,25 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
                 with closing(iter(rows)) as cursor:
                     yield from islice(cursor, first, last)
 
+        def one_pass_rows():
+            # A named pipe or device yields its rows once: counting them first
+            # would leave the slice to a second open that waits for another writer.
+            materialized = rows.collect()
+            first, last = resolve(len(materialized))
+            return materialized[first:last]
+
         if streaming:
+            # Custom readers open a fresh pass per call, so streaming still counts them lazily.
+            if paths is not None and any(path.is_fifo() or path.is_char_device() for path in paths):
+                def one_pass_stream():
+                    yield from one_pass_rows()
+
+                return IterableDataset(one_pass_stream)
             return IterableDataset(counted_rows)
         if paths is None or all(path.is_file() and _suffix(path) not in readers for path in paths):
             return materialize(counted_rows())
         # Special streams and custom readers can be single-pass sources.
-        materialized = rows.collect()
-        first, last = resolve(len(materialized))
-        return materialize(materialized[first:last])
+        return materialize(one_pass_rows())
 
     if selected is not None or single_file:
         return build(selected or "train")
