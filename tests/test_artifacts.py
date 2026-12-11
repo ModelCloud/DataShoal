@@ -118,7 +118,7 @@ class ArtifactTests(unittest.TestCase):
                     })
                 return io.BytesIO(json.dumps({"files": decisions}).encode())
             self.assertIn("/commit/", url)
-            commits.append(list(map(json.loads, body.splitlines())))
+            commits.append(list(map(json.loads, body)))
             return io.BytesIO(b'{"commitOid":"published"}')
 
         def store(reader, session):
@@ -185,6 +185,64 @@ class ArtifactTests(unittest.TestCase):
                 upload(path, "org/demo", type="model", token="write")
             send.assert_called_once()
 
+    def test_regular_upload_streams_a_known_length_body_and_closes_it(self):
+        path = self.home / "weights.bin"
+        content = bytes(range(256)) * 2049 + b"end"
+        path.write_bytes(content)
+        remote = 'nested/海 "weights".bin'
+        commit_bodies = []
+
+        def transport(request, *, timeout):
+            self.assertEqual(request.get_method(), "POST")
+            if "/preupload/" in request.full_url:
+                return io.BytesIO(json.dumps({"files": [{"path": remote, "uploadMode": "regular"}]}).encode())
+            self.assertIn("/commit/", request.full_url)
+            self.assertEqual(request.get_header("Content-type"), "application/x-ndjson")
+            self.assertTrue(hasattr(request.data, "read"))
+            commit_bodies.append(request.data)
+            self.assertEqual(request.data.tell(), 0)
+            wire = b"".join(iter(lambda: request.data.read(8192), b""))
+            self.assertEqual(int(request.get_header("Content-length")), len(wire))
+            header, op = map(json.loads, wire.splitlines())
+            self.assertEqual(header["key"], "header")
+            self.assertEqual(op["value"]["path"], remote)
+            self.assertEqual(base64.b64decode(op["value"]["content"], validate=True), content)
+            if len(commit_bodies) == 2:
+                raise OSError("commit transport failed")
+            return io.BytesIO(b'{"commitOid":"published"}')
+
+        with patch("datashoal.hub._info", return_value={"sha": "a" * 40}), patch(
+            "datashoal.xet.urlopen", side_effect=transport,
+        ):
+            self.assertEqual(upload(path, "org/demo", type="model", file=remote, token="write"), "published")
+            with self.assertRaisesRegex(OSError, "commit transport failed"):
+                upload(path, "org/demo", type="model", file=remote, token="write")
+        self.assertEqual(len(commit_bodies), 2)
+        self.assertTrue(all(body.closed for body in commit_bodies))
+
+    def test_upload_aborts_commit_if_regular_source_grows_while_encoding(self):
+        path = self.home / "weights.bin"
+        path.write_bytes(b"x" * 4096)
+        encode = base64.b64encode
+
+        def encode_and_grow(block):
+            if len(block) > 512:
+                with path.open("ab") as source:
+                    source.write(b"y")
+            return encode(block)
+
+        with (
+            patch("datashoal.hub._info", return_value={"sha": "a" * 40}),
+            patch("datashoal.xet._request", return_value=io.BytesIO(
+                b'{"files":[{"path":"weights.bin","uploadMode":"regular"}]}'
+            )) as request,
+            patch.object(base64, "b64encode", side_effect=encode_and_grow),
+        ):
+            with self.assertRaisesRegex(ValueError, "changed while reading"):
+                upload(path, "org/demo", type="model", token="write")
+        request.assert_called_once()
+        self.assertIn("/preupload/", request.call_args.args[0])
+
     def test_upload_commit_after_cas(self):
         path = self.home / "weights.bin"
         content = b"a weight"
@@ -206,7 +264,7 @@ class ArtifactTests(unittest.TestCase):
             events.append(url)
             if "/preupload/" in url:
                 return io.BytesIO(b'{"files":[{"uploadMode":"lfs","path":"weights.bin"}]}')
-            header, op = map(json.loads, body.splitlines())
+            header, op = map(json.loads, body)
             self.assertEqual(header["value"]["parentCommit"], "a" * 40)
             self.assertEqual(op["value"]["oid"], digest.hex())
             return io.BytesIO(b'{"commitOid":"published"}')
