@@ -30,6 +30,35 @@ class CompatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "equal lengths"):
             ds.map(lambda batch: {"mismatch": [1]}, batched=True)
 
+    def test_materialized_map_preserves_known_columns_on_empty_dataset(self):
+        ds = hf_compat.Dataset.from_dict({"x": [], "text": []})
+
+        def unexpected(_):
+            self.fail("map called the callback for an empty dataset")
+
+        for batched in (False, True):
+            with self.subTest(batched=batched):
+                self.assertEqual(ds.map(unexpected, batched=batched)[:], {"x": [], "text": []})
+                mapped = ds.map(unexpected, batched=batched, remove_columns="x")
+                self.assertEqual(mapped.column_names, ["text"])
+                self.assertEqual(mapped["text"], [])
+
+    def test_materialized_map_accepts_side_effect_only_callbacks(self):
+        ds = hf_compat.Dataset.from_dict({"x": [[1], [2]], "text": ["a", "b"]})
+        for batched in (False, True):
+            with self.subTest(batched=batched):
+                seen = []
+
+                def inspect(row, *, suffix):
+                    value = row["x"][0] if batched else row["x"]
+                    seen.append(str(value[0]) + suffix)
+                    value.append(999)
+
+                mapped = ds.map(inspect, batched=batched, batch_size=1,
+                                remove_columns="text", fn_kwargs={"suffix": "!"})
+                self.assertEqual(seen, ["1!", "2!"])
+                self.assertEqual(mapped[:], {"x": [[1], [2]], "text": ["a", "b"]})
+
     def test_streaming_and_materialized_local_splits(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / "data.jsonl"

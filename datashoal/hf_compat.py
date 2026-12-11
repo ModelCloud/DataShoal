@@ -6,7 +6,7 @@ import json
 import random
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 import pcre
@@ -34,14 +34,11 @@ def _records(columns):
         yield dict(zip(columns, values))
 
 
-def _map_rows(rows, function, batched, batch_size, remove_columns, fn_kwargs):
-    removed = {remove_columns} if isinstance(remove_columns, str) else set(remove_columns or ())
-    kwargs = fn_kwargs or {}
+def _map_results(rows, function, batched, batch_size, kwargs):
     rows = iter(rows)
     if not batched:
         for row in rows:
-            output = function(row, **kwargs)
-            yield {**{k: v for k, v in row.items() if k not in removed}, **output}
+            yield row, function(row, **kwargs)
         return
     while True:
         batch = list(rows if batch_size is None or batch_size <= 0 else islice(rows, batch_size))
@@ -49,8 +46,16 @@ def _map_rows(rows, function, batched, batch_size, remove_columns, fn_kwargs):
             return
         names = dict.fromkeys(k for row in batch for k in row)
         inputs = _columns(batch, names)
-        output = function(inputs, **kwargs)
-        yield from _records({**{k: v for k, v in inputs.items() if k not in removed}, **output})
+        yield inputs, function(inputs, **kwargs)
+
+
+def _map_rows(results, batched, removed):
+    for inputs, output in results:
+        merged = {**{key: value for key, value in inputs.items() if key not in removed}, **output}
+        if batched:
+            yield from _records(merged)
+        else:
+            yield merged
 
 
 class Dataset(Sequence):
@@ -110,7 +115,18 @@ class Dataset(Sequence):
             keep_in_memory=True, load_from_cache_file=False, num_proc=1):
         if num_proc not in (None, 1) or load_from_cache_file:
             raise ValueError("DataShoal transforms run in one process and in memory")
-        return Dataset(_map_rows(self, function, batched, batch_size, remove_columns, fn_kwargs))
+        removed = {remove_columns} if isinstance(remove_columns, str) else set(remove_columns or ())
+        if not self:
+            return Dataset.from_dict({name: [] for name in self._names if name not in removed})
+
+        results = _map_results(self, function, batched, batch_size, fn_kwargs or {})
+        first = next(results)
+        if first[1] is None:
+            # A materialized map with no initial output runs for side effects only.
+            for _ in results:
+                pass
+            return self
+        return Dataset(_map_rows(chain((first,), results), batched, removed))
 
 
 class IterableDataset(RowStream):
@@ -122,9 +138,11 @@ class IterableDataset(RowStream):
         return IterableDataset(lambda: islice(self, count))
 
     def map(self, function, *, batched=False, batch_size=1000, remove_columns=None, fn_kwargs=None):
-        columns = (remove_columns,) if isinstance(remove_columns, str) else tuple(remove_columns or ())
+        removed = {remove_columns} if isinstance(remove_columns, str) else set(remove_columns or ())
         kwargs = dict(fn_kwargs or {})
-        return IterableDataset(lambda: _map_rows(self, function, batched, batch_size, columns, kwargs))
+        return IterableDataset(
+            lambda: _map_rows(_map_results(self, function, batched, batch_size, kwargs), batched, removed)
+        )
 
     def filter(self, function):
         return IterableDataset(lambda: filter(function, self))
