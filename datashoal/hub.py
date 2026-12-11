@@ -26,9 +26,14 @@ _SHA = pcre.compile(r"[0-9a-f]{40}")
 _ANY_REF = object()
 
 
+def _expand(path):
+    # huggingface_hub expands "~" and then environment variables in its cache paths.
+    return Path(os.path.expandvars(os.path.expanduser(path)))
+
+
 def _home():
-    default = Path(os.getenv("XDG_CACHE_HOME", "~/.cache")) / "huggingface"
-    return Path(os.getenv("HF_HOME", default)).expanduser()
+    default = os.path.join(os.getenv("XDG_CACHE_HOME", "~/.cache"), "huggingface")
+    return _expand(os.getenv("HF_HOME", default))
 
 
 def _repo_key(repo, kind="dataset"):
@@ -46,7 +51,7 @@ def _repo_key(repo, kind="dataset"):
 def _repo_dir(repo, kind="dataset"):
     key = _repo_key(repo, kind)
     cache = os.getenv("HF_HUB_CACHE")
-    return (Path(cache).expanduser() if cache else _home() / "hub") / key
+    return (_expand(cache) if cache else _home() / "hub") / key
 
 
 def _relative(name):
@@ -72,7 +77,7 @@ def _configured_token():
     if configured := _clean_token(os.getenv("HF_TOKEN") or ""):
         return configured
     # `hf auth login` stores the token at HF_TOKEN_PATH, by default $HF_HOME/token.
-    path = Path(os.path.expandvars(os.getenv("HF_TOKEN_PATH") or str(_home() / "token"))).expanduser()
+    path = _expand(os.getenv("HF_TOKEN_PATH") or _home() / "token")
     try:
         return _clean_token(path.read_text())
     except FileNotFoundError:
