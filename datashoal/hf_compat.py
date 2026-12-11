@@ -74,6 +74,18 @@ class Dataset(Sequence):
         self._names = list(dict.fromkeys(k for row in self._rows for k in row))
 
     @classmethod
+    def _adopt(cls, rows):
+        """Keep rows no caller can reach, such as rows a built-in reader just decoded.
+
+        The dataset never mutates or exposes its stored rows, so copying them
+        again would only duplicate data that no other owner holds.
+        """
+        dataset = cls(())
+        dataset._rows = [row if type(row) is dict else dict(row) for row in rows]
+        dataset._names = list(dict.fromkeys(k for row in dataset._rows for k in row))
+        return dataset
+
+    @classmethod
     def from_list(cls, rows):
         return cls(rows)
 
@@ -308,7 +320,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
 
         def source(key):
             return load(path, type="dataset", config=config, split=key, revision=commit,
-                        token=token, download=not offline), None
+                        token=token, download=not offline), None, False
 
         keys = [selected] if selected is not None else hub._splits(path, config, commit, token, offline)
     else:
@@ -336,14 +348,17 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
                     )
                 paths = tuple(item.absolute() for item in paths)
 
+            # Custom readers may yield rows they keep; built-in readers decode fresh rows.
+            custom = any(_suffix(Path(item)) in readers for item in paths)
             if remote:
-                return _DataFiles(paths, readers, (path, commit, token, offline)), None
-            return _DataFiles(paths, readers, None), paths
+                return _DataFiles(paths, readers, (path, commit, token, offline)), None, custom
+            return _DataFiles(paths, readers, None), paths, custom
 
     def build(key):
-        rows, paths = source(key)
+        rows, paths, custom = source(key)
+        materialize = Dataset if custom else Dataset._adopt
         if bounds is None:
-            return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
+            return IterableDataset(lambda: iter(rows)) if streaming else materialize(rows.collect())
         start, stop, percent = bounds
         static = _static_slice(start, stop, percent)
         if static is not None:
@@ -352,13 +367,13 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
                 # An empty range reads no rows.
                 return IterableDataset(tuple) if streaming else Dataset(())
             if first == 0 and last is None:
-                return IterableDataset(lambda: iter(rows)) if streaming else Dataset(rows)
+                return IterableDataset(lambda: iter(rows)) if streaming else materialize(rows.collect())
 
             def sliced_rows():
                 with closing(iter(rows)) as cursor:
                     yield from islice(cursor, first, last)
 
-            return IterableDataset(sliced_rows) if streaming else Dataset(sliced_rows())
+            return IterableDataset(sliced_rows) if streaming else materialize(sliced_rows())
 
         def resolve(size):
             first = 0 if start is None else _slice_bound(start, percent, size)
@@ -374,11 +389,11 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
         if streaming:
             return IterableDataset(counted_rows)
         if paths is None or all(path.is_file() and _suffix(path) not in readers for path in paths):
-            return Dataset(counted_rows())
+            return materialize(counted_rows())
         # Special streams and custom readers can be single-pass sources.
         materialized = rows.collect()
         first, last = resolve(len(materialized))
-        return Dataset(materialized[first:last])
+        return materialize(materialized[first:last])
 
     if selected is not None or single_file:
         return build(selected or "train")

@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+from copy import deepcopy
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -141,6 +142,44 @@ class CompatTests(unittest.TestCase):
             self.assertIsInstance(mapped, hf_compat.IterableDataset)
             self.assertEqual(list(mapped), [{"x": 1, "y": 1}])
             self.assertEqual(list(mapped), [{"x": 1, "y": 1}])
+
+    def test_materialized_load_keeps_decoded_rows_without_copying_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / "data.jsonl"
+            p.write_text("".join(json.dumps({"x": i, "nested": {"ids": [i]}}) + "\n" for i in range(4)))
+            custom = Path(folder) / "data.custom"
+            custom.touch()
+            retained = [{"x": 0, "nested": {"ids": [0]}}, {"x": 1, "nested": {"ids": [1]}}]
+            copies = []
+
+            def counted(value, *args):
+                copies.append(value)
+                return deepcopy(value, *args)
+
+            def reader(_):
+                yield from retained
+
+            with patch("datashoal.hf_compat.deepcopy", counted):
+                splits = {"train": [0, 1, 2, 3], "train[:2]": [0, 1], "train[1:3]": [1, 2],
+                          "train[-2:]": [2, 3], "train[:50%]": [0, 1]}
+                for split, expected in splits.items():
+                    with self.subTest(split=split):
+                        copies.clear()
+                        ds = hf_compat.load_dataset("json", data_files=p, split=split)
+                        # Rows a built-in reader just decoded have no other owner.
+                        self.assertEqual(copies, [])
+                        self.assertEqual(ds["x"], expected)
+                        ds[0]["nested"]["ids"].append(9)
+                        self.assertEqual(ds[0]["nested"], {"ids": [expected[0]]})
+                for split in ("train", "train[:1]", "train[-1:]"):
+                    with self.subTest(custom=split):
+                        ds = hf_compat.load_dataset(folder, data_files=custom, split=split,
+                                                    readers={".custom": reader})
+                        first = ds[0]["x"]
+                        # Rows a custom reader keeps are still detached from it.
+                        retained[first]["nested"]["ids"].append(7)
+                        self.assertEqual(ds[0]["nested"], {"ids": [first]})
+                        retained[first]["nested"]["ids"].pop()
 
     def test_hub_split_discovery_and_offline_replay(self):
         from test_hub import COMMIT, Response
