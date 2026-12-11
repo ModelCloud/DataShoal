@@ -6,7 +6,7 @@ import io
 import json
 import random
 from collections.abc import Callable, Iterable, Iterator
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -155,16 +155,20 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
             raise RuntimeError("Reading .zst shards requires Python 3.14+ with compression.zstd") from exc
         opener = zstd.open
     with opener(path, "rt", encoding="utf-8", newline="" if kind == ".csv" else None) as stream:
+        lines = stream
+        first_line = 1
         if kind == ".json":
             for char in iter(lambda: stream.read(1), ""):
                 if char not in " \t\n\r":
                     break
+                if char == "\n":
+                    first_line += 1
             else:
                 return
             if char == "[":
                 yield from _array_rows(stream, path)
                 return
-            stream.seek(0)
+            lines = chain((char + stream.readline(),), stream)
         if kind == ".csv":
             reader = csv.DictReader(stream)
             fields = reader.fieldnames
@@ -177,7 +181,7 @@ def _read_shard(path: Path, kind: str) -> Iterator[Row]:
                     raise ValueError(f"{path}:{reader.line_num}: incorrect CSV field count")
                 yield row
             return
-        for number, line in enumerate(stream, 1):
+        for number, line in enumerate(lines, first_line):
             if kind == ".txt":
                 yield {"text": line.removesuffix("\n")}
                 continue
