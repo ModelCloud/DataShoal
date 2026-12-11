@@ -322,6 +322,24 @@ class SafeTensorsTests(unittest.TestCase):
         torch.testing.assert_close(original, weights)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
+    def test_index_preserves_dtype_per_repeated_selection(self):
+        import torch
+
+        st.save(self.path, {"x": torch.arange(4), "y": torch.arange(3)})
+        index = st.index(self.path)
+        casts = iter((torch.float32, torch.float64, torch.float32))
+        result = list(index.load(["x", "x", "y"], dtype=lambda _: next(casts)))
+
+        self.assertEqual(
+            [(ref.name, value.dtype, value.tolist()) for ref, value in result],
+            [
+                ("x", torch.float32, [0, 1, 2, 3]),
+                ("x", torch.float64, [0, 1, 2, 3]),
+                ("y", torch.float32, [0, 1, 2]),
+            ],
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional PyTorch")
     def test_index_load_and_compat_safe_open(self):
         import torch
 

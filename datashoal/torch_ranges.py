@@ -8,7 +8,7 @@ import mmap
 import os
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -170,24 +170,31 @@ class CheckpointIndex:
         )
 
 
+class _Placement(NamedTuple):
+    ref: TensorRef
+    device: torch.device
+    dtype: Optional[torch.dtype]
+
+
 def _windows(
-    refs: Sequence[TensorRef], window_bytes: int, max_gap: int
-) -> Iterator[Tuple[str, int, int, List[TensorRef]]]:
-    by_file: Dict[str, List[TensorRef]] = {}
-    for ref in refs:
-        by_file.setdefault(ref.path, []).append(ref)
+    placements: Sequence[_Placement], window_bytes: int, max_gap: int
+) -> Iterator[Tuple[str, int, int, List[_Placement]]]:
+    by_file: Dict[str, List[_Placement]] = {}
+    for placement in placements:
+        by_file.setdefault(placement.ref.path, []).append(placement)
     for path, members in by_file.items():
-        members.sort(key=lambda ref: ref.wire.begin)
-        current: List[TensorRef] = []
+        members.sort(key=lambda placement: placement.ref.wire.begin)
+        current: List[_Placement] = []
         start = end = 0
-        for ref in members:
-            if current and (ref.wire.begin - end <= max_gap) and (ref.wire.end - start <= window_bytes):
-                current.append(ref)
-                end = max(end, ref.wire.end)
+        for placement in members:
+            wire = placement.ref.wire
+            if current and (wire.begin - end <= max_gap) and (wire.end - start <= window_bytes):
+                current.append(placement)
+                end = max(end, wire.end)
                 continue
             if current:
                 yield path, start, end, current
-            current, start, end = [ref], ref.wire.begin, ref.wire.end
+            current, start, end = [placement], wire.begin, wire.end
         if current:
             yield path, start, end, current
 
@@ -338,7 +345,7 @@ def _load_refs(
                 and ref.wire.begin % ref.dtype.itemsize == 0
                 and ref.wire.nbytes > 0
             )
-            (mapped if keeps_view else copied).append((ref, target, cast))
+            (mapped if keeps_view else copied).append(_Placement(ref, target, cast))
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         try:
             identity = file_identity(os.fstat(fd))
@@ -354,19 +361,18 @@ def _load_refs(
             chunk_bytes = min(_IO_CHUNK, limits.max_chunk_bytes, min(ref.limits.max_chunk_bytes for ref in members))
             read_window = _window_reader(fd, chunk_bytes)
             # Split distant tensors and bound every window; oversized tensors use streamed copies.
-            placements = {ref: (target, cast) for ref, target, cast in mapped}
-            for _, start, stop, batch in _windows([ref for ref, _, _ in mapped], window_bytes, 0):
+            for _, start, stop, batch in _windows(mapped, window_bytes, 0):
                 aligned = start - start % _PAGE
                 if stop - aligned <= window_bytes:
                     result = read_window(start, stop)
                     if result is not None:
                         window, aligned = result
                         del result
-                        for ref in batch:
+                        for ref, _, _ in batch:
                             yield ref, _view(window, ref, ref.wire.begin - aligned)
                         del window
                         continue
-                copied.extend((ref, *placements[ref]) for ref in batch)
+                copied.extend(batch)
             # A shared window only pays off for zero-copy views. Device copies
             # gain nothing from it, and a second copy out of one MAP_PRIVATE
             # window can take a pathological driver path (aarch64 GB10 with
@@ -380,15 +386,13 @@ def _load_refs(
                     raise ValueError("Tensor copy exceeds max_materialized_bytes")
             accelerator_copies = any(target.type != "cpu" for _ref, target, _cast in copied)
             copy_chunks = (
-                ((path, ref.wire.begin, ref.wire.end, [ref]) for ref, _target, _cast in copied)
+                ((path, placement.ref.wire.begin, placement.ref.wire.end, [placement]) for placement in copied)
                 if accelerator_copies
-                else _windows([ref for ref, _, _ in copied], window_bytes, 0)
+                else _windows(copied, window_bytes, 0)
             )
-            wanted = {ref: (target, cast) for ref, target, cast in copied}
             for _path, start, end, chunk in copy_chunks:
                 if end - (start - start % _PAGE) > window_bytes or end == start:
-                    for ref in chunk:
-                        target, cast = wanted[ref]
+                    for ref, target, cast in chunk:
                         if ref.wire.nbytes == 0:
                             empty = torch.empty(ref.shape, dtype=ref.dtype)
                             yield ref, _materialize(empty, target, cast)
@@ -397,8 +401,7 @@ def _load_refs(
                     continue
                 window, aligned = read_window(start, end, allow_read=True)
                 try:
-                    for ref in chunk:
-                        target, cast = wanted[ref]
+                    for ref, target, cast in chunk:
                         view = _view(window, ref, ref.wire.begin - aligned)
                         value = _materialize(view, target, cast)
                         del view
