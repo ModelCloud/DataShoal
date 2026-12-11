@@ -34,7 +34,7 @@ def _snapshot_entries(snapshot, directories):
                 yield path.relative_to(snapshot), None
 
 
-def _cached_split(repo, split, config, commit, token, force, *, offline):
+def _cached_split(repo, split, config, commit, token, force):
     """Recognize an unambiguous, conventional source split at one cached commit."""
     root = hub._repo_dir(repo)
     snapshot = root / "snapshots" / commit
@@ -49,7 +49,7 @@ def _cached_split(repo, split, config, commit, token, force, *, offline):
             return None
         tree = listing["files"]
         entries = ((Path(hub._relative(name)), meta) for name, meta in tree.items())
-    elif offline and not force:
+    elif not force:
         # The shared HF snapshot can be partial. Only accept one conventional
         # layout with all the shard indices advertised by its filenames.
         hub._relative(config)
@@ -147,9 +147,15 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
         if provider != "hf":
             raise ValueError("provider must be hf or modelscope")
         _forced_offline(force, offline)
-        commit = hub._resolve_commit(source, revision or "main", offline, token, force=force)
-        cached = _cached_split(source, split, config, commit, token, force, offline=offline)
-        return cached if cached is not None else hub._split_rows(source, config, split, commit, token, offline, force=force)
+        revision = revision or "main"
+        commit = hub._resolve_commit(source, revision, offline, token, force=force)
+        cached = _cached_split(source, split, config, commit, token, force)
+        if cached is not None:
+            if force:
+                hub._save_ref(hub._repo_dir(source), revision, commit)
+            return cached
+        return hub._split_rows(source, config, split, commit, token, offline,
+                               force=force, refresh_revision=revision if force else None)
     if type == "safetensors" and file is None and not (Path(source).expanduser().exists() or isinstance(source, Path)):
         raise ValueError("Select a SafeTensors repository shard with file=")
     path = _locate(source, repo_type, file, revision, download, token, provider)

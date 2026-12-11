@@ -225,7 +225,11 @@ class ShardTests(unittest.TestCase):
             patch("datashoal.hub._open", side_effect=AssertionError("unexpected network request")),
         ):
             self.assertEqual(load("demo/shoal", type="dataset", file="data/train.jsonl").collect(), [{"id": 7}])
-            self.assertEqual(load("demo/shoal", type="dataset", split="train").collect(), [{"id": 7}])
+            for download in (False, True):
+                self.assertEqual(
+                    load("demo/shoal", type="dataset", split="train", download=download).collect(),
+                    [{"id": 7}],
+                )
             self.assertEqual(
                 list(hf_compat.load_dataset("demo/shoal", split="train[:1]", streaming=True)),
                 [{"id": 7}],
