@@ -162,6 +162,17 @@ class ChatRendererTests(unittest.TestCase):
             ChatTemplate("{% set row.value = 3 %}").render(row={"value": 2})
         self.assertIn("namespace", str(failure.exception))
 
+    def test_first_and_last_read_only_the_endpoints(self):
+        template = ChatTemplate("{{ value|first }}|{{ value|last }}")
+        self.assertEqual(template.render(value="é" + "x" * 300_000 + "🦀"), "é|🦀")
+        self.assertEqual(template.render(value={"z": 1, "a": 2}), "z|a")
+        for value in ("", [], ()):
+            self.assertEqual(template.render(value=value), "|")
+        self.assertEqual(template.render(), "|")
+        self.assertEqual(ChatTemplate("{{ range(5, 0, -2)|last }}").render(), "1")
+        with self.assertRaisesRegex(TypeError, "iterable data value"):
+            template.render(value=1)
+
     def test_render_limits(self):
         with self.assertRaises(ValueError) as failure:
             ChatTemplate("{{ 'x' * 17000000 }}").render()
