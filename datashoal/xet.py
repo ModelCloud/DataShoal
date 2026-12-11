@@ -162,6 +162,13 @@ _PLAN_BYTES = 16 << 20
 # Access tokens and one-path metadata are a few hundred bytes from the Hub.
 _TOKEN_BYTES = 64 << 10
 _PATHS_INFO_BYTES = 1 << 20
+# Parsing builds a Python object of about 60 bytes or more for every JSON value
+# and key, so 16 MiB of "[]," expands to about 360 MiB. Each value or key after
+# the first follows one of these bytes; counting them, including any inside
+# strings, bounds the parsed plan before it is built. That near-1 MiB plan has
+# about 50,000.
+_PLAN_SEPARATORS = (b",", b":", b"[", b"{")
+_PLAN_VALUES = 1 << 18
 _CONTENT_RANGE = pcre.compile(r"bytes ([0-9]{1,20})-([0-9]{1,20})/(?:[0-9]{1,20}|\*)")
 
 
@@ -197,15 +204,18 @@ class _Window:
         self.visited += count
 
 
-def _json(response, limit, name):
+def _json(response, limit, name, values=None):
     body = response.read(limit + 1)
-    if len(body) > limit:
+    if len(body) > limit or (values is not None and sum(body.count(b) for b in _PLAN_SEPARATORS) >= values):
         raise ValueError(f"Oversized {name}")
-    return json.loads(body)
+    try:
+        return json.loads(body)
+    except RecursionError:
+        raise ValueError(f"Invalid {name} nesting") from None
 
 
 def _plan(response):
-    return _json(response, _PLAN_BYTES, "Xet reconstruction plan")
+    return _json(response, _PLAN_BYTES, "Xet reconstruction plan", _PLAN_VALUES)
 
 
 class _RangeReader:

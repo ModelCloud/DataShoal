@@ -220,3 +220,47 @@ class XetControlResponseTests(unittest.TestCase):
         entries = [{"path": "w.bin", "xetHash": self.file_id, "pad": "p" * (2 << 20)}]
         with self.assertRaisesRegex(ValueError, "Oversized Hub paths-info response"):
             self.paths_info(json.dumps(entries).encode())
+class XetPlanValueTests(unittest.TestCase):
+    @staticmethod
+    def items(unit, count):
+        return b"[" + b",".join([unit] * count) + b"]"
+
+    def parse(self, body):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            return xet._plan(io.BytesIO(body))
+        finally:
+            self.peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+
+    def test_plan_value_count_is_charged_before_parsing(self):
+        # Well under the 16 MiB byte limit, but each "{}" becomes a 64-byte dict.
+        body = self.items(b"{}", 1 << 20)
+        self.assertLess(len(body), xet._PLAN_BYTES // 4)
+        with self.assertRaisesRegex(ValueError, "Oversized Xet reconstruction plan"):
+            self.parse(body)
+        self.assertLess(self.peak, 4 << 20)
+
+    def test_plan_values_at_limit_are_parsed(self):
+        # One opening bracket and (count - 1) commas stay below the value limit.
+        count = (1 << 18) - 1
+        self.assertEqual(self.parse(self.items(b"0", count)), [0] * count)
+        with self.assertRaisesRegex(ValueError, "Oversized Xet reconstruction plan"):
+            self.parse(self.items(b"0", count + 1))
+
+    def test_legitimate_dense_plan_is_parsed(self):
+        # One term and one signed fetch entry per minimum-size chunk of an 8 MiB window.
+        url = "https://transfer.invalid/xorbs/default/" + "c" * 64 + "?X-Amz-Signature=" + "d" * 512
+        plan = {"offset_into_first_range": 0, "terms": [], "xorbs": {}}
+        for i in range(1024):
+            key = f"{i:064x}"
+            plan["terms"].append({"hash": key, "unpacked_length": 8192, "range": {"start": 0, "end": 1}})
+            plan["xorbs"][key] = [{"url": url, "url_range": {"start": 0, "end": 8199}, "ranges": [
+                {"chunks": {"start": 0, "end": 1}, "bytes": {"start": 0, "end": 8199}}]}]
+        self.assertEqual(self.parse(json.dumps(plan).encode()), plan)
+
+    def test_deep_plan_nesting_raises_value_error(self):
+        depth = 200000
+        with self.assertRaisesRegex(ValueError, "Invalid Xet reconstruction plan nesting"):
+            self.parse(b"[" * depth + b"]" * depth)
