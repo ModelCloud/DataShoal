@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from io import StringIO
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from datashoal import hf_compat, load
 from test_hub import COMMIT, Response
@@ -111,6 +111,31 @@ class ShardTests(unittest.TestCase):
                 self.assertEqual(next(rows), {"id": 2})
                 with self.assertRaisesRegex(ValueError, r"rows\.json:5: Expecting value"):
                     next(rows)
+
+    def test_json_short_reads_decode_split_utf8_and_line_endings(self):
+        from datashoal.dataset import _AvailableJSONText
+
+        wire = '{"text":"海"}\r\n{"text":"次"}\r'.encode("utf-8")
+        reader = Mock()
+        reader.read1.side_effect = [wire[i:i + 1] for i in range(len(wire))] + [b""]
+        text = _AvailableJSONText(reader, "utf-8")
+        self.assertEqual(list(text), ['{"text":"海"}\n', '{"text":"次"}\n'])
+
+    def test_json_pipe_releases_complete_row_before_the_writer_closes(self):
+        path = self.root / "rows.json"
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, ThreadPoolExecutor(1) as pool:
+            with patch("datashoal.dataset.mapped_file", return_value=nullcontext(reader)):
+                rows = iter(hf_compat.load_dataset("json", data_files=path, split="train", streaming=True))
+                with os.fdopen(write_fd, "wb") as writer:
+                    first = pool.submit(next, rows)
+                    writer.write('[{"text":"海"},'.encode("utf-8"))
+                    writer.flush()
+                    # The writer is still open and won't send the next row until
+                    # the first has been consumed.
+                    self.assertEqual(first.result(timeout=5), {"text": "海"})
+                    writer.write('{"text":"次"}]'.encode("utf-8"))
+                self.assertEqual(list(rows), [{"text": "次"}])
 
     def test_csv_rejects_unfinished_quotes_after_a_valid_multiline_record(self):
         path = self.root / "rows.csv"
