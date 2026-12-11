@@ -1301,6 +1301,79 @@ class ParquetTests(unittest.TestCase):
                 self.assertEqual(Parquet.load(self.path).collect(), expected)
                 self.assertEqual(Parquet.load(self.path).take(31), expected[:31])
 
+    @staticmethod
+    def _recut_pages(seed):
+        """Wrap parquet._pages so each leaf's pages split at uneven points, including inside rows."""
+        rng = random.Random(seed)
+        decode = parquet._pages
+
+        def pages(*args, **kwargs):
+            for reps, defs, values, maximum in decode(*args, **kwargs):
+                reps, defs, values = bytes(reps), bytes(defs), tuple(values)
+                level = value = 0
+                while level < len(reps):
+                    stop = min(len(reps), level + rng.choice((1, 2, 3, 997, 4099)))
+                    count = defs.count(maximum, level, stop)
+                    yield reps[level:stop], defs[level:stop], values[value : value + count], maximum
+                    level, value = stop, value + count
+
+        return patch.object(parquet, "_pages", pages)
+
+    def test_nested_multi_page_groups_use_the_native_assembler(self):
+        # PyArrow caps pages at 1 MiB and 20,000 rows, and V1 pages can split a repeated row.
+        # A large group of list columns must not fall back to per-row Python assembly.
+        rng = random.Random(11)
+        rows = [
+            {
+                "id": i,
+                "tags": None if i % 11 == 0 else [None if j % 4 == 1 else j for j in range(i % 5)],
+                "messages": [
+                    {"role": "user" if j % 2 else None, "content": None if i % 13 == j else f"m{i}"}
+                    for j in range(rng.randrange(4))
+                ],
+            }
+            for i in range(70_000)
+        ]
+        schema = {"id": "int64", "tags": ["int32"], "messages": [{"role": "string", "content": "string"}]}
+        Parquet.save(self.path, rows, schema=schema, row_group_size=len(rows))
+        size = len(rows)
+        projection = ["messages", "id"]
+        projected = [{name: row[name] for name in projection} for row in rows]
+        with self._recut_pages(3), patch.object(
+            parquet, "_insert", side_effect=AssertionError("per-row event assembly")
+        ):
+            data = Parquet.load(self.path)
+            self.assertEqual(data.collect(), rows)
+            self.assertEqual(list(data), rows)
+            self.assertEqual(list(data.batches(4099)), [rows[i : i + 4099] for i in range(0, size, 4099)])
+            for count in (1, 2, 1023, 1024, 1025, 8193, size, size + 1):
+                self.assertEqual(data.take(count), rows[:count])
+            self.assertEqual(Parquet.load(self.path, columns=projection).collect(), projected)
+            self.assertEqual(
+                Parquet.load(self.path, columns=["tags"]).take(5000),
+                [{"tags": row["tags"]} for row in rows[:5000]],
+            )
+
+    def test_nested_multi_page_groups_reject_inconsistent_row_counts(self):
+        # A list chunk holding more or fewer rows than its group, or siblings that disagree.
+        for schema, columns, count in (
+            ({"a": ["int32"]}, [([0, 1, 0, 0], [3, 3, 1, 3], [1, 2, 3])], 2),
+            ({"a": ["int32"]}, [([0, 1, 1], [3, 3, 3], [1, 2, 3])], 2),
+            (
+                {"a": [{"x": "int32", "y": "int32"}]},
+                [([0, 1, 0], [4, 4, 4], [1, 2, 3]), ([0, 1, 0, 0], [4, 4, 1, 4], [4, 5, 6])],
+                2,
+            ),
+        ):
+            with patch.object(parquet, "_shred", lambda *args: iter(columns)):
+                Parquet.save(self.path, [{}] * count, schema=schema)
+            for label, context in backends():
+                with self.subTest(columns=columns, backend=label), context, self._recut_pages(5):
+                    with self.assertRaisesRegex(ValueError, "Parquet"):
+                        Parquet.load(self.path).collect()
+                    with self.assertRaisesRegex(ValueError, "Parquet"):
+                        list(Parquet.load(self.path))
+
     def test_flat_column_value_count_must_match_its_row_group(self):
         # A flat chunk declaring more values than its row group has no row to hold them.
         column = ([0, 0, 0], [1, 1, 1], [7, 7, 7])

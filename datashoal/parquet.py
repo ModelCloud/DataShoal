@@ -30,6 +30,7 @@ _MAX_SCHEMA_DEPTH = 32
 _MAX_FOOTER_BYTES = 64 << 20
 _MAX_PAGE_BYTES = 256 << 20
 _STREAM_ROW_CHUNK = 1024
+_NESTED_WINDOW_ROWS = 8192
 
 
 @dataclass
@@ -463,6 +464,75 @@ def _flat_batches(selected, paths, columns, count, batch_size, row_limit):
                 raise ValueError("Long Parquet column")
 
 
+class _RowWindows:
+    """Cut one leaf's decoded pages at row starts so every leaf yields the same rows."""
+
+    def __init__(self, pages, nested):
+        self.pages = pages
+        self.nested = nested
+        self.reps = self.defs = b""
+        self.values = ()
+        self.level = self.value = self.maximum = 0
+
+    def _advance(self):
+        page = next(self.pages, None)
+        if page is None:
+            return False
+        reps, defs, values, self.maximum = page
+        self.reps, self.defs = bytes(reps), bytes(defs)
+        self.values = values if type(values) is tuple else tuple(values)
+        self.level = self.value = 0
+        return True
+
+    def take(self, rows):
+        """Return the levels and values of the next ``rows`` rows, or of fewer at the end."""
+        reps, defs, values = [], [], []
+        started = 0
+        while self.level < len(self.reps) or self._advance():
+            start = self.level
+            if self.nested:
+                # A row starts at repetition level zero and runs until the next start,
+                # which can lie on a later page.
+                stop, complete = start, False
+                while (found := self.reps.find(0, stop)) >= 0:
+                    if started == rows:
+                        stop, complete = found, True
+                        break
+                    started += 1
+                    stop = found + 1
+                else:
+                    stop = len(self.reps)
+            else:
+                stop = start + min(rows - started, len(self.reps) - start)
+                started += stop - start
+                complete = started == rows
+            present = self.defs.count(self.maximum, start, stop)
+            reps.append(self.reps[start:stop])
+            defs.append(self.defs[start:stop])
+            values.append(self.values[self.value : self.value + present])
+            self.level, self.value = stop, self.value + present
+            if complete:
+                break
+        if len(reps) == 1:
+            return reps[0], defs[0], values[0], self.maximum
+        return b"".join(reps), b"".join(defs), tuple(chain.from_iterable(values)), self.maximum
+
+    def exhausted(self):
+        return self.level == len(self.reps) and not self._advance()
+
+
+def _window_batches(selected, paths, columns, count, batch_size, row_limit):
+    """Assemble simple columns whose pages split rows, a bounded window of rows at a time."""
+    leaves = [_RowWindows(column, len(path) > 1) for path, column in zip(paths, columns)]
+    stop = count if row_limit is None else row_limit
+    window = batch_size or _NESTED_WINDOW_ROWS
+    for start in range(0, stop, window):
+        size = min(window, stop - start)
+        yield from _assemble(selected, paths, [leaf.take(size) for leaf in leaves], size, batch_size, None)
+    if row_limit is None and not all(leaf.exhausted() for leaf in leaves):
+        raise ValueError("Long Parquet column")
+
+
 def _shared_shape(events, depth, repeats):
     """Project one row of leaf events onto the groups and lists shared with a sibling leaf."""
     return [(rep, level if level < depth else depth) for rep, level, _ in events if rep <= repeats]
@@ -608,7 +678,6 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
     paths = []
     columns = []
     totals = []
-    decoded_bytes = 0
     selected_names = set(selected)
     for leaf, chunk in zip(leaves, group[1], strict=True):
         if leaf[0].name not in selected_names:
@@ -622,7 +691,6 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
         paths.append(leaf)
         columns.append(_pages(file, meta, leaf, footer, padded_plain=padded_plain))
         totals.append(meta[5])
-        decoded_bytes += meta[6]
     if columns and all(len(leaf) == 1 and leaf[0].repetition != 2 for leaf in paths) and all(
         map(_simple_path, paths)
     ):
@@ -638,29 +706,11 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
             if any(next(column, None) is not None for column in columns):
                 raise ValueError("Unexpected extra Parquet data page")
             return
-        if decoded_bytes <= 4 << 20 and sum(totals) <= 1 << 16:
-            # Page boundaries can differ between leaves or split a repeated row.
-            # Assemble by logical row group only when the decoded levels are bounded.
-            for i, (page, column) in enumerate(zip(first, columns)):
-                if len(page[0]) == totals[i]:
-                    if next(column, None) is not None:
-                        raise ValueError("Unexpected extra Parquet data page")
-                    continue
-                reps, defs, values, maximum = page
-                rep_parts, def_parts, value_parts = [bytes(reps)], [bytes(defs)], [tuple(values)]
-                for reps, defs, values, _ in column:
-                    rep_parts.append(bytes(reps))
-                    def_parts.append(bytes(defs))
-                    value_parts.append(tuple(values))
-                first[i] = (
-                    b"".join(rep_parts),
-                    b"".join(def_parts),
-                    tuple(chain.from_iterable(value_parts)),
-                    maximum,
-                )
-            yield from _assemble(selected, paths, first, group[3], batch_size, row_limit)
-            return
+        # Page boundaries can differ between leaves or split a repeated row.
+        # Re-cut every leaf at the same row starts and assemble each window natively.
         columns = [chain((page,), column) for page, column in zip(first, columns)]
+        yield from _window_batches(selected, paths, columns, group[3], batch_size, row_limit)
+        return
     streams = []
     previous = None
     for leaf, column in zip(paths, columns):
