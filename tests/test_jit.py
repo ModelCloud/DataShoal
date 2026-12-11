@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import datashoal
 
@@ -317,6 +318,72 @@ with patch("datashoal._jit.tempfile.TemporaryDirectory", side_effect=build_direc
             timestamp = library.stat().st_mtime_ns
             self.assertEqual(self.run_process(script, cache, stdout_only=True).strip(), str(library))
             self.assertEqual(library.stat().st_mtime_ns, timestamp)
+
+    @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
+    def test_cache_ancestor_another_user_can_modify_is_rejected(self):
+        # Another user who can rename entries in an ancestor can swap the
+        # checked cache tree for their own between the checks and the load.
+        loads = "from datashoal._jit import native; print(native().__file__)"
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Path(directory) / "shared"
+            shared.mkdir()
+            shared.chmod(0o777)
+            output = self.run_process(EXPECT_ERROR, shared / "nested" / "jit")
+            self.assertEqual(output.count("Unsafe JIT cache ancestor " + str(shared) + ":"), 2, output)
+            self.assertFalse(any(path.name.startswith("_native") for path in shared.rglob("*")))
+            # Sticky directories such as /tmp keep other users from renaming our entries.
+            shared.chmod(0o1777)
+            library = Path(self.run_process(loads, shared / "nested" / "jit", stdout_only=True).strip())
+            self.assertTrue(library.is_relative_to(shared))
+            if os.getuid() == 0:
+                owned = Path(directory) / "owned"
+                owned.mkdir(mode=0o755)
+                os.chown(owned, 65534, 65534)
+                output = self.run_process(EXPECT_ERROR, owned / "jit")
+                self.assertIn("Unsafe JIT cache ancestor " + str(owned) + ":", output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
+    def test_group_write_is_trusted_only_for_a_user_private_group(self):
+        # umask 002 with user-private groups leaves the user's own cache parents
+        # group-writable; only a group no other account belongs to is trusted.
+        import grp
+        import pwd
+        from types import SimpleNamespace
+
+        from datashoal import _jit
+
+        me = SimpleNamespace(pw_name="me", pw_uid=1000, pw_gid=1000)
+        other = SimpleNamespace(pw_name="other", pw_uid=1001, pw_gid=1001)
+
+        def check(group, accounts):
+            with patch.object(grp, "getgrgid", return_value=group), \
+                    patch.object(pwd, "getpwuid", return_value=me), \
+                    patch.object(pwd, "getpwall", return_value=accounts):
+                return _jit._private_group(1000, 1000)
+
+        private = SimpleNamespace(gr_name="me", gr_mem=[])
+        self.assertTrue(check(private, [me, other]))
+        self.assertTrue(check(SimpleNamespace(gr_name="me", gr_mem=["me"]), [me, other]))
+        self.assertFalse(check(SimpleNamespace(gr_name="me", gr_mem=["other"]), [me, other]))
+        self.assertFalse(check(SimpleNamespace(gr_name="staff", gr_mem=[]), [me, other]))
+        self.assertFalse(check(private, [me, SimpleNamespace(pw_name="x", pw_uid=1002, pw_gid=1000)]))
+        with patch.object(grp, "getgrgid", side_effect=KeyError(1000)):
+            self.assertFalse(_jit._private_group(1000, 1000))
+
+    @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
+    def test_cache_root_parents_are_created_private_and_resolved(self):
+        script = "import os; os.umask(0o002); from datashoal._jit import native; print(native().__file__)"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "made" / "nested" / "jit"
+            library = Path(self.run_process(script, cache, stdout_only=True).strip())
+            self.assertTrue(library.is_relative_to(cache))
+            for path in (root / "made", root / "made" / "nested", cache):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700, path)
+            # Later steps use the resolved path, so a symlinked ancestor cannot be swapped afterwards.
+            (root / "link").symlink_to(root / "made")
+            library = Path(self.run_process(script, root / "link" / "nested" / "jit", stdout_only=True).strip())
+            self.assertTrue(library.is_relative_to(cache))
 
     @unittest.skipIf(os.name == "nt", "POSIX cache ownership and permissions")
     def test_cache_entry_type_and_permissions(self):

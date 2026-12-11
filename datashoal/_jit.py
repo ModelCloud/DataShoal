@@ -57,6 +57,56 @@ def _check_cache_entry(path, expected):
             raise PermissionError(f"Unsafe JIT cache entry: {path}")
 
 
+def _private_group(gid, uid):
+    """Return whether ``gid`` is a user-private group that only ``uid`` belongs to.
+
+    With user-private groups and umask 002 (the default on many Linux distributions),
+    the user's own directories are group-writable, but no other account can use
+    that permission. Any other account in the group, as a listed member or by
+    primary group, makes group write unsafe.
+    """
+    try:
+        import grp
+        import pwd
+
+        group = grp.getgrgid(gid)
+        user = pwd.getpwuid(uid)
+        return (
+            group.gr_name == user.pw_name
+            and set(group.gr_mem) <= {user.pw_name}
+            and not any(other.pw_gid == gid and other.pw_uid != uid for other in pwd.getpwall())
+        )
+    except (ImportError, KeyError, OSError):
+        return False
+
+
+def _check_cache_ancestors(path):
+    # Every later step reaches the cache by path, so a user who can rename or
+    # replace an entry in any ancestor could swap in their own tree after the
+    # entry checks and have this process load their library. Only directories
+    # that just the current user or root can modify, or sticky directories
+    # such as /tmp where others cannot rename our entries, are trusted.
+    if os.name != "nt":
+        uid = os.getuid()
+        for parent in path.parents:
+            entry = parent.lstat()
+            writable = entry.st_mode & 0o002 or (entry.st_mode & 0o020 and not _private_group(entry.st_gid, uid))
+            unsafe = entry.st_uid not in (0, uid) or (writable and not entry.st_mode & stat.S_ISVTX)
+            if unsafe or not stat.S_ISDIR(entry.st_mode):
+                raise PermissionError(
+                    f"Unsafe JIT cache ancestor {parent}: another user can replace entries in it; "
+                    "use a DATASHOAL_JIT_CACHE whose parent directories only you or root can write"
+                )
+
+
+def _make_cache_root(path):
+    # Path.mkdir(parents=True) creates missing parents with the umask's mode,
+    # which may be group-writable; create each missing level private instead.
+    for entry in (*reversed(path.parents), path):
+        if not entry.is_dir():
+            entry.mkdir(mode=0o700, exist_ok=True)
+
+
 def _compiler_identity(path):
     info = Path(path).stat()
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -121,8 +171,15 @@ def _compile_or_load():
     )
     # Keep the configured entry itself visible to the symlink and permission checks.
     root = Path(os.environ.get("DATASHOAL_JIT_CACHE") or default / "datashoal" / "jit").absolute()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _make_cache_root(root)
     _check_cache_entry(root, stat.S_ISDIR)
+    # Resolve symlinked ancestors once so later path walks cannot be redirected
+    # through them. Recheck the resolved entry, since an ancestor may have been
+    # swapped before resolution, then require that no other user can modify an
+    # ancestor of it. The resolved path contains no symlinks.
+    root = Path(os.path.realpath(root))
+    _check_cache_entry(root, stat.S_ISDIR)
+    _check_cache_ancestors(root)
     directory = root / digest.hexdigest()
     directory.mkdir(mode=0o700, exist_ok=True)
     _check_cache_entry(directory, stat.S_ISDIR)
