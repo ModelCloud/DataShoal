@@ -521,6 +521,18 @@ def _metadata(file, columns):
         raise ValueError("Invalid Parquet row group counts")
     if sum(g[3] for g in groups) != metadata[3]:
         raise ValueError("Parquet row count mismatch")
+    # Each local column chunk owns its pages. Shared or overlapping extents
+    # would let footer entries of a few bytes each decode one page repeatedly.
+    extents = sorted(
+        (meta.get(11, meta[9]), meta[7])
+        for meta in (chunk[3] for group in groups for chunk in group[1] if not chunk.get(1))
+        if meta[7]
+    )
+    previous = 4
+    for start, size in extents:
+        if size < 0 or start < previous or size > footer - start:
+            raise ValueError("Invalid Parquet column chunk extents")
+        previous = start + size
     writer = metadata.get(6)
     padded_plain = isinstance(writer, bytes) and writer.startswith(b"fastparquet-python version ")
     return root, selected, leaves, groups, footer, padded_plain
