@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from io import StringIO
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
@@ -36,6 +37,36 @@ class ShardTests(unittest.TestCase):
             path.write_bytes(gzip.compress(bad.encode()))
             with self.assertRaises(ValueError, msg=bad):
                 list(load(path, type="dataset"))
+
+    def test_json_array_stops_reading_at_definite_syntax_error(self):
+        path = self.root / "rows.json"
+        for bad_row, message in (
+            ("{!", "Expecting property name"),
+            ('{"x"!}', "Expecting ':' delimiter"),
+            ('{"x":truX}', "Expecting value"),
+            ('{"x":1eX}', "Expecting ',' delimiter"),
+            (r'{"x":"\u00G0"}', r"Invalid \uXXXX escape"),
+        ):
+            with self.subTest(bad_row=bad_row):
+                source = StringIO("[" + bad_row + ",{}" * 65536 + "]")
+                with patch("datashoal.dataset._mapped_text", return_value=nullcontext(source)):
+                    with self.assertRaises(ValueError) as failure:
+                        load([path], type="dataset").take(1)
+                self.assertIn(message, str(failure.exception))
+                self.assertLessEqual(source.tell(), 1 + 65536)
+
+    def test_json_array_resumes_valid_tokens_split_across_chunks(self):
+        path = self.root / "rows.json"
+        for token in ('true', 'false', 'null', 'Infinity', '-Infinity', 'NaN',
+                      '-1.25e+03', r'"\uD834\uDD1E\t\\\""'):
+            for boundary in range(len(token) + 1):
+                with self.subTest(token=token, boundary=boundary):
+                    prefix, field = '{"padding":"', '","value":'
+                    padding = "x" * (65536 - len(prefix) - len(field) - boundary)
+                    row = prefix + padding + field + token + "}"
+                    path.write_text("[" + row + ',{"id":2}]', encoding="utf-8")
+                    records = load(path, type="dataset").collect()
+                    self.assertEqual(json.dumps(records), json.dumps([json.loads(row), {"id": 2}]))
 
     def test_object_per_line_json_reads_nonseekable_stream(self):
         path = self.root / "rows.json"

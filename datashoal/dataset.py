@@ -8,6 +8,7 @@ import random
 from collections.abc import Callable, Iterable, Iterator
 from itertools import chain, islice
 from pathlib import Path
+from string import hexdigits
 from threading import RLock
 from typing import Any
 from contextlib import closing, contextmanager
@@ -92,6 +93,27 @@ class Dataset:
         return _Cursor(groups())
 
 
+def _incomplete_json(error):
+    """Check whether appending text could resolve this decoder error."""
+    text, pos, message = error.doc, error.pos, error.msg
+    remaining = len(text) - pos
+    if remaining == 0 or message == "Unterminated string starting at":
+        return True
+    # The decoder reports these errors at the start of a partial token,
+    # rather than at the end of the buffer.
+    if message == "Expecting value" and remaining < len("-Infinity"):
+        fragment = text[pos:]
+        return any(token.startswith(fragment) for token in ("null", "true", "false", "NaN", "Infinity", "-Infinity"))
+    if message == "Expecting ',' delimiter" and remaining <= 2:
+        # A number can appear complete until its fraction or exponent has digits.
+        return text[pos:] in {".", "e", "E", "e+", "e-", "E+", "E-"}
+    if message == r"Invalid \uXXXX escape" and remaining <= 5:
+        # The offset points to the 'u'. Older decoders also need one character
+        # of lookahead after the four digits.
+        return all(char in hexdigits for char in text[pos + 1:])
+    return False
+
+
 def _array_rows(stream, path):
     """Read a top-level JSON array one object at a time, after the opening bracket."""
     decoder = json.JSONDecoder()
@@ -119,6 +141,8 @@ def _array_rows(stream, path):
                     row, pos = decoder.raw_decode(buf, pos)
                     break
                 except json.JSONDecodeError as exc:
+                    if not _incomplete_json(exc):
+                        raise ValueError(f"{path}: {exc.msg}") from exc
                     # A row may span chunks. Grow geometrically for long records.
                     tail = buf[pos:]
                     more = stream.read(max(65536, len(tail)))
