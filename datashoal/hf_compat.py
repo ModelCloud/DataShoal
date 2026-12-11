@@ -228,6 +228,8 @@ _SPLIT = r"([^\[\]]+)(?:\[(-?\d+)?(%)?:(-?\d+)?(%)?\])?"
 
 def _split_slice(split):
     """Parse an HF ``name[from:to]`` split. Either bound may be absolute or a percentage."""
+    if "+" in split:
+        raise ValueError(f"Split concatenation with '+' is not supported: {split!r}")
     match = pcre.fullmatch(_SPLIT, split)
     if match is None:
         raise ValueError(f"Unrecognized split format: {split!r}")
@@ -310,7 +312,7 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
     if local_directory and data_files is None:
         if selected is None:
             raise ValueError("Specify a split for a local dataset directory")
-        data_files = _directory_files(root, name, selected, set().union(*formats.values()))
+        data_files = {selected: _directory_files(root, name, selected, set().union(*formats.values()))}
     single_file = data_files is None and (root.is_file() or root.is_fifo())
     if single_file:
         data_files = root
@@ -327,7 +329,10 @@ def load_dataset(path, name=None, *, split=None, streaming=False, data_files=Non
         remote = not (root.exists() or format_suffixes or isinstance(path, Path))
         if format_suffixes and name is not None:
             raise ValueError("A local file format takes no configuration name")
-        files = data_files if isinstance(data_files, Mapping) else {selected or "train": data_files}
+        # Like HF datasets, unnamed data_files form the train split.
+        files = data_files if isinstance(data_files, Mapping) else {"train": data_files}
+        if selected is not None and selected not in files:
+            raise ValueError(f"Unknown split {selected!r}. Should be one of {list(files)}.")
         keys = [selected] if selected is not None else list(files)
         commit = hub._resolve_commit(path, revision, offline, token) if remote else None
 

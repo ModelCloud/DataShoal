@@ -498,6 +498,37 @@ class ShardTests(unittest.TestCase):
             with self.subTest(split=split), self.assertRaises(ValueError):
                 hf_compat.load_dataset("json", data_files=path, split=split)
 
+    def test_split_names_must_exist_and_concatenation_is_rejected(self):
+        path = self.root / "rows.jsonl"
+        path.write_text("".join(f'{{"id": {i}}}\n' for i in range(4)))
+        named = {"train": path, "test": path}
+        # Like HF datasets, unnamed data_files and a single file path form the
+        # "train" split; a split the files do not provide raises instead of
+        # silently returning the train rows.
+        cases = [
+            ("json", path, "validation"),
+            ("json", path, "test[:2]"),
+            ("json", [path, path], "validation"),
+            ("json", named, "validation"),
+            (path, None, "validation"),
+        ]
+        for source, data_files, split in cases:
+            for streaming in (False, True):
+                with self.subTest(source=source, data_files=data_files, split=split, streaming=streaming):
+                    with self.assertRaisesRegex(ValueError, "Unknown split"):
+                        hf_compat.load_dataset(source, data_files=data_files, split=split, streaming=streaming)
+        # "+" concatenation is not supported; it must not be read as a split name.
+        for data_files in (path, named):
+            for split in ("train+test", "train + test", "train[:2]+train[-1:]"):
+                for streaming in (False, True):
+                    with self.subTest(data_files=data_files, split=split, streaming=streaming):
+                        with self.assertRaisesRegex(ValueError, "concatenation"):
+                            hf_compat.load_dataset("json", data_files=data_files, split=split, streaming=streaming)
+        self.assertEqual([row["id"] for row in hf_compat.load_dataset(path, split="train[1:3]")], [1, 2])
+        self.assertEqual(
+            [row["id"] for row in hf_compat.load_dataset("json", data_files=named, split="test[-1:]")], [3],
+        )
+
     def test_streaming_absolute_split_slice_stops_early(self):
         path = self.root / "rows.jsonl"
         path.write_bytes(b'{"id": 0}\n{"id": 1}\n{"id": 2}\nBAD\n')
