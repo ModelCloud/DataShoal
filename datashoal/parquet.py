@@ -2,6 +2,7 @@
 
 """Parquet row streams and atomic writers for calibration records."""
 
+import gzip
 import io
 import os
 import sys
@@ -112,25 +113,36 @@ def _plain(data, count, node):
     raise ValueError(f"Invalid or unsupported Parquet PLAIN type {kind}")
 
 
+def _decode_frames(data, size, decoder, open_tail, label):
+    decoded = decoder.decompress(data, size + 1)
+    if not decoder.eof or len(decoded) > size:
+        raise ValueError(f"Invalid {label} page")
+    tail = decoder.unused_data
+    if tail:
+        # Stream any remaining frames under the same aggregate page limit.
+        try:
+            with open_tail(io.BytesIO(tail)) as remaining:
+                decoded += remaining.read(size - len(decoded) + 1)
+        except (EOFError, OSError) as exc:
+            raise ValueError(f"Invalid {label} page") from exc
+    return decoded
+
+
 def _decompress(data, compression, size):
     if not 0 <= size <= 256 << 20:
         raise ValueError("Invalid Parquet page size")
     if compression == 1:
         return codec.snappy(data, size)
     if compression == 2:
-        decoder = zlib.decompressobj(31)
-        data = decoder.decompress(data, size + 1)
-        if not decoder.eof or decoder.unused_data:
-            raise ValueError("Invalid gzip page")
+        data = _decode_frames(
+            data, size, zlib.decompressobj(31), lambda source: gzip.GzipFile(fileobj=source), "gzip"
+        )
     elif compression == 6:
         try:
             from compression import zstd
         except ImportError as exc:
             raise ValueError("Zstandard Parquet requires CPython 3.14+ with compression.zstd") from exc
-        decoder = zstd.ZstdDecompressor()
-        data = decoder.decompress(data, size + 1)
-        if not decoder.eof or decoder.unused_data:
-            raise ValueError("Invalid Zstandard page")
+        data = _decode_frames(data, size, zstd.ZstdDecompressor(), zstd.ZstdFile, "Zstandard")
     elif compression != 0:
         raise ValueError(f"Unsupported Parquet compression {compression}")
     if len(data) != size:
@@ -757,7 +769,6 @@ def _shred(node, values, reps, defs, depth):
 
 def _write_column(file, column, path, compression):
     from ._compact import BINARY, I32, I64, LIST, STRUCT
-    import gzip
 
     reps, defs, present = column
     data = bytearray()
