@@ -160,9 +160,12 @@ def check_case(rng, root, native, pool):
         compression=rng.choice(["none", "gzip"]),
         row_group_size=rng.randrange(1, 8),
     )
+    count = rng.randrange(len(rows) + 2)
     assert Parquet.load(path).collect() == rows
+    assert Parquet.load(path).take(count) == rows[:count]
     with patch.object(_jit, "_module", None):
         assert list(Parquet.load(path)) == rows
+        assert Parquet.load(path).take(count) == rows[:count]
 
     # Mix structs and lists up to the physical schema depth boundary.
     spec, value = "int32", rng.randrange(-100, 100)

@@ -6,12 +6,13 @@ import tempfile
 from threading import Barrier
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from struct import pack
 from unittest.mock import patch
 
 from datashoal import ArrowIPC, Parquet, hf_compat, load
-from datashoal import _compact, _jit
+from datashoal import _compact, _jit, parquet
 from datashoal.arrow import _array, _arrow_values
 from datashoal._mapped import MappedReader
 
@@ -305,6 +306,39 @@ class ParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
                 Parquet.save(self.path, rows, schema=schema)
         self.assertEqual(self.path.read_bytes(), original)
+
+    def test_take_only_assembles_requested_rows(self):
+        if _jit.native() is None:
+            self.skipTest("native accelerator unavailable")
+        rows = [{"id": n, "ids": [n, None]} for n in range(4_096)]
+        Parquet.save(self.path, rows, schema={"id": "int64", "ids": ["int64"]}, row_group_size=len(rows))
+        data = Parquet.load(self.path)
+        with patch.object(parquet.codec, "records", wraps=parquet.codec.records) as records:
+            self.assertEqual(data.take(1), rows[:1])
+        self.assertEqual([call.args[2:] for call in records.call_args_list], [(0, 1)])
+        self.assertEqual(list(data), rows)
+        self.assertEqual(list(data.batches(512)), [rows[i : i + 512] for i in range(0, len(rows), 512)])
+
+    def test_prefix_does_not_schedule_later_row_groups(self):
+        rows = [{"id": n, "blob": b"x" * (512 << 10)} for n in range(12)]
+        Parquet.save(self.path, rows, schema={"id": "int64", "blob": "binary"}, row_group_size=1)
+        data = Parquet.load(self.path, columns=["id"])
+        with patch.object(parquet, "_reader_pool", side_effect=AssertionError("unexpected prefetch")):
+            self.assertEqual(data.take(1), [{"id": 0}])
+            self.assertEqual(data.take(2), [{"id": 0}, {"id": 1}])
+            with closing(data.batches(1)) as batches:
+                self.assertEqual(next(batches), [{"id": 0}])
+
+        submit = ThreadPoolExecutor.submit
+        scheduled = []
+
+        def record_submission(pool, fn, group):
+            scheduled.append(group)
+            return submit(pool, fn, group)
+
+        with patch.object(ThreadPoolExecutor, "submit", record_submission):
+            self.assertEqual(data.take(10), [{"id": n} for n in range(10)])
+        self.assertLessEqual(len(scheduled), 9)
 
     def test_crc(self):
         data = bytearray(base64.b64decode(PARQUET))
