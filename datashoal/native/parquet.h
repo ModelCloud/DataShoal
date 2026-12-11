@@ -587,6 +587,9 @@ static PyObject *pq_list_column(PyObject *self, PyObject *args) {
         if (!PyTuple_CheckExact(d) || PyTuple_GET_SIZE(d) != n || !PyTuple_CheckExact(v))
             goto invalid;
     }
+    // A repetition continues a list only when the previous entry put an
+    // element in it; an empty or null list has nothing to continue.
+    long previous = 0;
     for (Py_ssize_t i = 0; i < n; i++) {
         long rep = PyLong_AsLong(PyTuple_GET_ITEM(reps, i));
         long level = PyLong_AsLong(PyTuple_GET_ITEM(PyTuple_GET_ITEM(defs, 0), i));
@@ -598,8 +601,9 @@ static PyObject *pq_list_column(PyObject *self, PyObject *args) {
                 goto fail;
             if (PyList_Append(rows, items ? items : Py_None) < 0)
                 goto fail;
-        } else if (rep != 1 || !items || level <= list_level)
+        } else if (rep != 1 || !items || previous <= list_level || level <= list_level)
             goto invalid;
+        previous = level;
         if (group && level >= item_level && !(item = PyDict_New()))
             goto fail;
         for (Py_ssize_t j = 0; j < width; j++) {

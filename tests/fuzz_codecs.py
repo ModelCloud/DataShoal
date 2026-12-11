@@ -224,6 +224,32 @@ def check_case(rng, root, native, pool):
         with patch.object(_jit, "_module", None):
             assert Parquet.load(path).collect() == expected
 
+    # Random levels for x: [int64?] with an optional x. A repetition continues
+    # a list only when both it and the previous entry define an element.
+    from datashoal import parquet
+
+    reps = [0] + [rng.randrange(2) for _ in range(rng.randrange(12))]
+    defs = [rng.randrange(4) for _ in reps]
+    present = [rng.randrange(100) for level in defs if level == 3]
+    expected, items, previous = [], iter(present), 0
+    for rep, level in zip(reps, defs):
+        if rep and (previous < 2 or level < 2):
+            expected = None
+            break
+        previous = level
+        item = next(items) if level == 3 else None
+        if rep:
+            expected[-1]["x"].append(item)
+        else:
+            expected.append({"x": None if level == 0 else [] if level == 1 else [item]})
+    with patch.object(parquet, "_shred", lambda *args: iter([(reps, defs, present)])):
+        Parquet.save(path, [{}] * reps.count(0), schema={"x": ["int64"]})
+    want = (False, None) if expected is None else (True, expected)
+    for backend in (native, None):
+        with patch.object(_jit, "_module", backend):
+            assert outcome(lambda: Parquet.load(path).collect()) == want
+            assert outcome(lambda: list(Parquet.load(path))) == want
+
     # Alter a Parquet payload byte while preserving its index and page structure.
     from test_parquet import (
         ARROW,

@@ -325,10 +325,23 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         raise ValueError("Incomplete Parquet column")
 
 
-def _events_from_pages(pages):
+def _events_from_pages(pages, path):
+    # Definition level at which each repeated node holds at least one entry.
+    entered = []
+    level = 0
+    for node in path:
+        level += node.repetition != 0
+        if node.repetition == 2:
+            entered.append(level)
+    previous = 0
     for reps, defs, values, maximum in pages:
         values = iter(values)
         for rep, d in zip(reps, defs):
+            # A repetition continues the list that the previous entry put an
+            # element in; an empty or null list has nothing to continue.
+            if rep and (previous < entered[rep - 1] or d < entered[rep - 1]):
+                raise ValueError("Inconsistent Parquet repetition levels")
+            previous = d
             yield rep, d, next(values) if d == maximum else None
 
 
@@ -582,7 +595,7 @@ def _group_batches(file, group, root, selected, leaves, footer, padded_plain, *,
         columns = [chain((page,), column) for page, column in zip(first, columns)]
     streams = []
     for leaf, column in zip(paths, columns):
-        events = _events_from_pages(column)
+        events = _events_from_pages(column, leaf)
         flat = len(leaf) == 1 and leaf[0].repetition != 2
         streams.append((leaf, flat, (e[2] for e in events) if flat else _leaf_rows(events)))
     nested = [n for n in root.children if n.name in selected_names and n.children]
