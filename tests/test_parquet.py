@@ -214,6 +214,87 @@ PYARROW_EMPTY_CHUNK = (
     "HBUAGRUGGRgEZmxhZxUCFgAWABYAJgBJDAAAJgAcFQwZJQAGGRgEdGV4dBUCFgAWHBYeJgAmCCkcFQQVABUCAAAAFhwWACYA"
     "Fh4AKCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDI2LjAuMRksHAAAHAAAAKsAAABQQVIx"
 )
+# PyArrow 26 write_table(row_group_size=25, data_page_size=40, write_batch_size=3,
+# compression="snappy", use_dictionary=["text"], store_schema=False) of 40 rows with
+# nullable flat columns. Each column splits its row groups at different page
+# boundaries (id 6, text 3, flag 25, score 12 rows), and text pages hold dictionary indices.
+PYARROW_FLAT_MULTI_PAGE = (
+    "UEFSMRUAFVwVSCwVDBUAFQYVBhwYCAUAAAAAAAAAGAgAAAAAAAAAABYCKAgFAAAAAAAAABgIAAAAAAAAAAAREQAAAC4YAgAA"
+    "AAM3AA0BAAENCAEWAQE8BAAAAAAAAAAFAAAAAAAAABUAFVwVTCwVDBUAFQYVBhwYCAsAAAAAAAAAGAgGAAAAAAAAABYCKAgL"
+    "AAAAAAAAABgIBgAAAAAAAAAREQAAAC4cAgAAAAMvBgAJAQAHCQcEAAgNCDwJAAAAAAAAAAsAAAAAAAAAFQAVXBVMLBUMFQAV"
+    "BhUGHBgIEAAAAAAAAAAYCAwAAAAAAAAAFgIoCBAAAAAAAAAAGAgMAAAAAAAAABERAAAALhwCAAAAAx8MAAkBAA0JBwQADg0I"
+    "PA8AAAAAAAAAEAAAAAAAAAAVABVsFVQsFQwVABUGFQYcGAgXAAAAAAAAABgIEgAAAAAAAAAWACgIFwAAAAAAAAAYCBIAAAAA"
+    "AAAAEREAAAA2HAIAAAAMARIACQEAEwkHBAAUDQgAFQ0IPBYAAAAAAAAAFwAAAAAAAAAVABUMFRAsFQIVABUGFQYcNgIAAAAG"
+    "FAIAAAACABUEFTAVMEwVCBUAEgAAGBQCAAAAdzAFBjAyAgAAAHczAgAAAHcxFQAVEhUWLBUGFRAVBhUGHDYCKAJ3MhgCdzAR"
+    "EQAAAAkgAgAAAAMFAQMCFQAVFBUYLBUGFRAVBhUGHDYAKAJ3MxgCdzAREQAAAAokAgAAAAYBAgMyABUAFRQVGCwVBhUQFQYV"
+    "Bhw2AigCdzMYAncwEREAAAAKJAIAAAADBgIDAgAVABUUFRgsFQYVEBUGFQYcNgIoAncyGAJ3MRERAAAACiQCAAAAAwMCAwcA"
+    "FQAVFBUYLBUGFRAVBhUGHDYAKAJ3MhgCdzAREQAAAAokAgAAAAYBAgMcABUAFRQVGCwVBhUQFQYVBhw2AigCdzMYAncxEREA"
+    "AAAKJAIAAAADBQIDDgAVABUUFRgsFQYVEBUGFQYcNgAoAnczGAJ3MBERAAAACiQCAAAABgECAwkAFQAVFBUYLBUGFRAVBhUG"
+    "HDYCKAJ3MxgCdzIREQAAAAokAgAAAAMGAgMJABUAFRIVFiwVAhUQFQYVBhw2ACgCdzAYAncwEREAAAAJIAIAAAACAQICABUA"
+    "FRQVGCwVMhUAFQYVBhwYAQEYAQAWACgBARgBABERAAAACiQCAAAAMgFJkiQBFQAVbBVsLBUYFQAVBhUGHBgEAAAwQBgEAAAA"
+    "gBYAKAQAADBAGAQAAACAEREAAAA2GAIAAAAYAQAFAaSAPgAAAD8AAEA/AACAPwAAoD8AAMA/AADgPwAAAEAAABBAAAAgQAAA"
+    "MEAVABVsFXAsFRgVABUGFQYcGAQAALhAGAQAAEBAFgAoBAAAuEAYBAAAQEAREQAAADbUAgAAABgBAABAQAAAUEAAAGBAAABw"
+    "QAAAgEAAAIhAAACQQAAAmEAAAKBAAACoQAAAsEAAALhAFQAVFBUYLBUCFQAVBhUGHBgEAADAQBgEAADAQBYAKAQAAMBAGAQA"
+    "AMBAEREAAAAKJAIAAAACAQAAwEAVABVsFVQsFQwVABUGFQYcGAgeAAAAAAAAABgIGQAAAAAAAAAWACgIHgAAAAAAAAAYCBkA"
+    "AAAAAAAAEREAAAA2HAIAAAAMARkACQEAGgkHBAAbDQgAHA0IPB0AAAAAAAAAHgAAAAAAAAAVABVcFUwsFQwVABUGFQYcGAgk"
+    "AAAAAAAAABgIIAAAAAAAAAAWAigIJAAAAAAAAAAYCCAAAAAAAAAAEREAAAAuHAIAAAADPiAACQEAIQkHBAAiDQg8IwAAAAAA"
+    "AAAkAAAAAAAAABUAFSwVMCwVBhUAFQYVBhwYCCcAAAAAAAAAGAglAAAAAAAAABYCKAgnAAAAAAAAABgIJQAAAAAAAAAREQAA"
+    "ABZUAgAAAAMFJQAAAAAAAAAnAAAAAAAAABUEFTAVMEwVCBUAEgAAGBQCAAAAdzEFBjAzAgAAAHcwAgAAAHcyFQAVEhUWLBUG"
+    "FRAVBhUGHDYCKAJ3MxgCdzEREQAAAAkgAgAAAAMFAQMCFQAVFBUYLBUGFRAVBhUGHDYAKAJ3MhgCdzAREQAAAAokAgAAAAYB"
+    "AgMyABUAFRQVGCwVBhUQFQYVBhw2AigCdzEYAncwEREAAAAKJAIAAAADBgIDAgAVABUUFRgsFQYVEBUGFQYcNgIoAnczGAJ3"
+    "MhERAAAACiQCAAAAAwMCAwcAFQAVFBUYLBUGFRAVBhUGHDYAKAJ3MxgCdzEREQAAAAokAgAAAAYBAgMcABUAFRAVFCwVHhUA"
+    "FQYVBhwYAQEYAQAWACgBARgBABERAAAACBwCAAAAHgEkSRUAFWwVcCwVGBUAFQYVBhwYBAAAEEEYBAAAyEAWACgEAAAQQRgE"
+    "AADIQBERAAAANtQCAAAAGAEAAMhAAADQQAAA2EAAAOBAAADoQAAA8EAAAPhAAAAAQQAABEEAAAhBAAAMQQAAEEEVABUkFSgs"
+    "FQYVABUGFQYcGAQAABxBGAQAABRBFgAoBAAAHEEYBAAAFEEREQAAABJEAgAAAAYBAAAUQQAAGEEAABxBFQQZXDUAGAZzY2hl"
+    "bWEVCAAVBCUCGAJpZAAVDCUCGAR0ZXh0JQBMHAAAABUAJQIYBGZsYWcAFQglAhgFc2NvcmUAFlAZLBlMJgAcFQQZJQYAGRgC"
+    "aWQVAhYyFq4HFuYGJgg8GAgXAAAAAAAAABgIAAAAAAAAAAAWCCgIFwAAAAAAAAAYCAAAAAAAAAAAEREAGRwVABUAFQoAPCkG"
+    "GSYIKgAAACYAHBUMGTUABhAZGAR0ZXh0FQIWMhaqBhbOBia6BybuBhw2CigCdzMYAncwEREAGSwVBBUAFQIAFQAVEBUSADwW"
+    "UBkGGSYKKAAAACYAHBUAGSUGABkYBGZsYWcVAhYyFloWXia8DTwYAQEYAQAWACgBARgBABERABkcFQAVABUCADwpBhkmADIA"
+    "AAAmABwVCBklBgAZGAVzY29yZRUCFjIWhgQWjgQmmg48GAQAAMBAGAQAAACAFgAoBAAAwEAYBAAAAIAREQAZHBUAFQAVBgA8"
+    "KQYZJgAyAAAAFrgSFjImCBagEgAZTCYAHBUEGSUGABkYAmlkFQIWHhbuBBbKBCaoEjwYCCcAAAAAAAAAGAgZAAAAAAAAABYE"
+    "KAgnAAAAAAAAABgIGQAAAAAAAAAREQAZHBUAFQAVBgA8KQYZJgQaAAAAJgAcFQwZNQAGEBkYBHRleHQVAhYeFuQDFvgDJr4X"
+    "JvIWHDYGKAJ3MxgCdzAREQAZLBUEFQAVAgAVABUQFQoAPBYwGQYZJgYYAAAAJgAcFQAZJQYAGRgEZmxhZxUCFh4WVhZaJuoa"
+    "PBgBARgBABYAKAEBGAEAEREAGRwVABUAFQIAPCkGGSYAHgAAACYAHBUIGSUGABkYBXNjb3JlFQIWHhbMAhbUAibEGzwYBAAA"
+    "HEEYBAAAyEAWACgEAAAcQRgEAADIQBERABkcFQAVABUEADwpBhkmAB4AAAAW9AsWHiaoEhbwCwAoIHBhcnF1ZXQtY3BwLWFy"
+    "cm93IHZlcnNpb24gMjYuMC4xGUwcAAAcAAAcAAAcAAAA/QIAAFBBUjE="
+)
+# PyArrow 26 write_table(compression="snappy", store_schema=False, write_statistics=False)
+# of 70,000 nullable int32 values (None when i % 9 == 0, else i % 8). The single row group
+# stores dictionary pages of 20,000, 20,000, 20,000 and 10,000 rows.
+PYARROW_FLAT_LARGE_GROUP = (
+    "UEFSMRUEFUAVREwVEBUAEgAAIHwBAAAAAgAAAAMAAAAEAAAABQAAAAYAAAAHAAAAAAAAABUAFcqYARXOCCwVwLgCFRAVBhUG"
+    "HAAAAKVMOO8LAAAR/v379+/fv38QAf4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4L"
+    "AP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4L"
+    "AP4LAP4LAP4LAP4LAP4LAP4LAG4LAAAPGucLZAN/iMb60VgfGusjY31ErI9o9RGNPqKxRzTW/hgA/hgAkhgAAH/+qQD+qQCe"
+    "qQBSqAAAf/5qAf5qAapqAUbBAAB//isC/isCtisCOsEAAH/+7AL+7ALC7AIuwQAAf/6tA/6tA86tAxXBAH/+bgT+bgTabgQJ"
+    "wQB//i8F/i8F5i8FCEc01v7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7w"
+    "Bf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7w"
+    "Bf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7w"
+    "Bf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBbnwACXKwBcIBgAAFQAVzpgBFdAILBXAuAIVEBUGFQYc"
+    "AAAAp0w88QsAAAN/EAER/v379+/fv/4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4L"
+    "AP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4L"
+    "AP4LAP4LAP4LAP4LAP4LAP4LAHoLAAALEucLZAN/RzT2iMYa0Vg/GutDY31krI+I9RGtPqLR/hgA/hgAkhgAAH/+qQD+qQCe"
+    "qQBSqAAAf/5qAf5qAapqAUbBAAB//isC/isCtisCOsEAAH/+7AL+7ALC7AIuwQAAf/6tA/6tA86tAxXBAH/+bgT+bgTabgQJ"
+    "wQB//i8F/i8F5i8FCD6i0f7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7w"
+    "Bf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7w"
+    "Bf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7w"
+    "Bf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBf7wBbnwACXKwBcINQAAFQAVzpgBFc4ILBXAuAIVEBUGFQYc"
+    "AAAAp0w88QsAAAffv38QARH+/fv37/4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4L"
+    "AP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4LAP4L"
+    "AP4LAP4LAP4LAP4LAP4LAP4LAIILAHQH/v37A39HtPqIRh/R2CMaa0Rj/WisD431kbE+Itb+GAD+GACSGAAAf/6pAP6pAJ6p"
+    "AFKoAAB//moB/moBqmoBRsEAAH/+KwL+KwK2KwI6wQAAf/7sAv7sAsLsAi7BAAB//q0D/q0Dzq0DFcEAf/5uBP5uBNpuBAnB"
+    "AH/+LwX+LwXmLwUIPiLW/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF"
+    "/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF"
+    "/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF"
+    "/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAFufAAJcrAFwg1AAAVABWwTBWEBSwVoJwBFRAVBhUGHAAA"
+    "AJgmPPkFAAAL9+/fv38QARH+/fv+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+CwD+"
+    "CwD+CwD+CwD+CwD+CwD+CwCmCwBwBf79A39HxvqIWB/R6iMafURjj2isEY31o7E+NNb+GAD+GACSGAAAf/6pAP6pAJ6pAFKo"
+    "AAB//moB/moBqmoBRsEAAH/+KwL+KwK2KwI6wQAAf/7sAv7sAsLsAi7BAAB//q0D/q0Dzq0DFcEAf/5uBP5uBNpuBAnBAH/+"
+    "LwX+LwXmLwUIPjTW/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF/vAF"
+    "/vAF/vAF/vAF/vAF/vAF/vAFtvAFAFPpc/5yB8ZyBwgGAAAVBBksNQAYBnNjaGVtYRUCABUCJQIYAXYAFuDFCBkcGRwmABwV"
+    "Ahk1AAYQGRgBdhUCFuDFCBawmAQWjiEmaCYIKSwVBBUAFQIAFQAVEBUIADwpBhkmxHmczAcAAAAWsJgEFuDFCCYIFo4hACgg"
+    "cGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyNi4wLjEZHBwAAACTAAAAUEFSMQ=="
+)
 ROWS = [{"text": "α", "ids": [1, None, 3]}, {"text": None, "ids": []}, {"text": "", "ids": None}]
 
 
@@ -1009,6 +1090,52 @@ class ParquetTests(unittest.TestCase):
         with patch.object(ThreadPoolExecutor, "submit", record_submission):
             self.assertEqual(data.take(10), [{"id": n} for n in range(10)])
         self.assertLessEqual(len(scheduled), 9)
+
+    def test_flat_multi_page_groups_stream_pages_without_per_row_events(self):
+        small = [
+            {
+                "id": None if i % 7 == 3 else i,
+                "text": None if i % 5 == 1 else f"w{i % 4}",
+                "flag": i % 3 == 0,
+                "score": i / 4,
+            }
+            for i in range(40)
+        ]
+        large = [{"v": None if i % 9 == 0 else i % 8} for i in range(70_000)]
+        for fixture, expected, projection in (
+            (PYARROW_FLAT_MULTI_PAGE, small, ["score", "id"]),
+            (PYARROW_FLAT_LARGE_GROUP, large, ["v"]),
+        ):
+            self.path.write_bytes(base64.b64decode(fixture))
+            projected = [{name: row[name] for name in projection} for row in expected]
+            size = len(expected)
+            # Flat rows never need the per-row event assembler, however the pages split.
+            with self.subTest(rows=size), patch.object(
+                parquet, "_events_from_pages", side_effect=AssertionError("per-row event assembly")
+            ):
+                data = Parquet.load(self.path)
+                self.assertEqual(data.collect(), expected)
+                self.assertEqual(list(data), expected)
+                self.assertEqual(list(data.batches(7)), [expected[i : i + 7] for i in range(0, size, 7)])
+                for count in (1, 5, 25, 31, 20_001, size, size + 1):
+                    self.assertEqual(data.take(count), expected[:count])
+                self.assertEqual(Parquet.load(self.path, columns=projection).collect(), projected)
+                self.assertEqual(list(Parquet.load(self.path, columns=projection)), projected)
+            with self.subTest(rows=size, backend="oracle"), python_oracles():
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+                self.assertEqual(Parquet.load(self.path).take(31), expected[:31])
+
+    def test_flat_column_value_count_must_match_its_row_group(self):
+        # A flat chunk declaring more values than its row group has no row to hold them.
+        column = ([0, 0, 0], [1, 1, 1], [7, 7, 7])
+        with patch.object(parquet, "_shred", lambda *args: iter([column])):
+            Parquet.save(self.path, [{}] * 2, schema={"x": "int64"})
+        for label, context in backends():
+            with self.subTest(backend=label), context:
+                with self.assertRaisesRegex(ValueError, "Parquet column"):
+                    Parquet.load(self.path).collect()
+                with self.assertRaisesRegex(ValueError, "Parquet column"):
+                    list(Parquet.load(self.path))
 
     def test_crc(self):
         data = bytearray(base64.b64decode(PARQUET))
