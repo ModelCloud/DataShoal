@@ -7,13 +7,47 @@ reference oracles for differential tests (see ``datashoal._jit.oracles``).
 """
 
 import io
+import operator
 import struct
 
 from ._compact import Truncated, exact, fields, uint32, varint
 from ._jit import native_call, oracle
 
+# The native page decoders' argument limits; the oracles enforce the same ones.
+_MAX_VALUES = 1 << 24
+_MAX_SNAPPY_BYTES = 256 << 20
+_MAX_LEVEL = (1 << 31) - 1
+
+
+def _bytes(data):
+    if not isinstance(data, bytes):
+        raise TypeError(f"argument must be bytes, not {type(data).__name__}")
+    return data
+
+
+def _tuples(*values):
+    for value in values:
+        if not isinstance(value, tuple):
+            raise TypeError(f"argument must be tuple, not {type(value).__name__}")
+
+
+def _value_count(count, label):
+    if not 0 <= count <= _MAX_VALUES:
+        raise ValueError(f"Invalid {label} count")
+    return count
+
+
+def _level(value, limit, label):
+    """Convert a level like the native PyLong_AsLong: integers only, within [0, limit]."""
+    value = operator.index(value)
+    if not 0 <= value <= limit:
+        raise ValueError(f"Invalid {label} level")
+    return value
+
 
 def byte_arrays(data, count, text):
+    if not 0 <= count <= len(_bytes(data)) // 4:
+        raise ValueError("Invalid byte-array count")
     stream = io.BytesIO(data)
     result = []
     for _ in range(count):
@@ -37,7 +71,8 @@ def pack_arrays(values, text):
 
 
 def unpack_bits(data, width, count):
-    if not 0 <= width <= 32 or count < 0 or (width * count + 7) // 8 > len(data):
+    _bytes(data)
+    if not 0 <= width <= 32 or not 0 <= count <= _MAX_VALUES or (width * count + 7) // 8 > len(data):
         raise ValueError("Invalid packed values")
     out = []
     bits = accumulator = pos = 0
@@ -54,6 +89,9 @@ def unpack_bits(data, width, count):
 
 
 def snappy(data, size):
+    # Every Snappy tag expands at most 64 times, so a page needs size / 64 input bytes.
+    if not 0 <= size <= _MAX_SNAPPY_BYTES or not _bytes(data) or (size + 63) // 64 > len(data):
+        raise ValueError("Invalid Snappy size")
     src = io.BytesIO(data)
     if uint32(src) != size:
         raise ValueError("Invalid Snappy size")
@@ -143,6 +181,11 @@ def encode_levels(values, width):
 
 
 def records(names, columns, start, count):
+    _tuples(names, columns)
+    if start < 0 or not 0 <= count <= _MAX_VALUES or len(names) != len(columns):
+        raise ValueError("Invalid column slice")
+    if any(type(column) is not tuple or start > len(column) or count > len(column) - start for column in columns):
+        raise ValueError("Invalid column length")
     return [{name: column[i] for name, column in zip(names, columns)} for i in range(start, start+count)]
 
 
@@ -158,6 +201,8 @@ def compact_fields(raw):
 
 @oracle("binary_levels")
 def binary_levels(data, count):
+    _bytes(data)
+    _value_count(count, "repetition level")
     levels = hybrid(data, 1, count)
     if max(levels, default=0) > 1:
         raise ValueError("Invalid Parquet level")
@@ -166,6 +211,9 @@ def binary_levels(data, count):
 
 @oracle("dictionary_values")
 def dictionary_values(payload, dictionary, present):
+    _bytes(payload)
+    _tuples(dictionary)
+    _value_count(present, "dictionary value")
     if not payload:
         raise ValueError("Missing Parquet dictionary bit width")
     indices = hybrid(payload[1:], payload[0], present)
@@ -176,20 +224,40 @@ def dictionary_values(payload, dictionary, present):
 
 @oracle("snappy_region")
 def snappy_region(region, start, length, size):
-    return snappy.oracle(bytes(region[start : start + length]), size)
+    # Native decodes only read-only exporters such as a read-only mmap, never a memoryview.
+    with memoryview(region) as view:
+        if (
+            not view.readonly
+            or isinstance(region, memoryview)
+            or start < 0
+            or length <= 0
+            or start > view.nbytes
+            or length > view.nbytes - start
+        ):
+            raise ValueError("Invalid read-only Snappy region")
+        with view.cast("B") as raw:
+            data = bytes(raw[start : start + length])
+    return snappy.oracle(data, size)
 
 
 @oracle("split_list")
 def split_list(values, reps, defs, depth):
+    _tuples(values, reps, defs)
+    if not -(1 << 31) <= operator.index(depth) < 1 << 31:
+        raise OverflowError("depth does not fit a C int")
+    if not 0 <= depth < _MAX_LEVEL or len(reps) != len(values) or len(defs) != len(values):
+        raise ValueError("Invalid LIST levels")
     items, repetitions, definitions = [], [], []
     for value, rep, level in zip(values, reps, defs):
+        # Each element adds up to two definition levels, so leave room for them.
+        number = _level(level, _MAX_LEVEL - 2, "definition")
         if value is not None and not isinstance(value, (list, tuple)):
             raise TypeError("Expected a list")
         if value:
             for index, item in enumerate(value):
                 items.append(item)
                 repetitions.append(depth + 1 if index else rep)
-                definitions.append(level + 1 + (item is not None))
+                definitions.append(number + 1 + (item is not None))
         else:
             items.append(None)
             repetitions.append(rep)
@@ -199,14 +267,23 @@ def split_list(values, reps, defs, depth):
 
 @oracle("split_struct")
 def split_struct(values, defs, names):
+    _tuples(values, defs, names)
+    if len(defs) != len(values):
+        raise ValueError("Invalid struct levels")
     known = set(names)
-    for value in values:
-        if value is not None and (not isinstance(value, dict) or not value.keys() <= known):
+    split = [([], []) for _ in names]
+    # Check each row in native order: its type, its level, then its fields.
+    for value, level in zip(values, defs):
+        if value is not None and not isinstance(value, dict):
+            raise ValueError("Expected a struct mapping")
+        # A field adds one level, which must stay below 2**31.
+        number = _level(level, _MAX_LEVEL - 1, "struct")
+        for name, (column, levels) in zip(names, split):
+            item = value.get(name) if value is not None else None
+            column.append(item)
+            levels.append(number + (item is not None))
+        if value is not None and not value.keys() <= known:
             raise ValueError("Unexpected struct field")
-    split = []
-    for name in names:
-        column = [row.get(name) if row is not None else None for row in values]
-        split.append((column, [d + (v is not None) for d, v in zip(defs, column)]))
     return split
 
 

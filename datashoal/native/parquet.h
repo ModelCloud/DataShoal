@@ -677,9 +677,12 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
             goto fail;
         }
         long level = PyLong_AsLong(PyTuple_GET_ITEM(levels, i));
+        if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_OverflowError))
+            goto fail;
+        // A huge integer is an invalid level like any other out-of-range value.
         if (PyErr_Occurred() || level < 0 || level >= INT32_MAX) {
-            if (!PyErr_Occurred())
-                pq_invalid("Invalid struct level");
+            PyErr_Clear();
+            pq_invalid("Invalid struct level");
             goto fail;
         }
         Py_ssize_t found = 0;
@@ -859,9 +862,11 @@ static PyObject *pq_split_list(PyObject *self, PyObject *args) {
         PyObject *value = PyTuple_GET_ITEM(values, i), *rep = PyTuple_GET_ITEM(reps, i),
                  *def = PyTuple_GET_ITEM(defs, i);
         long d = PyLong_AsLong(def);
-        if (PyErr_Occurred())
+        if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_OverflowError))
             goto fail;
-        if (d < 0 || d > INT32_MAX - 2) {
+        // A huge integer is an invalid level like any other out-of-range value.
+        if (PyErr_Occurred() || d < 0 || d > INT32_MAX - 2) {
+            PyErr_Clear();
             pq_invalid("Invalid definition level");
             goto fail;
         }
