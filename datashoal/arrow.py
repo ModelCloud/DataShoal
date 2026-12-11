@@ -63,7 +63,7 @@ class _Table:
         ]
 
 
-def _field(table, depth=0):
+def _field(table, decode, depth=0):
     if depth > 32 or table.field(4) is not None:
         raise ValueError("Unsupported nested or dictionary Arrow schema")
     kind = table.scalar(2, "B")
@@ -73,9 +73,14 @@ def _field(table, depth=0):
         fmt = {8: "b", 16: "h", 32: "i", 64: "q"}[integer.scalar(0, "i")]
         if not integer.scalar(1, "B"):
             fmt = fmt.upper()
+    elif kind == 3 and not decode:
+        precision = table.child(3).scalar(0, "h")
+        fmt = {0: "e", 1: "f", 2: "d"}.get(precision)
+        if fmt is None:
+            raise ValueError("Invalid Arrow floating-point precision")
     elif kind not in (4, 5, 12, 19, 20, 21):
         raise ValueError(f"Unsupported Arrow IPC fixture field type {kind}")
-    return (table.vector(0, 1).decode(), kind, fmt, [_field(c, depth + 1) for c in table.children(5)])
+    return kind, fmt, [_field(c, decode, depth + 1) for c in table.children(5)]
 
 
 def _offset_pairs(data, width, limit):
@@ -104,7 +109,7 @@ _arrow_values = accelerate(_arrow_values, "arrow_values")
 
 
 def _array(field, nodes, buffers, body, decode):
-    _, kind, fmt, children = field
+    kind, fmt, children = field
     count, nulls = next(nodes)
     if not 0 <= nulls <= count <= (1 << 26):
         raise ValueError("Invalid Arrow field length")
@@ -123,6 +128,10 @@ def _array(field, nodes, buffers, body, decode):
         if len(data) != struct.calcsize("<" + fmt) * count:
             raise ValueError("Invalid Arrow integer buffer")
         values = [v for (v,) in struct.iter_unpack("<" + fmt, data)] if decode else None
+    elif kind == 3:
+        if len(data) < struct.calcsize("<" + fmt) * count:
+            raise ValueError("Invalid Arrow floating-point buffer")
+        values = None
     else:
         if kind in (12, 21):
             (child,) = children
@@ -168,8 +177,12 @@ def _batches(path, columns, *, wanted=None):
                 raise ValueError("Truncated Arrow batch body")
             if kind == 1 and fields is None:
                 stream.seek(length, 1)
-                fields = [_field(f) for f in header.children(1)]
-                if columns is not None and set(columns) - {f[0] for f in fields}:
+                fields = []
+                for table in header.children(1):
+                    name = table.vector(0, 1).decode()
+                    decode = columns is None or name in columns
+                    fields.append((name, decode, _field(table, decode)))
+                if columns is not None and set(columns) - {name for name, _, _ in fields}:
                     raise ValueError("Unknown Arrow IPC column")
             elif kind == 3 and fields is not None and header.field(3) is None:
                 count = header.scalar(0, "q")
@@ -185,13 +198,12 @@ def _batches(path, columns, *, wanted=None):
                 nodes = struct.iter_unpack("<qq", header.vector(1, 16))
                 buffers = struct.iter_unpack("<qq", header.vector(2, 16))
                 selected = {}
-                for field in fields:
-                    decode = columns is None or field[0] in columns
+                for name, decode, field in fields:
                     values, n = _array(field, nodes, buffers, body, decode)
                     if n != count:
                         raise ValueError("Arrow record batch length mismatch")
                     if decode:
-                        selected[field[0]] = values
+                        selected[name] = values
                 del body
                 yield count, selected
             else:
@@ -212,6 +224,7 @@ def _load(path, *, columns=None):
 
 def _sample(paths, count, *, rng, columns=None):
     """Sample rows in RNG order, reading bodies only for selected record batches."""
+    columns = None if columns is None else tuple(columns)
     files = [(p, sum(n for n, _ in _batches(p, ()))) for p in paths]
     total = sum(n for _, n in files)
     order = rng.sample(range(total), min(count, total))

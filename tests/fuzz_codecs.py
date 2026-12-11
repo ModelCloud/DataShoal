@@ -165,7 +165,7 @@ def check_case(rng, root, native, pool):
         assert list(Parquet.load(path)) == rows
 
     # Alter a Parquet payload byte while preserving its index and page structure.
-    from test_parquet import ARROW, PARQUET, ROWS
+    from test_parquet import ARROW, ARROW_WITH_FLOATS, PARQUET, ROWS
 
     encoded = bytearray(base64.b64decode(PARQUET))
     encoded[28] ^= 1 << rng.randrange(8)
@@ -195,14 +195,18 @@ def check_case(rng, root, native, pool):
         assert fast == outcome(lambda: _arrow_values(damaged, payload, width, text))
 
     arrow = root / "rows.arrow"
-    wire = base64.b64decode(ARROW)
-    arrow.write_bytes(wire)
-    assert ArrowIPC.load(arrow).collect() == ROWS
-    # Vary all file truncation boundaries, including schema and batch frames.
-    arrow.write_bytes(wire[: rng.randrange(len(wire))])
-    ok, prefix = outcome(lambda: ArrowIPC.load(arrow).collect())
-    if ok:
-        assert prefix == ROWS[: len(prefix)]
+    for fixture, columns, expected_rows in (
+        (ARROW, None, ROWS),
+        (ARROW_WITH_FLOATS, ["text"], [{"text": "a"}, {"text": "海"}]),
+    ):
+        wire = base64.b64decode(fixture)
+        arrow.write_bytes(wire)
+        assert ArrowIPC.load(arrow, columns=columns).collect() == expected_rows
+        # Vary all file truncation boundaries, including schema and batch frames.
+        arrow.write_bytes(wire[: rng.randrange(len(wire))])
+        ok, prefix = outcome(lambda: ArrowIPC.load(arrow, columns=columns).collect())
+        if ok:
+            assert prefix == expected_rows[: len(prefix)]
 
 
 def worker(args):
