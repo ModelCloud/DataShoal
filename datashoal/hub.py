@@ -388,7 +388,11 @@ def _artifact(repo, kind, filename, revision, token, allow_download, *, force=Fa
             return snap
     if offline:
         raise FileNotFoundError(f"No complete cached {kind} {repo}@{revision} for {filename or 'whole snapshot'}")
+    # The branch ref is republished only for a commit resolved by this request, and
+    # only if no other client moved it while the metadata and bytes were in flight.
+    previous = _ANY_REF
     if tree is None or (not _SHA.fullmatch(revision) and filename is not None and filename not in tree):
+        previous = _ref_contents(root, revision)
         info = _info(repo, revision, token, blobs=True, kind=kind)
         commit = info["sha"]
         tree = {}
@@ -409,7 +413,8 @@ def _artifact(repo, kind, filename, revision, token, allow_download, *, force=Fa
     for path in ([filename] if filename is not None else tree):
         _snapshot_file(repo, kind, root, commit, _relative(path), tree[path], token, force=force)
     snap.mkdir(parents=True, exist_ok=True)
-    _save_ref(root, revision, commit)
+    if previous is not _ANY_REF:
+        _save_ref(root, revision, commit, previous=previous)
     return snap / filename if filename is not None else snap
 
 
@@ -458,9 +463,10 @@ def _resolve_commit(repo, revision, offline, token, *, force=False):
         except FileNotFoundError:
             if offline:
                 raise
+    previous = _ref_contents(root, revision)
     commit = _info(repo, revision, token)["sha"]
     if not force:
-        _save_ref(root, revision, commit)
+        _save_ref(root, revision, commit, previous=previous)
     return commit
 
 

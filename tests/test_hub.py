@@ -292,6 +292,51 @@ class HubTests(unittest.TestCase):
         with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")):
             self.assertEqual(fetch(), snapshot)
 
+    def test_cache_fill_never_reverts_a_concurrent_branch_refresh(self):
+        # A download at the cached branch commit must not republish that older
+        # commit over a forced refresh that finished while the bytes were in flight.
+        new = "b" * 40
+        old_data, new_data = b"old", b"new-bytes"
+
+        def blob(data):
+            return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+        def listing(commit, data):
+            return json.dumps({"sha": commit, "siblings": [
+                {"rfilename": "config.json", "size": len(data), "blobId": blob(data)},
+                {"rfilename": "weights.bin", "size": len(data) + 1, "blobId": blob(data + b"w")},
+            ]}).encode()
+
+        with patch("datashoal.hub._open", side_effect=[Response(listing(COMMIT, old_data)), Response(old_data)]):
+            load("demo/model", type="model", file="config.json", download=True)
+        ref = Path(self.home) / "hub/models--demo--model/refs/main"
+        self.assertEqual(ref.read_text(), COMMIT)
+
+        started, release = Event(), Event()
+
+        def server(url, token):
+            if "/api/" in url:
+                return Response(listing(new, new_data))
+            if f"/resolve/{COMMIT}/" in url:
+                started.set()
+                self.assertTrue(release.wait(5))
+                return Response(old_data + b"w")
+            return Response(new_data)
+
+        with patch("datashoal.hub._open", side_effect=server), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(load, "demo/model", type="model", file="weights.bin", download=True)
+            try:
+                self.assertTrue(started.wait(5))
+                refreshed = load("demo/model", type="model", file="config.json", download=DownloadConfig(force=True))
+                self.assertEqual(ref.read_text(), new)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5).read_bytes(), old_data + b"w")
+        self.assertEqual(ref.read_text(), new)
+        with patch("datashoal.hub._open", side_effect=AssertionError("unexpected network")):
+            self.assertEqual(load("demo/model", type="model", file="config.json"), refreshed)
+            self.assertEqual(refreshed.read_bytes(), new_data)
+
     def test_git_download_stops_at_declared_size(self):
         data = b"{}"
         blob_id = hashlib.sha1(b"blob 2\0" + data).hexdigest()
