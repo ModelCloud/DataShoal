@@ -65,6 +65,32 @@ class ArtifactTests(unittest.TestCase):
             self.assertIs(snapshot_download, hf_compat.snapshot_download)
             self.assertIs(load_dataset, hf_compat.load_dataset)
 
+    def test_directory_upload_propagates_traversal_error_before_network(self):
+        source = self.home / "upload"
+        unreadable = source / "private"
+        unreadable.mkdir(parents=True)
+        (source / "visible.txt").write_text("visible")
+        (unreadable / "needed.txt").write_text("needed")
+        error = PermissionError(13, "Permission denied", str(unreadable))
+        scandir = os.scandir
+
+        def scan(path):
+            if Path(path) == unreadable:
+                raise error
+            return scandir(path)
+
+        with (
+            patch("os.scandir", side_effect=scan),
+            patch("datashoal.hub._info", side_effect=AssertionError("unexpected Hub request")) as info,
+            patch("datashoal.xet._request", side_effect=AssertionError("unexpected transfer")) as request,
+        ):
+            with self.assertRaises(PermissionError) as failure:
+                upload(source, "org/demo", type="model", token="write")
+
+        self.assertIs(failure.exception, error)
+        info.assert_not_called()
+        request.assert_not_called()
+
     def test_upload_commit_after_cas(self):
         path = self.home / "weights.bin"
         content = b"a weight"
