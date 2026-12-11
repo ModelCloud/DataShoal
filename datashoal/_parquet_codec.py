@@ -9,7 +9,7 @@ reference oracles for differential tests (see ``datashoal._jit.oracles``).
 import io
 import struct
 
-from ._compact import Truncated, exact, fields, uint, varint
+from ._compact import Truncated, exact, fields, uint32, varint
 from ._jit import native_call, oracle
 
 
@@ -55,7 +55,7 @@ def unpack_bits(data, width, count):
 
 def snappy(data, size):
     src = io.BytesIO(data)
-    if uint(src) != size:
+    if uint32(src) != size:
         raise ValueError("Invalid Snappy size")
     out = bytearray()
     while tag := src.read(1):
@@ -89,7 +89,7 @@ def hybrid(data, width, count):
     stream = io.BytesIO(data)
     out = []
     while len(out) < count:
-        header = uint(stream)
+        header = uint32(stream)
         n = header >> 1
         if not n:
             raise ValueError("Empty Parquet run")

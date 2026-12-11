@@ -37,6 +37,17 @@ def uint(stream):
     raise ValueError("Invalid compact integer")
 
 
+def uint32(stream):
+    """Read a ULEB128 run header or Snappy preamble: at most five bytes, as native, Arrow and Snappy."""
+    value = 0
+    for shift in range(0, 35, 7):
+        b = exact(stream, 1)[0]
+        value |= (b & 127) << shift
+        if b < 128:
+            return value
+    raise ValueError("Invalid 32-bit varint")
+
+
 def varint(value):
     out = bytearray()
     while value >= 128:

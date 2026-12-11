@@ -580,6 +580,40 @@ class ParquetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.dictionary_values(b"\x01" + truncated, ("a", "b"), 2)
 
+    def test_overlong_level_run_headers_are_rejected_at_every_level_width(self):
+        # A Parquet run header is a 32-bit ULEB128 value of at most five bytes.
+        # One-bit levels decode natively and two-bit levels in Python; both must
+        # agree on the same page whatever the column's maximum level.
+        encode = parquet.codec.encode_levels
+
+        def padded(levels, width, extra):
+            out = encode(levels, width)
+            groups = (len(levels) + 7) // 8 * 2 + 1
+            size = len(_compact.varint(groups))
+            header = bytearray(_compact.varint(groups))
+            header[-1] |= 128
+            return bytes(header) + b"\x80" * (extra - 1) + b"\x00" + out[size:]
+
+        rows = [{"flat": None, "nested": [None]}, {"flat": 1, "nested": [2]}]
+        schema = {"flat": "int64", "nested": ["int64"]}
+        # One-bit levels pad both columns (nested repetitions); wider levels pad only nested definitions.
+        for wide, columns in ((False, ("flat", "nested")), (True, ("nested",))):
+            for extra, valid in ((5 - 1, True), (6 - 1, False)):
+                def stub(levels, width):
+                    return padded(levels, width, extra) if (width > 1) == wide else encode(levels, width)
+
+                with patch.object(parquet.codec, "encode_levels", stub):
+                    Parquet.save(self.path, rows, schema=schema, compression="none")
+                for column in columns:
+                    expected = [{column: row[column]} for row in rows]
+                    for name, backend in backends():
+                        with self.subTest(wide=wide, extra=extra, column=column, backend=name), backend:
+                            if valid:
+                                self.assertEqual(Parquet.load(self.path, columns=[column]).collect(), expected)
+                            else:
+                                with self.assertRaises(ValueError):
+                                    Parquet.load(self.path, columns=[column]).collect()
+
     def test_duckdb_parquet_stale_level_padding(self):
         self.path.write_bytes(base64.b64decode(DUCKDB_STALE_PADDING))
         expected = [{"v": None if r % 3 == 0 else r % 2} for r in range(260)]

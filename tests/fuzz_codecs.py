@@ -38,6 +38,17 @@ def mutate(rng, payload):
     return bytes(data)
 
 
+def stretch(rng, data):
+    """Re-encode the leading ULEB128 value of ``data`` in 1 to 6 bytes; return (data, valid)."""
+    end = next(i for i, b in enumerate(data) if b < 128) + 1
+    value = sum((b & 127) << (7 * i) for i, b in enumerate(data[:end]))
+    length = max(end, rng.randrange(1, 7))
+    groups = [(value >> (7 * i)) & 127 for i in range(length)]
+    head = bytes(b | 128 for b in groups[:-1]) + bytes([groups[-1]])
+    # Native, Arrow, parquet-java and Snappy read these 32-bit headers in at most five bytes.
+    return head + data[end:], length <= 5
+
+
 def outcome(fn):
     try:
         return True, fn()
@@ -76,6 +87,17 @@ def check_case(rng, root, native, pool):
     with python_oracles():
         assert fast == outcome(lambda: tuple(_jit.oracles.dictionary_values(b"\x01" + mutated, ("a", "b"), count)))
 
+    # The same run header in one to six bytes; every backend agrees on the five-byte limit.
+    stretched, valid = stretch(rng, encoded)
+    fast = outcome(lambda: native.binary_levels(stretched, count))
+    assert fast == (valid, bytes(bits) if valid else None)
+    with python_oracles():
+        assert fast == outcome(lambda: bytes(_jit.oracles.binary_levels(stretched, count)))
+        assert fast == outcome(lambda: bytes(_parquet_codec.hybrid(stretched, 1, count)))
+    # Two-bit levels decode only in Python at runtime; they must reject the same headers.
+    wide, valid = stretch(rng, native.encode_levels([3 * b for b in bits], 2))
+    assert outcome(lambda: _parquet_codec.hybrid(wide, 2, count)) == (valid, [3 * b for b in bits] if valid else None)
+
     fields = _compact.encode([(1, _compact.BINARY, rng.randbytes(count)), (2, _compact.I64, count)])
     raw = mutate(rng, fields)
 
@@ -92,6 +114,11 @@ def check_case(rng, root, native, pool):
     assert native.snappy(snappy, len(payload)) == payload
     block = mutate(rng, snappy)
     fast = outcome(lambda: native.snappy(block, len(payload)))
+    with python_oracles():
+        assert fast == outcome(lambda: _parquet_codec.snappy(block, len(payload)))
+    block, valid = stretch(rng, snappy)
+    fast = outcome(lambda: native.snappy(block, len(payload)))
+    assert fast == (valid, payload if valid else None)
     with python_oracles():
         assert fast == outcome(lambda: _parquet_codec.snappy(block, len(payload)))
 
