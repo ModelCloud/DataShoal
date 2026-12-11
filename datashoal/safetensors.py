@@ -5,6 +5,7 @@
 import errno
 import io
 import json
+import operator
 import os
 import stat
 import sys
@@ -172,6 +173,18 @@ def _preflight(raw, limits):
 @oracle("wire_check_header")
 def _check_header(raw, max_tensors, max_rank, max_metadata_entries):
     """Python oracle for the native SafeTensors header container preflight."""
+    # Match the native argument parser: exact bytes and C-sized integer limits.
+    if not isinstance(raw, bytes):
+        raise TypeError(f"wire_check_header() argument 1 must be bytes, not {type(raw).__name__}")
+    max_tensors, max_rank, max_metadata_entries = map(
+        operator.index, (max_tensors, max_rank, max_metadata_entries)
+    )
+    if any(not -sys.maxsize - 1 <= limit <= sys.maxsize for limit in (max_tensors, max_rank, max_metadata_entries)):
+        raise OverflowError("Python int too large to convert to C ssize_t")
+    if min(max_tensors, max_rank, max_metadata_entries) < 0:
+        raise ValueError("Negative SafeTensors header limit")
+    if len(raw) > _MAX_HEADER:
+        raise ValueError("SafeTensors header exceeds 100 MB")
     stack = []
     quoted = escaped = wide_object = False
     for char in raw:

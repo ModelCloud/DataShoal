@@ -271,6 +271,41 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(oracles.compact_fields(compact), _native.compact_fields(compact))
         self.assertEqual(_compact.fields(io.BytesIO(compact)), _native.compact_fields(compact)[0])
 
+    def test_header_oracle_enforces_native_argument_limits(self):
+        import datashoal.safetensors  # noqa: F401
+        from datashoal._jit import oracles
+
+        def outcome(fn):
+            try:
+                return fn()
+            except Exception as exc:
+                return type(exc)
+
+        # The JSON header format caps the encoded header at 100,000,000 bytes.
+        at_cap = b"{" + b" " * (100_000_000 - 2) + b"}"
+        cases = [
+            (b"{}", 0, 0, 0),
+            (b"{}", -1, 1, 1),
+            (b"{}", 1, -1, 1),
+            (b"{}", 1, 1, -1),
+            (b"{}", True, 1, 1),
+            (b"{}", 1.0, 1, 1),
+            (b"{}", 1, "1", 1),
+            (b"{}", 1, 1, 1 << 64),
+            (b"{}", -(1 << 64), 1, 1),
+            (bytearray(b"{}"), 1, 1, 1),
+            (memoryview(b"{}"), 1, 1, 1),
+            (at_cap, 1, 1, 1),
+            (at_cap + b" ", 1, 1, 1),
+        ]
+        for raw, *limits in cases:
+            with self.subTest(raw=type(raw).__name__, size=len(raw), limits=limits):
+                fast = outcome(lambda: _native.wire_check_header(raw, *limits))
+                self.assertEqual(outcome(lambda: oracles.wire_check_header(raw, *limits)), fast)
+        # The comparisons above must not pass vacuously at the size limit.
+        self.assertIsNone(_native.wire_check_header(at_cap, 1, 1, 1))
+        self.assertIs(outcome(lambda: _native.wire_check_header(at_cap + b" ", 1, 1, 1)), ValueError)
+
     def test_xet_oracles_enforce_native_argument_limits(self):
         import datashoal._xet_upload
         import datashoal.xet  # noqa: F401
