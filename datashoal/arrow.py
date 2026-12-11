@@ -298,7 +298,16 @@ def _batches(path, columns, *, wanted=None, row_limit=None, expected_identity=No
                         return exact(stream, size)
 
                 nodes = struct.iter_unpack("<qq", header.vector(1, 16))
-                buffers = struct.iter_unpack("<qq", header.vector(2, 16))
+                spans = header.vector(2, 16)
+                # Writers lay buffers out disjointly. Overlapping spans would let
+                # one body span decode once per column, so charge them all to
+                # the body before decoding. Negative lengths cannot offset it.
+                total = 0
+                for _, size in struct.iter_unpack("<qq", spans):
+                    total += max(size, 0)
+                if total > length:
+                    raise ValueError("Arrow buffers overlap or exceed the batch body")
+                buffers = struct.iter_unpack("<qq", spans)
                 selected = {}
                 for name, decode, field in fields:
                     values, n = _array(

@@ -236,6 +236,7 @@ def check_case(rng, root, native, pool):
         ARROW_UNDERFILLED_NESTED_BATCH,
         PARQUET,
         ROWS,
+        int8_stream,
         shared_struct_schema,
     )
 
@@ -317,6 +318,18 @@ def check_case(rng, root, native, pool):
             assert ok == (references <= (len(wire) - 16) // 4), (depth, fanout)
         if ok:
             assert rows == []
+
+    # Batches whose data buffers may all name one body span. A shared body
+    # stores one padded column, and decoding may not use more than that.
+    rows, columns, shared = rng.randrange(20), rng.randrange(1, 6), rng.choice([True, False])
+    wire = int8_stream(rows, columns=columns, shared=shared)
+    for data in (wire, mutate(rng, wire)):
+        arrow.write_bytes(data)
+        ok, got = outcome(lambda: ArrowIPC.load(arrow).collect())
+        if data is wire:
+            assert ok == (not shared or rows * columns <= rows + -rows % 8), (rows, columns, shared)
+            if ok:
+                assert got == [{f"c{i}": (r if shared else i + r) % 100 for i in range(columns)} for r in range(rows)]
 
 
 def worker(args):

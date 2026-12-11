@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from struct import pack, pack_into
+from struct import calcsize, pack, pack_into
 from unittest.mock import patch
 
 from datashoal import ArrowIPC, Parquet, hf_compat, load
@@ -275,6 +275,95 @@ def shared_struct_schema(depth, fanout):
     return b"\xff\xff\xff\xff" + pack("<I", len(buf)) + bytes(buf) + b"\xff\xff\xff\xff" + bytes(4)
 
 
+class _Flatbuffer:
+    """Lay out an Arrow flatbuffer message. Offsets point forward, so add referents after referrers."""
+
+    def __init__(self):
+        self.buf, self.patches, self.labels = bytearray(4), [(0, "message")], {}
+
+    def align(self, width=4):
+        self.buf.extend(bytes(-len(self.buf) % width))
+
+    def ref(self, label):
+        self.patches.append((len(self.buf), label))
+        self.buf.extend(bytes(4))
+
+    def table(self, label, slots):
+        # slots[i] is None, ("ref", label) or (struct format, value).
+        buf = self.buf
+        self.align()
+        vtable = len(buf)
+        buf.extend(bytes(4 + 2 * len(slots)))
+        self.align()
+        self.labels[label] = position = len(buf)
+        buf.extend(pack("<i", position - vtable))
+        offsets = []
+        for slot in slots:
+            if slot is None:
+                offsets.append(0)
+                continue
+            kind, value = slot
+            buf.extend(bytes(-len(buf) % (4 if kind == "ref" else calcsize(kind))))
+            offsets.append(len(buf) - position)
+            if kind == "ref":
+                self.ref(value)
+            else:
+                buf.extend(pack("<" + kind, value))
+        pack_into("<HH", buf, vtable, 4 + 2 * len(slots), len(buf) - position)
+        pack_into(f"<{len(slots)}H", buf, vtable + 4, *offsets)
+
+    def vector(self, label, count, payload=b"", refs=()):
+        # Place the length word so that 8-byte elements start 8-byte aligned.
+        self.buf.extend(bytes((4 - len(self.buf)) % 8))
+        self.buf.extend(bytes(4))
+        self.labels[label] = len(self.buf) - 4
+        pack_into("<I", self.buf, len(self.buf) - 4, count)
+        self.buf.extend(payload)
+        for ref in refs:
+            self.ref(ref)
+
+    def frame(self):
+        self.align(8)
+        for position, label in self.patches:
+            pack_into("<I", self.buf, position, self.labels[label] - position)
+        return b"\xff\xff\xff\xff" + pack("<I", len(self.buf)) + bytes(self.buf)
+
+
+def int8_stream(rows, *, columns=1, shared=False):
+    """Return an Arrow IPC stream of int8 columns c0, c1, ... in one record batch.
+
+    Column i holds ``(i + r) % 100`` at row r. With ``shared``, every data
+    buffer names column 0's bytes, so the body stores a single column.
+    """
+    schema = _Flatbuffer()
+    schema.table("message", [("h", 4), ("B", 1), ("ref", "schema"), ("q", 0)])
+    schema.table("schema", [("h", 0), ("ref", "fields")])
+    schema.vector("fields", columns, refs=[f"field{i}" for i in range(columns)])
+    for i in range(columns):
+        schema.table(f"field{i}", [("ref", f"name{i}"), None, ("B", 2), ("ref", "int"), None, ("ref", "leaf")])
+    schema.table("int", [("i", 8), ("B", 1)])
+    schema.vector("leaf", 0)
+    for i in range(columns):
+        name = f"c{i}".encode()
+        schema.vector(f"name{i}", len(name), name + b"\0")
+
+    body, spans = bytearray(), []
+    for i in range(columns):
+        if shared and i:
+            spans += [(0, 0), spans[1]]
+            continue
+        spans += [(0, 0), (len(body), rows)]
+        body.extend(bytes((i + r) % 100 for r in range(rows)))
+        body.extend(bytes(-len(body) % 8))
+    batch = _Flatbuffer()
+    batch.table("message", [("h", 4), ("B", 3), ("ref", "batch"), ("q", len(body))])
+    batch.table("batch", [("q", rows), ("ref", "nodes"), ("ref", "buffers")])
+    batch.vector("nodes", columns, pack("<qq", rows, 0) * columns)
+    batch.vector("buffers", len(spans), b"".join(pack("<qq", *span) for span in spans))
+    return schema.frame() + batch.frame() + bytes(body) + b"\xff\xff\xff\xff" + bytes(4)
+
+
+
 class ParquetTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -519,6 +608,25 @@ class ParquetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "more field references than its metadata"):
                     read()
                 self.assertLessEqual(visits, len(wire) // 4)
+
+    def test_arrow_batches_cannot_decode_one_body_span_for_many_columns(self):
+        path = self.path.with_suffix(".arrow")
+        # Eight rows fill each column exactly, so the buffers use the whole body.
+        expected = [{f"c{i}": (i + r) % 100 for i in range(3)} for r in range(8)]
+        path.write_bytes(int8_stream(8, columns=3))
+        self.assertEqual(ArrowIPC.load(path).collect(), expected)
+        self.assertEqual(ArrowIPC.sample([path], 8, rng=random.Random(5)), random.Random(5).sample(expected, 8))
+
+        # Pointing every data buffer at column 0 would let a body of one column
+        # decode as all of them: 256 columns of 1 MiB cost 2.6 GiB of RSS.
+        path.write_bytes(int8_stream(8, columns=3, shared=True))
+        for read in (
+            lambda: ArrowIPC.load(path).collect(),
+            lambda: ArrowIPC.load(path, columns=["c2"]).take(1),
+            lambda: ArrowIPC.sample([path], 1, rng=random.Random(0), columns=["c1"]),
+        ):
+            with self.assertRaisesRegex(ValueError, "Arrow buffers overlap or exceed the batch body"):
+                read()
 
     def test_arrow_rejects_duplicate_selected_names(self):
         path = self.path.with_suffix(".arrow")
