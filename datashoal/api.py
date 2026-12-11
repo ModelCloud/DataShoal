@@ -251,8 +251,11 @@ def upload(source, repo, *, type, file=None, revision=None, message="Upload with
     if path.is_symlink():
         raise ValueError("Upload requires an explicit regular file or directory")
     if path.is_dir():
+        def raise_walk_error(error):
+            raise error
+
         files = []
-        for directory, dirs, names in os.walk(path):
+        for directory, dirs, names in os.walk(path, onerror=raise_walk_error):
             dirs[:] = sorted(d for d in dirs if d not in {".git", ".cache"} and not (Path(directory) / d).is_symlink())
             for name in sorted(names):
                 item = Path(directory) / name
