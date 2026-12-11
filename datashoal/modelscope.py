@@ -18,6 +18,7 @@ from uuid import uuid4
 import pcre
 
 from . import hub
+from ._file_lock import file_lock
 
 _ENDPOINT = "https://www.modelscope.cn"
 
@@ -124,6 +125,16 @@ def _read_ref(path):
         return json.loads(path.read_bytes())
     except FileNotFoundError:
         return None
+
+
+def _establish_inventory(manifest, entries):
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(manifest.with_suffix(".lock")):
+        files = _read_ref(manifest)
+        if files is None:
+            hub._write(manifest, json.dumps(entries).encode())
+            return entries
+        return files
 
 
 def _generation_path(generations, name):
@@ -300,16 +311,16 @@ def _artifact(repo, kind, filename, revision, token, download, cache_dir=None, e
 
     if files is None or filename is not None and filename not in files:
         entries = _inventory(base, kind, revision, token)
-        if filename is not None:
-            if filename not in entries:
-                raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
-            # Preserve any established snapshot inventory, including one in an SDK-style cache.
-            if files is not None:
-                refreshed = _publish_generation(base, token, generations, file_ref,
-                                                {filename: entries[filename]}, checks)
-                return refreshed / filename
-        files = entries
-        hub._write(manifest, json.dumps(files).encode())
+        if filename is not None and filename not in entries:
+            raise FileNotFoundError(f"{repo}@{revision} has no {filename!r}")
+        if files is None:
+            files = _establish_inventory(manifest, entries)
+        # The inventory another worker published while this request was reading
+        # metadata can differ. Keep its established cache intact.
+        if filename is not None and files.get(filename) != entries[filename]:
+            refreshed = _publish_generation(base, token, generations, file_ref,
+                                            {filename: entries[filename]}, checks)
+            return refreshed / filename
 
     snapshot.mkdir(parents=True, exist_ok=True)
     _download_files(base, token, snapshot, files, (filename,) if filename is not None else files, checks, force=False)
