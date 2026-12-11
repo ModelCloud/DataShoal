@@ -1207,6 +1207,26 @@ class ParquetTests(unittest.TestCase):
                 self.assertEqual(list(Parquet.load(self.path)), expected)
                 self.assertEqual(Parquet.load(self.path).take(1), expected[:1])
 
+    def test_top_level_repeated_group_with_nested_group(self):
+        # LogicalTypes.md: an unannotated repeated field is a required list of
+        # its type, here a list of structs that contain a struct. Expected rows
+        # are PyArrow 26 reading the same file.
+        Node = parquet.Node
+        bar = Node("bar", 1, None, "", (Node("x", 1, 1, ""),))
+        root = Node("schema", 0, None, "", (Node("foo", 2, None, "", (bar,)), Node("id", 0, 1, "")))
+        foo = ([0, 1, 0, 0], [3, 1, 0, 2], [1])
+        self._write_tree(root, [foo, ([0, 0, 0], [0, 0, 0], [10, 11, 12])], 3)
+        expected = [
+            {"foo": [{"bar": {"x": 1}}, {"bar": None}], "id": 10},
+            {"foo": [], "id": 11},
+            {"foo": [{"bar": {"x": None}}], "id": 12},
+        ]
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+                self.assertEqual(list(Parquet.load(self.path)), expected)
+                self.assertEqual(Parquet.load(self.path, columns=["foo"]).take(1), [{"foo": expected[0]["foo"]}])
+
     def test_native_list_column_rejects_continuing_an_empty_list(self):
         module = _jit.native()
         # Levels for x: [int64?] with an optional x, where definition 1 is an empty list.
