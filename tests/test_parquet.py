@@ -1184,6 +1184,29 @@ class ParquetTests(unittest.TestCase):
                     self.assertEqual(Parquet.load(self.path).collect(), expected)
                     self.assertEqual(list(Parquet.load(self.path)), expected)
 
+    def _write_tree(self, root, columns, count):
+        """Write one row group for an explicit schema tree with explicit leaf levels and values."""
+        with patch.object(parquet, "_writer_node", lambda *args: root), patch.object(
+            parquet, "_shred", lambda *args: iter(columns)
+        ):
+            Parquet.save(self.path, [{}] * count, schema={"unused": "int32"}, row_group_size=count)
+
+    def test_list_whose_repeated_group_holds_one_repeated_field_keeps_that_group(self):
+        # LogicalTypes.md LIST backward-compatibility rule 3: when the repeated
+        # field is a group with one repeated field, the repeated group is the
+        # element type. Expected rows are PyArrow 26 reading the same file.
+        Node = parquet.Node
+        e = Node("e", 2, 1, "")
+        root = Node("schema", 0, None, "", (Node("a", 1, None, "list", (Node("list", 2, None, "", (e,)),)),))
+        # Rows: a = [{e: [1, 2]}, {e: [3]}], a = [{e: []}], a = None.
+        self._write_tree(root, [([0, 2, 1, 0, 0], [3, 3, 3, 2, 0], [1, 2, 3])], 3)
+        expected = [{"a": [{"e": [1, 2]}, {"e": [3]}]}, {"a": [{"e": []}]}, {"a": None}]
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+                self.assertEqual(list(Parquet.load(self.path)), expected)
+                self.assertEqual(Parquet.load(self.path).take(1), expected[:1])
+
     def test_native_list_column_rejects_continuing_an_empty_list(self):
         module = _jit.native()
         # Levels for x: [int64?] with an optional x, where definition 1 is an empty list.
