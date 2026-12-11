@@ -83,12 +83,19 @@ class XetRangesTests(unittest.TestCase):
 class XetReconstructionWindowTests(unittest.TestCase):
     file_id = "ab" * 32
 
-    def reconstruct(self, entries, *, size=131072):
+    def reconstruct(self, entries, *, size=131072, terms=None, padding=0):
         plan = {
             "offset_into_first_range": 0,
-            "terms": [{"hash": "x0", "range": {"start": 0, "end": 1}, "unpacked_length": size}],
+            "terms": terms or [{"hash": "x0", "range": {"start": 0, "end": 1}, "unpacked_length": size}],
             "xorbs": {f"x{i}": [entry] for i, (entry, _) in enumerate(entries)},
         }
+        body = json.dumps(plan).encode() + b" " * padding
+        self.plan_reads = []
+
+        class Plan(io.BytesIO):
+            def read(inner, count=-1):
+                self.plan_reads.append(count)
+                return super().read(count)
         wires = {entry["url"]: wire for entry, wire in entries}
         decoded = []
         lz4 = xet._lz4
@@ -103,10 +110,11 @@ class XetReconstructionWindowTests(unittest.TestCase):
             return Response(wire, {"Content-Range": f"bytes 0-{len(wire) - 1}/{len(wire)}"})
 
         with (
-            patch.object(xet._Session, "request", return_value=io.BytesIO(json.dumps(plan).encode())),
+            patch.object(xet._Session, "request", return_value=Plan(body)),
             patch.object(xet, "_request", side_effect=transfer),
             patch.object(xet, "_lz4", side_effect=counted),
             patch.object(xet, "_RANGE_BYTES", 1 << 20),
+            patch.object(xet, "_PLAN_BYTES", 1 << 16, create=True),
         ):
             try:
                 return b"".join(xet.reconstruct("org/demo", "model", "a" * 40, "w.bin", size, self.file_id, None))
@@ -138,3 +146,28 @@ class XetReconstructionWindowTests(unittest.TestCase):
         entries[0] = self.entry("https://example.invalid/0", [lz4_zeros(131072)] + [raw] * 3)
         with self.assertRaisesRegex(ValueError, "Oversized Xet byte ranges"):
             self.reconstruct(entries)
+
+    def test_plan_body_is_read_within_its_limit(self):
+        entry = self.entry("https://example.invalid/0", [lz4_zeros(131072)])
+        self.assertEqual(self.reconstruct([entry], padding=(1 << 16) - 1024), bytes(131072))
+        with self.assertRaisesRegex(ValueError, "Oversized Xet reconstruction plan"):
+            self.reconstruct([entry], padding=1 << 16)
+        # The plan is never read without a bound, so an endless body cannot fill memory.
+        self.assertTrue(self.plan_reads)
+        self.assertTrue(all(0 <= count <= (1 << 16) + 1 for count in self.plan_reads), self.plan_reads)
+
+    def test_repeated_term_chunks_are_charged_per_visit(self):
+        # 64 empty chunks cost 512 KiB of the 1 MiB decode budget once, but every
+        # term may walk all of them again without producing output.
+        empty = self.entry("https://example.invalid/1", [pack(b"")] * 64)
+        data = self.entry("https://example.invalid/0", [lz4_zeros(131072)])
+        terms = [{"hash": "x1", "range": {"start": 0, "end": 64}, "unpacked_length": 0}] * 200
+        terms.append({"hash": "x0", "range": {"start": 0, "end": 1}, "unpacked_length": 131072})
+        with self.assertRaisesRegex(ValueError, "Oversized Xet reconstruction terms"):
+            self.reconstruct([data, empty], terms=terms)
+
+    def test_repeated_content_within_budget_reconstructs(self):
+        payload = b"r" * 65536
+        entry = self.entry("https://example.invalid/0", [pack(payload)])
+        terms = [{"hash": "x0", "range": {"start": 0, "end": 1}, "unpacked_length": len(payload)}] * 4
+        self.assertEqual(self.reconstruct([entry], size=4 * len(payload), terms=terms), payload * 4)

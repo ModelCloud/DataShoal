@@ -143,20 +143,25 @@ _RANGE_BYTES = 128 << 20
 _WINDOW_BYTES = 8 << 20
 _MIN_CHUNK_BYTES = 8192
 _HEADER_BYTES = 4096
+# A live 8 MiB window plan is about 1 KiB. Even a window split into one term
+# and one signed fetch entry per minimum-size chunk stays near 1 MiB.
+_PLAN_BYTES = 16 << 20
 _CONTENT_RANGE = pcre.compile(r"bytes ([0-9]{1,20})-([0-9]{1,20})/(?:[0-9]{1,20}|\*)")
 
 
 class _Window:
-    """Charge one reconstruction window's transfer and retained chunks before use.
+    """Charge one reconstruction window's transfer, retained chunks and term walk.
 
     A plan may list any number of fetch entries, and LZ4 expands a small range
-    into many full chunks. Both totals share one budget across the window. A
-    chunk costs at least the Xet minimum chunk size so empty chunks are charged.
+    into many full chunks. Terms may also revisit the same retained chunks any
+    number of times. Each total has its own budget across the window. A chunk
+    costs at least the Xet minimum chunk size so empty chunks are charged.
     """
 
     def __init__(self):
         self.fetched = 0
         self.decoded = 0
+        self.visited = 0
 
     def fetch(self, count):
         if count > _RANGE_BYTES - self.fetched:
@@ -168,6 +173,19 @@ class _Window:
         if count > _RANGE_BYTES - self.decoded:
             raise ValueError("Oversized Xet reconstruction window")
         self.decoded += count
+
+    def visit(self, count):
+        count = max(count, _MIN_CHUNK_BYTES)
+        if count > _RANGE_BYTES - self.visited:
+            raise ValueError("Oversized Xet reconstruction terms")
+        self.visited += count
+
+
+def _plan(response):
+    body = response.read(_PLAN_BYTES + 1)
+    if len(body) > _PLAN_BYTES:
+        raise ValueError("Oversized Xet reconstruction plan")
+    return json.loads(body)
 
 
 class _RangeReader:
@@ -293,7 +311,7 @@ def reconstruct(repo, kind, commit, filename, size, file_id, token):
     for start in range(0, size, _WINDOW_BYTES):
         end = min(size, start + _WINDOW_BYTES)
         with session.request(f"/v2/reconstructions/{file_id}", headers={"Range": f"bytes={start}-{end-1}"}) as r:
-            plan = json.load(r)
+            plan = _plan(r)
         chunks = {}
         window = _Window()
         for digest, entries in plan["xorbs"].items():
@@ -307,6 +325,7 @@ def reconstruct(repo, kind, commit, filename, size, file_id, token):
             length = 0
             for i in range(indexes["start"], indexes["end"]):
                 data = chunks[term["hash"], i]
+                window.visit(len(data))
                 length += len(data)
                 offset = min(skip, len(data))
                 skip -= offset
