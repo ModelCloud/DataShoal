@@ -164,6 +164,26 @@ def check_case(rng, root, native, pool):
     with patch.object(_jit, "_module", None):
         assert list(Parquet.load(path)) == rows
 
+    # Mix structs and lists up to the physical schema depth boundary.
+    spec, value = "int32", rng.randrange(-100, 100)
+    depth = 1
+    while depth < 32:
+        if depth < 31 and rng.randrange(2):
+            spec, value = [spec], [value]
+            depth += 2
+        else:
+            spec, value = {"field": spec}, {"field": value}
+            depth += 1
+    nested = [{"x": value}]
+    for backend in (native, None):
+        with patch.object(_jit, "_module", backend):
+            Parquet.save(path, nested, schema={"x": spec})
+            assert Parquet.load(path).collect() == nested
+            assert outcome(
+                lambda: Parquet.save(path, [{"x": [value]}], schema={"x": [spec]})
+            ) == (False, None)
+            assert Parquet.load(path).collect() == nested
+
     # Alter a Parquet payload byte while preserving its index and page structure.
     from test_parquet import ARROW, PARQUET, ROWS
 

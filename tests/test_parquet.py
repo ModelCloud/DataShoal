@@ -104,6 +104,21 @@ class ParquetTests(unittest.TestCase):
         Parquet.save(self.path, [], schema=schema)
         self.assertEqual(list(load(self.path, type="dataset")), [])
 
+    def test_writer_enforces_physical_schema_depth_before_replacing_destination(self):
+        spec, value = {"item": "int32"}, {"item": 7}
+        for _ in range(15):
+            spec, value = [spec], [value]
+        rows = [{"x": value}]
+        for backend in (_jit.native(), None):
+            with self.subTest(native=backend is not None), patch.object(_jit, "_module", backend):
+                Parquet.save(self.path, rows, schema={"x": spec})
+                self.assertEqual(Parquet.load(self.path).collect(), rows)
+                original = self.path.read_bytes()
+
+                with self.assertRaisesRegex(ValueError, "Parquet schema nested too deeply"):
+                    Parquet.save(self.path, [{"outer": rows[0]}], schema={"outer": {"x": spec}})
+                self.assertEqual(self.path.read_bytes(), original)
+
     def test_crc(self):
         data = bytearray(base64.b64decode(PARQUET))
         # Flip a literal in the first dictionary payload.

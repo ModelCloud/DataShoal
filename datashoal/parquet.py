@@ -25,6 +25,9 @@ from ._jit import native
 from ._mapped import mapped_file
 
 
+_MAX_SCHEMA_DEPTH = 32
+
+
 @dataclass
 class Node:
     name: str
@@ -39,7 +42,7 @@ def _schema(entries):
     items = iter(entries)
 
     def branch(depth):
-        if depth > 32:
+        if depth > _MAX_SCHEMA_DEPTH:
             raise ValueError("Parquet schema nested too deeply")
         entry = next(items, None)
         if entry is None:
@@ -640,14 +643,19 @@ def _load_buffers(path, column):
 _TYPES = {"bool": 0, "int32": 1, "int64": 2, "float32": 4, "float64": 5, "binary": 6, "string": 6}
 
 
-def _writer_node(name, spec):
+def _writer_node(name, spec, depth):
+    if depth > _MAX_SCHEMA_DEPTH:
+        raise ValueError("Parquet schema nested too deeply")
     if not isinstance(name, str) or not name:
         raise ValueError("Parquet field names must be nonempty strings")
     if isinstance(spec, list) and len(spec) == 1:
-        wrapper = Node("list", 2, None, "", (_writer_node("element", spec[0]),))
+        # A LIST adds a repeated wrapper between the field and its element.
+        element = _writer_node("element", spec[0], depth + 2)
+        wrapper = Node("list", 2, None, "", (element,))
         return Node(name, 1, None, "list", (wrapper,))
     if isinstance(spec, dict) and spec:
-        return Node(name, 1, None, "", tuple(_writer_node(k, v) for k, v in spec.items()))
+        children = tuple(_writer_node(k, v, depth + 1) for k, v in spec.items())
+        return Node(name, 1, None, "", children)
     if isinstance(spec, str) and spec in _TYPES:
         return Node(name, 1, _TYPES[spec], "string" if spec == "string" else "")
     raise ValueError(f"Unsupported Parquet field {name!r}: {spec!r}")
@@ -785,7 +793,7 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
         or compression not in ("none", "gzip")
     ):
         raise ValueError("Expected a nonempty schema, positive row_group_size and none/gzip compression")
-    root = _writer_node("schema", schema)
+    root = _writer_node("schema", schema, 0)
     leaves = tuple(_paths(root))
     iterator = iter(rows)
     groups = []
