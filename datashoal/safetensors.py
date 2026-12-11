@@ -576,13 +576,15 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
         raise TypeError("limits must be a TensorLimits instance")
     if len(tensors) > limits.max_tensors:
         raise ValueError("SafeTensors tensor count exceeds max_tensors")
-    entries = []
-    total = 0
-    for name, tensor in tensors.items():
-        if not isinstance(name, str) or name == "__metadata__":
-            raise ValueError("Invalid or reserved SafeTensors tensor name")
+    # Validate stored ranges one source shard at a time. A layout too large for
+    # the shared cache would otherwise be parsed again for every copied tensor.
+    stored = {}
+    for tensor in tensors.values():
         if isinstance(tensor, StoredTensor):
-            indexed = layout(tensor.path, limits=limits)
+            stored.setdefault(tensor.path, []).append(tensor)
+    for source_path, group in stored.items():
+        indexed = layout(source_path, limits=limits)
+        for tensor in group:
             entry = indexed.wire.tensors.get(tensor.name)
             if (
                 indexed.identity != tensor.identity
@@ -592,6 +594,14 @@ def _save_archive(path, tensors, *, metadata=None, limits=_DEFAULT_LIMITS, durab
                 or tensor.wire.end - tensor.wire.begin != _extent(tensor.wire.dtype, tensor.wire.shape, limits)
             ):
                 raise ValueError("Invalid stored tensor range")
+        del indexed
+    del stored
+    entries = []
+    total = 0
+    for name, tensor in tensors.items():
+        if not isinstance(name, str) or name == "__metadata__":
+            raise ValueError("Invalid or reserved SafeTensors tensor name")
+        if isinstance(tensor, StoredTensor):
             dtype, shape, payload = tensor.wire.dtype, tensor.wire.shape, tensor
         elif isinstance(tensor, TensorData):
             dtype, shape = tensor.dtype, tensor.shape
