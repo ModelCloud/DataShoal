@@ -587,6 +587,24 @@ class ParquetTests(unittest.TestCase):
             with self.subTest(codec=codec, size=size), self.assertRaises(ValueError):
                 parquet._decompress(compressed, codec, size)
 
+    def test_writer_rejects_a_gzip_page_past_its_packed_limit(self):
+        schema = {"payload": "binary"}
+        original = [{"payload": b"original"}]
+        Parquet.save(self.path, original, schema=schema)
+        before = self.path.read_bytes()
+        with patch.object(parquet, "_MAX_PAGE_BYTES", 32):
+            with self.assertRaisesRegex(ValueError, "packed page"):
+                Parquet.save(self.path, [{"payload": bytes(range(20))}], schema=schema, compression="gzip")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(Parquet.load(self.path).collect(), original)
+
+    def test_projection_worker_threshold_counts_selected_columns(self):
+        rows = [{"id": n, "payload": bytes(64 << 10)} for n in range(80)]
+        Parquet.save(self.path, rows, schema={"id": "int32", "payload": "binary"}, row_group_size=1)
+        with patch.object(parquet, "_reader_pool", side_effect=AssertionError("unexpected prefetch")):
+            result = Parquet.load(self.path, columns=["id"]).collect()
+        self.assertEqual(result, [{"id": n} for n in range(len(rows))])
+
     def test_parallel_collection_and_numeric_buffers(self):
 
         rows = [{"id": i, "words": [str(i), None]} for i in range(33)]
