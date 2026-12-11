@@ -397,6 +397,40 @@ static PyObject *lz4(PyObject *self, PyObject *args) {
     return NULL;
 }
 
+// Undo Xet BG4 byte grouping: lane k holds bytes k, k + 4, ... of one chunk, and
+// the first size % 4 lanes hold one extra byte. Input is bounded by one Xet chunk.
+static PyObject *bg4(PyObject *self, PyObject *args) {
+    PyObject *data;
+    if (!PyArg_ParseTuple(args, "S:bg4", &data))
+        return NULL;
+    Py_ssize_t size = PyBytes_GET_SIZE(data);
+    if (size > 131072) {
+        PyErr_SetString(PyExc_ValueError, "Invalid Xet BG4 size");
+        return NULL;
+    }
+    PyObject *result = PyBytes_FromStringAndSize(NULL, size);
+    if (!result)
+        return NULL;
+    uint8_t *out = (uint8_t *)PyBytes_AS_STRING(result);
+    const uint8_t *src = (const uint8_t *)PyBytes_AS_STRING(data);
+    size_t whole = (size_t)size / 4, extra = (size_t)size % 4;
+    DS_NOGIL_BEGIN(size)
+    const uint8_t *lane[4];
+    lane[0] = src;
+    for (size_t k = 1; k < 4; k++)
+        lane[k] = lane[k - 1] + whole + (k - 1 < extra);
+    for (size_t i = 0; i < whole; i++) {
+        out[4 * i] = lane[0][i];
+        out[4 * i + 1] = lane[1][i];
+        out[4 * i + 2] = lane[2][i];
+        out[4 * i + 3] = lane[3][i];
+    }
+    for (size_t k = 0; k < extra; k++)
+        out[4 * whole + k] = lane[k][whole];
+    DS_NOGIL_END
+    return result;
+}
+
 #include "unicode.h"
 #include "parquet.h"
 #include "arrow.h"
@@ -425,6 +459,7 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"snappy", pq_snappy, METH_VARARGS, NULL},
                                 {"blake3_keyed", keyed, METH_VARARGS, NULL},
                                 {"chunk_boundary", boundary, METH_VARARGS, NULL},
+                                {"bg4", bg4, METH_VARARGS, NULL},
                                 {"lz4", lz4, METH_VARARGS, NULL},
                                 {NULL, NULL, 0, NULL}};
 static PyModuleDef_Slot slots[] = {

@@ -114,6 +114,27 @@ def _lz4(frame, expected):
 _lz4 = native_call(_lz4, "lz4")
 
 
+def _bg4(data):
+    # Xet BG4 stores byte k, k + 4, ... of a chunk in lane k, lanes in order;
+    # the first size % 4 lanes hold one extra byte. Like native bg4, accept
+    # immutable bytes within one Xet chunk's bounds.
+    if not isinstance(data, bytes):
+        raise TypeError(f"bg4() argument 1 must be bytes, not {type(data).__name__}")
+    size = len(data)
+    if size > 131072:
+        raise ValueError("Invalid Xet BG4 size")
+    result = bytearray(size)
+    start = 0
+    for lane in range(4):
+        end = start + (size + 3 - lane) // 4
+        result[lane::4] = data[start:end]
+        start = end
+    return bytes(result)
+
+
+_bg4 = native_call(_bg4, "bg4")
+
+
 def _chunk(reader, window=None):
     header = _exact(reader, 8)
     size = int.from_bytes(header[1:4], "little")
@@ -128,15 +149,7 @@ def _chunk(reader, window=None):
         data = _lz4(data, expected)
     if len(data) != expected:
         raise ValueError("Invalid Xet chunk size")
-    if mode == 2:
-        result = bytearray(expected)
-        start = 0
-        for lane in range(4):
-            end = start + (expected + 3 - lane) // 4
-            result[lane::4] = data[start:end]
-            start = end
-        return bytes(result)
-    return data
+    return _bg4(data) if mode == 2 else data
 
 
 _RANGE_BYTES = 128 << 20
