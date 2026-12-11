@@ -2,6 +2,7 @@
 
 """Native ModelScope model and dataset downloads using its repository API."""
 
+import errno
 import hashlib
 import json
 import os
@@ -115,8 +116,9 @@ def _matches(path, entry, checks):
             return False
     try:
         hub._write(marker, json.dumps([entry[1], identity]).encode())
-    except PermissionError:
-        pass  # Read-only shared caches still work.
+    except OSError as error:
+        if not isinstance(error, PermissionError) and error.errno != errno.EROFS:
+            raise
     return True
 
 

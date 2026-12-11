@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import threading
 import hashlib
+import errno
 import io
 import json
 import os
@@ -48,6 +49,19 @@ class ModelScopeTests(unittest.TestCase):
                 path.write_bytes(b"X"*len(self.body))
                 with self.assertRaises(FileNotFoundError):
                     fetch("demo/shoal", path.name)
+
+    def test_usable_offline_cache_does_not_require_marker_writes(self):
+        with patch.object(modelscope, "_get", side_effect=self.response):
+            cached = load("demo/shoal", type="model", provider="modelscope", download=True)
+        for marker in cached.parent.parent.joinpath("datashoal-verified").glob("*"):
+            marker.unlink()
+        with (
+            patch.object(modelscope, "_get", side_effect=AssertionError("unexpected network")),
+            patch.object(modelscope.hub, "_write", side_effect=OSError(errno.EROFS, "read-only cache")),
+        ):
+            self.assertEqual(load("demo/shoal", type="model", provider="modelscope"), cached)
+            self.assertEqual(load("demo/shoal", type="model", file="train.jsonl", provider="modelscope"),
+                             cached / "train.jsonl")
 
     def test_force_refreshes_complete_snapshot(self):
         def fetch(download):
