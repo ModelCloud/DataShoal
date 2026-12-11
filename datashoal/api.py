@@ -42,7 +42,8 @@ def _cached_split(repo, split, config, commit, token, force, *, offline):
     directories = {config, f"{config}/data", f"data/{config}"}
     if config == "default":
         directories.update({".", "data"})
-    if manifest.is_file():
+    has_tree = manifest.is_file()
+    if has_tree:
         listing = json.loads(manifest.read_bytes())
         if listing.get("format_version") != 1:
             return None
@@ -66,7 +67,7 @@ def _cached_split(repo, split, config, commit, token, force, *, offline):
             continue
         key = (path.parent, match[2], match[3], match[4])
         local = snapshot / path
-        if not force and (not local.is_file() or (meta is not None and local.stat().st_size != meta["size"])):
+        if not force and (not local.is_file() or (has_tree and local.stat().st_size != meta["size"])):
             return None
         groups.setdefault(key, []).append((int(match[1] or 0), local, meta))
     if len(groups) == 1:
