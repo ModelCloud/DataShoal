@@ -163,7 +163,7 @@ def load(source, *, type, file=None, split=None, config="default", revision=None
         if path.is_dir():
             raise ValueError("Select a SafeTensors shard by filename")
         return _load_archive(path, limits=_DEFAULT_LIMITS if limits is None else limits)
-    return _read(path) if type == "dataset" and path.is_file() else path
+    return _read(path) if type == "dataset" and (path.is_file() or path.is_fifo()) else path
 
 
 class Parquet:
