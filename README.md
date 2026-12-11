@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors -->
 
-<h1 align="center"><img src="assets/datashoal-banner.webp" alt="DataShoal — data for LLM workflows"></h1>
+<h1 align="center"><img src="https://raw.githubusercontent.com/ModelCloud/DataShoal/main/assets/datashoal-banner.webp" alt="DataShoal — data for LLM workflows"></h1>
 
 DataShoal is a fast, lightweight data ingestion and processing library for LLM modeling and quantization. It provides reusable building blocks for streaming calibration data, reading and writing checkpoint weights, moving model artifacts, and rendering source and chat templates. Local and cached reads work offline by default. The runtime uses LogBar for logging and PyPcre for all regular expressions. [LogBar](https://github.com/ModelCloud/LogBar) · [PyPcre](https://github.com/ModelCloud/PyPcre)
 

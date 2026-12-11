@@ -4,9 +4,12 @@
 
 import base64
 import csv
+import gzip
 import hashlib
 import io
+import os
 import tarfile
+import time
 import tomllib
 import zipfile
 from pathlib import Path
@@ -57,9 +60,12 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         writer.writerow((name, f"sha256={digest}", len(data)))
     writer.writerow((f"{info}/RECORD", "", ""))
     files[f"{info}/RECORD"] = record.getvalue().encode("utf-8")
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    timestamp = time.gmtime(max(315532800, int(epoch)))[:6] if epoch is not None else None
     with zipfile.ZipFile(Path(wheel_directory) / filename, "w", zipfile.ZIP_DEFLATED) as wheel:
         for name, data in files.items():
-            wheel.writestr(name, data)
+            member = name if timestamp is None else zipfile.ZipInfo(name, timestamp)
+            wheel.writestr(member, data, compress_type=zipfile.ZIP_DEFLATED)
     return filename
 
 
@@ -67,11 +73,23 @@ def build_sdist(sdist_directory, config_settings=None):
     filename = f"{DIST}.tar.gz"
     paths = [ROOT / name for name in ("pyproject.toml", "README.md", "build_backend.py")]
     paths.extend(_sources())
-    with tarfile.open(Path(sdist_directory) / filename, "w:gz") as archive:
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    timestamp = int(epoch) if epoch is not None else None
+
+    def normalize(member):
+        if timestamp is not None:
+            member.mtime = timestamp
+            member.uid = member.gid = 0
+            member.uname = member.gname = ""
+            member.mode = 0o644
+        return member
+
+    with gzip.GzipFile(Path(sdist_directory) / filename, "wb", mtime=timestamp) as compressed, \
+            tarfile.open(fileobj=compressed, mode="w") as archive:
         for path in paths:
-            archive.add(path, arcname=f"{DIST}/{path.relative_to(ROOT).as_posix()}")
+            archive.add(path, arcname=f"{DIST}/{path.relative_to(ROOT).as_posix()}", filter=normalize)
         metadata = _metadata()
         entry = tarfile.TarInfo(f"{DIST}/PKG-INFO")
         entry.size = len(metadata)
-        archive.addfile(entry, io.BytesIO(metadata))
+        archive.addfile(normalize(entry), io.BytesIO(metadata))
     return filename
