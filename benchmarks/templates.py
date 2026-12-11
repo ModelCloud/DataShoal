@@ -1,18 +1,33 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
-"""Compare warmed renderers on 810 equivalent CUDA declarations."""
+"""Benchmark source-template compilation and warmed rendering."""
 
 import platform
 from random import Random
 from statistics import median
 from time import perf_counter_ns
+from timeit import repeat
 from unittest.mock import patch
 
 from jinja2 import StrictUndefined
 from jinja2 import Template as JinjaTemplate
 
 from datashoal._jit import native
+from datashoal._template_fallback import template_compile
 from datashoal.templates import Template
+
+
+def benchmark_compile(accelerator):
+    compilers = (("C11", accelerator.template_compile), ("Python", template_compile))
+    print("Compile source (median of 7 runs of 10, milliseconds per template)")
+    for tags in (500, 4000):
+        for label, literal in (("ASCII", "a"), ("UTF-8", "é")):
+            source = (literal + "{{x}}") * tags
+            times = {
+                name: median(repeat(lambda: compile_source(source), number=10, repeat=7)) * 100
+                for name, compile_source in compilers
+            }
+            print(f"{tags:5d} {label:5s}  C11 {times['C11']:.3f} ms  Python {times['Python']:.3f} ms")
 
 
 def main():
@@ -27,7 +42,8 @@ def main():
          "tile": 16 + index % 4 * 16, "stages": 1 + index % 5}
         for index in range(810)
     ]
-    if native() is None:
+    accelerator = native()
+    if accelerator is None:
         raise SystemExit("The native accelerator is required for the renderer comparison")
     with patch("datashoal.templates.native", return_value=None):
         portable = Template(source)
@@ -48,6 +64,7 @@ def main():
     print(f"{platform.machine()} Python {platform.python_version()} (101 warm renders)")
     for name, times in samples.items():
         print(f"{name}: {median(times) / 1e6:.2f} ms")
+    benchmark_compile(accelerator)
 
 
 if __name__ == "__main__":

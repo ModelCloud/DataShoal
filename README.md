@@ -171,6 +171,18 @@ The PyArrow and HF Datasets rows use DataShoal's full package count. PyArrow's 7
 
 ‡ The template row counts DataShoal's C11 and Python implementations of the supported subset and the public wrapper. Jinja2's source count covers its full Python package. For the same template, the DataShoal C11 backend took **1.17 ms** and the Python fallback took **10.96 ms**, a **9.37× speedup** with compilation.
 
+## Source-template compilation
+
+Median milliseconds per compiled template, lower is better. Apple M5 Ultra,
+macOS arm64, CPython 3.14.10, and PyPcre 0.7.0. [Benchmark method and command](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#source-template-compilation)
+
+| Source | C11 compiler | Python fallback |
+| --- | ---: | ---: |
+| 500 ASCII tags | 0.015 ms | 0.420 ms |
+| 500 tags with a non-ASCII literal before each tag | 0.015 ms | 0.432 ms |
+| 4,000 ASCII tags | 0.120 ms | 3.427 ms |
+| 4,000 tags with a non-ASCII literal before each tag | 0.115 ms | 3.332 ms |
+
 ## Parquet benchmarks
 
 Each cell shows **elapsed time / peak process memory** for the same Python chat records. Lower is better for both. Streaming consumed 1,024 rows at a time.

@@ -28,6 +28,11 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(Template("{% for x in xs %}{% for x in x %}{{ x }}{% endfor %}{% endfor %}")
                          .render(xs=[[1, 2], [3]]), "123")
 
+    def test_multibyte_source_across_tags_and_trims(self):
+        body = "é😀 \r\n {{- x -}} \t {# λ {{ignored}} -#} \n 終"
+        source = "{% if enabled %}" + body * 400 + "{% endif %}\r\n"
+        self.assertEqual(Template(source).render(enabled=True, x="β"), "é😀β終" * 400)
+
     def test_unsupported_syntax_cannot_execute_or_load_code(self):
         for source in ("{{ value() }}", "{{ obj.__class__ }}", "{% include target %}", "{{ obj[0] }}",
                        "{{ obj | safe }}", "{{ a + b }}", "{% set a = b %}", "{% elif a %}",
