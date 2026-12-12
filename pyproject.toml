@@ -11,7 +11,7 @@ version = "0.1.6"
 description = "Low-level data ingestion and processing for LLM modeling and quantization"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["logbar>=0.4.16", "pypcre>=0.9.0"]
+dependencies = ["logbar>=0.4.16", "pypcre>=0.9.1"]
 # CPython only: the required native extension uses the CPython C API and is compiled
 # from the shipped C11 sources on first use (see README "Install").
 classifiers = [
