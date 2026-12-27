@@ -197,6 +197,17 @@ class NativeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _native.lz4(frame, 1)
 
+    def test_binary_levels_full_groups_and_tail(self):
+        packed = bytes(range(256))
+        # Three repeated ones offset the packed output. Header 513 encodes 256 groups.
+        data = bytes([6, 1, 129, 4]) + packed
+        expected = bytes([1] * 3 + [(b >> j) & 1 for b in packed for j in range(8)])
+        for trimmed in range(17):
+            count = len(expected) - trimmed
+            self.assertEqual(_native.binary_levels(data, count), expected[:count])
+            with self.assertRaises(ValueError):
+                _native.binary_levels(data[:-1], count)
+
     def test_binary_levels_and_snappy_bounds(self):
         self.assertEqual(_native.binary_levels(bytes([3, 5]), 3), bytes([1, 0, 1]))
         self.assertEqual(_native.binary_levels(bytes([4, 1, 2, 0]), 3), bytes([1, 1, 0]))

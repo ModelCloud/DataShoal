@@ -483,22 +483,19 @@ static PyObject *pq_binary_levels(PyObject *self, PyObject *args) {
             const uint8_t *next = pq_packed_run_end(p, end, n, 1);
             if (!next)
                 goto invalid;
-            while (p < next && pos < count) {
-                unsigned bits = *p++;
-                if (count - pos >= 8) {
-                    // Spread bit j into byte j as 0 or 1 in one multiply.
-                    uint64_t v = ((uint64_t)bits * UINT64_C(0x0101010101010101)) &
-                                 UINT64_C(0x8040201008040201);
-                    v = ((v + UINT64_C(0x7F7F7F7F7F7F7F7F)) >> 7) & UINT64_C(0x0101010101010101);
-                    for (unsigned j = 0; j < 8; ++j)
-                        out[pos + j] = (uint8_t)(v >> (8 * j));
-                    pos += 8;
-                    continue;
-                }
-                unsigned length = (unsigned)(count - pos);
-                for (unsigned j = 0; j < length; ++j)
-                    out[pos + j] = (bits >> j) & 1;
-                pos += length;
+            // Keep the full groups branch-free so the compiler can vectorize
+            // expansion. Only the final requested group may need a short write.
+            Py_ssize_t groups = Py_MIN(next - p, (count - pos) / 8);
+            for (Py_ssize_t i = 0; i < groups; ++i) {
+                unsigned bits = p[i];
+                for (unsigned j = 0; j < 8; ++j)
+                    out[pos + 8 * i + j] = (bits >> j) & 1;
+            }
+            pos += 8 * groups;
+            if (p + groups < next && pos < count) {
+                unsigned bits = p[groups];
+                for (unsigned j = 0; pos < count; ++j)
+                    out[pos++] = (bits >> j) & 1;
             }
             p = next;
         } else {
