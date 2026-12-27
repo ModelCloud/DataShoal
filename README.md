@@ -320,6 +320,17 @@ The file test uses the PyArrow settings above with one integer column
 | Integer file to rows, 16 entries | 43.48 | 43.87 |
 | Integer file to rows, 256 entries | 43.31 | 43.55 |
 
+For binary definition and repetition levels, decode 65,535 levels from one
+packed run of 8,192 bytes of `0x96`. Each of 30 alternating rounds averages
+250 native calls including result release. The end-to-end control uses the
+nullable mixed Boolean file above, one read per round. Both use the same
+host and Python version. File throughput changed by less than 1%.
+
+| Workload | 859669a (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Native binary level expansion | 9,012.89 | 26,713.53 |
+| Boolean file to rows, `i % 3 == 0` | 42.12 | 42.53 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
