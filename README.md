@@ -444,6 +444,18 @@ for 30 alternating rounds gave these medians. All values matched PyArrow.
 | Optional int64, 96 rows per group | 17.53 | 18.81 |
 | Required int64, 96 rows per group | 17.07 | 18.28 |
 
+Required flat columns omit both level streams. Passing their values directly
+to the buffer decoder gave the following medians over 30 alternating rounds
+using the same 65,535-value inputs. Optional columns are included as controls.
+All four outputs matched PyArrow.
+
+| Operation | 4e05294 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 1,093.76 | 1,103.73 |
+| Required int64, one group | 886.85 | 902.37 |
+| Optional int64, 96 rows per group | 18.96 | 18.87 |
+| Required int64, 96 rows per group | 18.31 | 19.25 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

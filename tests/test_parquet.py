@@ -1809,6 +1809,29 @@ class ParquetTests(unittest.TestCase):
             result = Parquet.load(self.path, columns=["id"]).collect()
         self.assertEqual(result, [{"id": n} for n in range(len(rows))])
 
+    def test_required_numeric_buffers_validate_absent_levels(self):
+        path = (parquet.Node("id", 0, 2, ""),)
+        for repetition, definition in ((0, 0), (1, 0), (0, 1)):
+            info = [(i, _compact.I32, value) for i, value in enumerate(
+                (1, 0, 1, 0, definition, repetition), 1
+            )]
+            header = _compact.encode([
+                (1, _compact.I32, 3), (2, _compact.I32, 8),
+                (3, _compact.I32, 8), (8, _compact.STRUCT, info),
+            ])
+            chunk = header + pack("<q", 42)
+            meta = {4: 0, 5: 1, 6: 8, 7: len(chunk), 9: 4}
+            file = io.BytesIO(b"PAR1" + chunk)
+            pages = parquet._pages(file, meta, path, 4 + len(chunk), buffers=True)
+            with patch.object(parquet, "_levels", side_effect=AssertionError):
+                if repetition or definition:
+                    with self.assertRaisesRegex(ValueError, "Unexpected Parquet levels"):
+                        list(pages)
+                else:
+                    page, = pages
+                    self.assertEqual(list(page[2]), [42])
+                    self.assertTrue(page[2].readonly)
+
     def test_small_numeric_pages_reuse_header_read(self):
         rows = [{"id": i} for i in range(97)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=96)
