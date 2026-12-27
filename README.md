@@ -245,14 +245,20 @@ The 9-bit case exercises the general path.
 | Decode 9-bit to integers | 8.669 | 8.637 |
 
 Public API throughput on the same host with CPython 3.13.15, median of 30
-alternating rounds. Higher is better. Use a single uncompressed row group
-of 65,535 rows with one Boolean column, null when `i % 11 == 0` and otherwise
-`i % 3 == 0` for zero-based row index `i`. Both writers produced identical files.
+alternating rounds. Higher is better. Use one uncompressed row group of 65,535
+rows with a single nullable column. For zero-based row index `i`, store null
+when `i % 11 == 0`. Otherwise use `i % 3 == 0` for Boolean, `i` for int64 and
+`str(i)` for string. Read with `Parquet.load(path).collect()` and write with
+`Parquet.save`. Both versions produced identical files and matched PyArrow.
 
-| Operation | acacdb1 (million rows/s) | Updated (million rows/s) |
+| Operation | 12eff45 (million rows/s) | Updated (million rows/s) |
 | --- | ---: | ---: |
-| `Parquet.save` to file | 17.00 | 22.82 |
-| `Parquet.load(...).collect()` to rows | 23.90 | 26.98 |
+| Boolean rows to file | 21.87 | 20.80 |
+| Boolean file to rows | 26.19 | 39.93 |
+| int64 rows to file | 18.98 | 19.49 |
+| int64 file to rows | 23.09 | 35.25 |
+| String rows to file | 19.21 | 18.96 |
+| String file to rows | 22.96 | 33.10 |
 
 ## Attributions and citations 📚
 

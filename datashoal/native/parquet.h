@@ -643,7 +643,6 @@ static PyObject *pq_record_at(PyObject *names, PyObject *columns, Py_ssize_t i) 
     return row;
 }
 
-// Assemble projected columns in one pass while keeping the names shared.
 // Flat optional columns have one definition byte per row and no value for nulls.
 static PyObject *pq_expand_nulls(PyObject *self, PyObject *args) {
     PyObject *defs, *values;
@@ -673,6 +672,7 @@ invalid:
     return pq_invalid("Invalid optional column");
 }
 
+// Assemble projected columns in one pass while keeping the names shared.
 // All inputs are snapshots owned by the decoder.
 static PyObject *pq_records(PyObject *self, PyObject *args) {
     PyObject *names, *columns;
