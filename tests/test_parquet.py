@@ -2003,8 +2003,8 @@ class ParquetTests(unittest.TestCase):
                 list(parquet._pages(io.BytesIO(corrupt), meta, leaves[0], footer, buffer_layout=layout))
 
     def test_small_numeric_pages_reuse_header_read(self):
-        rows = [{"id": i} for i in range(257)]
-        Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=256)
+        rows = [{"id": i} for i in range(1280)]
+        Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=1024)
         with self.path.open("rb") as file:
             _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
             layout = parquet._buffer_layout(leaves[0][0])
@@ -2019,7 +2019,7 @@ class ParquetTests(unittest.TestCase):
                 self.assertIsNone(page[0])
                 self.assertIsNone(page[1])
                 self.assertEqual(len(page[2]), group[3])
-        self.assertEqual([v for b in Parquet.load_buffers(self.path, "id") for v in b], list(range(257)))
+        self.assertEqual([v for b in Parquet.load_buffers(self.path, "id") for v in b], list(range(1280)))
 
     def test_plain_numeric_buffer_widths_and_truncated_views(self):
         for kind, fmt in ((1, "i"), (2, "q"), (4, "f"), (5, "d")):
