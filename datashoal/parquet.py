@@ -744,36 +744,38 @@ def _metadata(file, columns):
     groups = _struct(metadata, "metadata", (3,)).get(4)
     if not isinstance(groups, list):
         raise ValueError("Invalid Parquet row groups")
-    for group in groups:
-        if not isinstance(_struct(group, "row group", (2, 3)).get(1), list):
-            raise ValueError("Invalid Parquet row group")
-        for chunk in group[1]:
-            meta = _struct(chunk, "column chunk").get(3)
-            if not isinstance(_struct(meta, "column metadata", (1, 4, 5, 6, 7, 9), (11,)).get(3), list):
-                raise ValueError("Invalid Parquet column metadata")
     root = _schema(metadata.get(2))
     names = [n.name for n in root.children]
     selected = names if columns is None else columns
     if set(selected) - set(names):
         raise ValueError("Unknown projected Parquet column")
     leaves = list(_paths(root))
-    if any(
-        g[3] < 0
-        or len(g[1]) != len(leaves)
-        or any(c[3][5] < g[3] or c[3][6] < 0 for c in g[1])
-        or sum(c[3][6] for c in g[1]) != g[2]
-        for g in groups
-    ):
-        raise ValueError("Invalid Parquet row group counts")
-    if sum(g[3] for g in groups) != metadata[3]:
+    total_rows = 0
+    extents = []
+    for group in groups:
+        chunks = _struct(group, "row group", (2, 3)).get(1)
+        if not isinstance(chunks, list):
+            raise ValueError("Invalid Parquet row group")
+        rows = group[3]
+        if rows < 0 or len(chunks) != len(leaves):
+            raise ValueError("Invalid Parquet row group counts")
+        total_rows += rows
+        decoded_bytes = 0
+        for chunk in chunks:
+            meta = _struct(chunk, "column chunk").get(3)
+            if not isinstance(_struct(meta, "column metadata", (1, 4, 5, 6, 7, 9), (11,)).get(3), list):
+                raise ValueError("Invalid Parquet column metadata")
+            if meta[5] < rows or meta[6] < 0:
+                raise ValueError("Invalid Parquet row group counts")
+            decoded_bytes += meta[6]
+            if meta[7] and not chunk.get(1):
+                extents.append((_chunk_start(meta), meta[7]))
+        if decoded_bytes != group[2]:
+            raise ValueError("Invalid Parquet row group counts")
+    if total_rows != metadata[3]:
         raise ValueError("Parquet row count mismatch")
-    # Each local column chunk owns its pages. Shared or overlapping extents
-    # would let footer entries of a few bytes each decode one page repeatedly.
-    extents = sorted(
-        (_chunk_start(meta), meta[7])
-        for meta in (chunk[3] for group in groups for chunk in group[1] if not chunk.get(1))
-        if meta[7]
-    )
+    # Each local chunk owns its pages. Overlap could decode one page repeatedly.
+    extents.sort()
     previous = 4
     for start, size in extents:
         if size < 0 or start < previous or size > footer - start:

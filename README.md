@@ -479,6 +479,18 @@ inputs matched PyArrow. Results are medians of 30 alternating rounds.
 | Optional int64, 96 rows per group | 20.73 | 25.18 |
 | Required int64, 96 rows per group | 19.12 | 22.79 |
 
+The footer reader now checks row counts, adds uncompressed sizes and
+collects local chunk extents in one pass over the row groups. The same
+65,535-value inputs matched PyArrow over 30 alternating benchmark rounds.
+The table reports median throughput.
+
+| Operation | b0fc0f7 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 1,137.26 | 1,138.91 |
+| Required int64, one group | 816.21 | 825.21 |
+| Optional int64, 96 rows per group | 25.03 | 26.81 |
+| Required int64, 96 rows per group | 23.22 | 24.83 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
