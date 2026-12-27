@@ -112,6 +112,21 @@ def lz4_program(rng, size=None):
     return bytes(frame), bytes(out)
 
 class NativeTests(unittest.TestCase):
+    def test_complete_dictionary_packed_runs(self):
+        for width in (2, 4, 8):
+            dictionary = tuple(object() for _ in range(1 << width))
+            indices = [(i * 37 + 3) % len(dictionary) for i in range(16)]
+            packed = sum(value << (i * width) for i, value in enumerate(indices))
+            # One repeated index before the packed run offsets the output.
+            data = bytes([width, 2, 0, 5]) + packed.to_bytes(2 * width, "little")
+            for count in range(1, 17):
+                expected = tuple(dictionary[i] for i in [0] + indices[:count])
+                self.assertEqual(_native.dictionary_values(data, dictionary, count + 1), expected)
+                with self.assertRaises(ValueError):
+                    _native.dictionary_values(data[:-1], dictionary, count + 1)
+            with self.assertRaises(ValueError):
+                _native.dictionary_values(data, dictionary[:3], 17)
+
     def test_one_bit_dictionary_tail(self):
         dictionary = (object(), object())
         data = bytes([1, 5, 0x96, 0xff])

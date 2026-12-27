@@ -886,6 +886,24 @@ fail:
     return NULL;
 }
 
+// For complete dictionaries every lane is valid. Read only the requested
+// indices from the last byte, even when the run includes padding.
+static inline void pq_expand_dictionary(PyObject *result, PyObject *dictionary, const uint8_t *p,
+                                        Py_ssize_t pos, Py_ssize_t limit, unsigned width) {
+    const unsigned lanes = 8 / width, mask = (1u << width) - 1;
+    while (limit - pos >= lanes) {
+        unsigned byte = *p++;
+        for (unsigned j = 0; j < lanes; j++) {
+            unsigned idx = (byte >> (j * width)) & mask;
+            PyTuple_SET_ITEM(result, pos++, Py_NewRef(PyTuple_GET_ITEM(dictionary, idx)));
+        }
+    }
+    for (unsigned j = 0; pos < limit; j++) {
+        unsigned idx = (*p >> (j * width)) & mask;
+        PyTuple_SET_ITEM(result, pos++, Py_NewRef(PyTuple_GET_ITEM(dictionary, idx)));
+    }
+}
+
 // Decode dictionary indices directly into the immutable values column.
 static PyObject *pq_dictionary_values(PyObject *self, PyObject *args) {
     PyObject *data, *dictionary;
@@ -933,6 +951,16 @@ static PyObject *pq_dictionary_values(PyObject *self, PyObject *args) {
                     for (unsigned bit = 0; bit < 8; bit++)
                         PyTuple_SET_ITEM(result, pos++, Py_NewRef(pair[(byte >> bit) & 1]));
                 }
+            } else if (size > mask && (width == 2 || width == 4 || width == 8)) {
+                if (width == 2)
+                    pq_expand_dictionary(result, dictionary, p, pos, limit, 2);
+                else if (width == 4)
+                    pq_expand_dictionary(result, dictionary, p, pos, limit, 4);
+                else
+                    pq_expand_dictionary(result, dictionary, p, pos, limit, 8);
+                pos = limit;
+                p = next;
+                continue;
             }
             while (pos < limit) {
                 while (bits < width) {
