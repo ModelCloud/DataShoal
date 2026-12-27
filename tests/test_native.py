@@ -117,13 +117,15 @@ class NativeTests(unittest.TestCase):
         from datashoal._jit import oracles
 
         rng = random.Random(421)
-        for width in (1, 2, 3):
-            for count in range(255, 273):
+        for width in range(1, 9):
+            threshold = max(256, 16 << width)
+            for count in range(threshold - 1, threshold + 17):
                 levels = [rng.randrange(1 << width) for _ in range(count)]
                 encoded = oracles.encode_levels(levels, width)
                 self.assertEqual(_native.encode_levels(levels, width), encoded)
-                # These counts fit a single header byte. Omit all padding bytes.
-                raw = bytes(encoded[1:1 + (count * width + 7) // 8])
+                # Strip the variable-length header and omit all padding bytes.
+                payload = encoded[-((count + 7) // 8 * width):]
+                raw = payload[:(count * width + 7) // 8]
                 self.assertEqual(_native.unpack_bits(raw, width, count), levels)
                 with self.assertRaises(ValueError):
                     _native.unpack_bits(raw[:-1], width, count)

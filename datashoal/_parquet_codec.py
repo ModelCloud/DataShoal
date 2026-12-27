@@ -70,6 +70,25 @@ def pack_arrays(values, text):
     return bytes(out)
 
 
+def pack_bools(values):
+    _tuples(values)
+    if len(values) > _MAX_VALUES:
+        raise ValueError("Oversized Parquet run")
+    if any(type(v) is not bool for v in values):
+        raise TypeError("Expected booleans")
+    return bytes(
+        sum(v << i for i, v in enumerate(values[start : start + 8]))
+        for start in range(0, len(values), 8)
+    )
+
+
+def unpack_bools(data, count):
+    _bytes(data)
+    if not 0 <= count <= _MAX_VALUES or len(data) != (count + 7) // 8:
+        raise ValueError("Invalid PLAIN boolean page")
+    return [bool(data[i // 8] & (1 << (i % 8))) for i in range(count)]
+
+
 def unpack_bits(data, width, count):
     _bytes(data)
     if not 0 <= width <= 32 or not 0 <= count <= _MAX_VALUES or (width * count + 7) // 8 > len(data):
@@ -290,6 +309,8 @@ def split_struct(values, defs, names):
 byte_arrays = native_call(byte_arrays)
 encode_levels = native_call(encode_levels)
 pack_arrays = native_call(pack_arrays)
+pack_bools = native_call(pack_bools)
+unpack_bools = native_call(unpack_bools)
 records = native_call(records)
 snappy = native_call(snappy)
 unpack_bits = native_call(unpack_bits)

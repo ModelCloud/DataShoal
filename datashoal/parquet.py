@@ -129,7 +129,7 @@ def _plain(data, count, node, *, buffers=False, padded=False):
     if kind == 6:
         return codec.byte_arrays(data, count, node.annotation == "string")
     if kind == 0 and len(data) == (count + 7) // 8:
-        return list(map(bool, codec.unpack_bits(data, 1, count)))
+        return codec.unpack_bools(data, count)
     if kind in _NUMBERS:
         fmt = _number_format(node)
         if len(data) == count * struct.calcsize("<" + fmt):
@@ -1087,12 +1087,10 @@ def _write_column(file, column, path, compression):
     if leaf.physical == 6:
         body = codec.pack_arrays(present, leaf.annotation == "string")
     elif leaf.physical == 0:
-        if any(type(v) is not bool for v in present):
-            raise TypeError(f"Expected booleans for {leaf.name}")
-        # PLAIN booleans use the same padded LSB-first bits as a single
-        # width-one packed run, without its variable-length run header.
-        size = (len(present) + 7) // 8
-        body = codec.encode_levels(present, 1)[-size:] if size else b""
+        try:
+            body = codec.pack_bools(tuple(present))
+        except TypeError:
+            raise TypeError(f"Expected booleans for {leaf.name}") from None
     else:
         fmt = _NUMBERS[leaf.physical]
         try:

@@ -440,6 +440,8 @@ static PyObject *bg4(PyObject *self, PyObject *args) {
 static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NULL},
                                 {"arrow_values", arrow_values, METH_VARARGS, NULL},
                                 {"binary_levels", pq_binary_levels, METH_VARARGS, NULL},
+                                {"pack_bools", pq_pack_bools, METH_O, NULL},
+                                {"unpack_bools", pq_unpack_bools, METH_VARARGS, NULL},
                                 {"encode_levels", pq_encode_levels, METH_VARARGS, NULL},
                                 {"pack_arrays", pq_pack_arrays, METH_VARARGS, NULL},
                                 {"unpack_bits", pq_unpack_bits, METH_VARARGS, NULL},
