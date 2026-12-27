@@ -1816,9 +1816,11 @@ class ParquetTests(unittest.TestCase):
             _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
             for group in groups:
                 meta = group[1][0][3]
-                with patch.object(file, "read", wraps=file.read) as read:
+                with patch.object(file, "read", wraps=file.read) as read, \
+                        patch.object(file, "seek", wraps=file.seek) as seek:
                     page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
                 self.assertEqual(read.call_count, 1)
+                seek.assert_called_once_with(parquet._chunk_start(meta))
                 self.assertIsNone(page[0])
                 self.assertIsNone(page[1])
                 self.assertEqual(len(page[2]), group[3])
