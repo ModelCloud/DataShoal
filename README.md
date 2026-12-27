@@ -566,6 +566,19 @@ medians of 30 alternating rounds. The gzip input has a null every seventh row.
 | Read buffers, one group | 1,237.47 | 1,263.33 |
 | Read buffers, 96 rows per group | 34.27 | 34.50 |
 
+The writer prepares the column paths, level depths and fixed metadata
+once per file. All three 65,535-value files matched the baseline byte for
+byte and decoded correctly in PyArrow. Results are medians of four runs with
+30 alternating rounds each. The gzip input has a null every seventh row.
+
+| Operation | a5cd1ad (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 47.24 | 46.30 |
+| Encode, 96 rows per group | 10.94 | 11.58 |
+| Encode, gzip with nulls, 96 rows per group | 2.68 | 2.72 |
+| Read buffers, one group | 1,194.50 | 1,143.97 |
+| Read buffers, 96 rows per group | 34.52 | 34.13 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
