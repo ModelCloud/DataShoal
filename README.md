@@ -304,6 +304,22 @@ includes row construction and uses the nullable mixed Boolean input above.
 | Native dictionary expansion | 1,140.97 | 2,372.32 |
 | Boolean file to rows, `i % 3 == 0` | 41.76 | 42.92 |
 
+Wider complete dictionaries use the same host and 30-round timing method.
+For each width `w`, decode 65,535 integer indices from a packed run of
+`8192 * w` bytes of `0x96` with dictionary `tuple(range(1 << w))`.
+The file test uses the PyArrow settings above with one integer column
+`i % (1 << w)` and checks all rows against PyArrow.
+
+| Workload | 37ad0c0 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Native dictionary, 1 bit (control) | 2,379.46 | 2,368.68 |
+| Native dictionary, 2 bits | 871.37 | 1,580.75 |
+| Native dictionary, 4 bits | 963.46 | 1,479.62 |
+| Native dictionary, 8 bits | 947.21 | 1,311.26 |
+| Integer file to rows, 4 entries | 43.60 | 44.03 |
+| Integer file to rows, 16 entries | 43.48 | 43.87 |
+| Integer file to rows, 256 entries | 43.31 | 43.55 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
