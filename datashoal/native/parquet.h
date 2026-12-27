@@ -149,6 +149,20 @@ static PyObject *pq_pack_arrays(PyObject *self, PyObject *args) {
     return dest;
 }
 
+// Full bytes have independent lanes. Keep the partial final byte bounded by count.
+static inline void pq_expand_levels(PyObject *result, PyObject **values, const uint8_t *p,
+                                    Py_ssize_t count, unsigned width) {
+    const unsigned lanes = 8 / width, mask = (1u << width) - 1;
+    Py_ssize_t i = 0;
+    for (; i + lanes <= count; i += lanes) {
+        unsigned byte = *p++;
+        for (unsigned j = 0; j < lanes; ++j)
+            PyList_SET_ITEM(result, i + j, Py_NewRef(values[(byte >> (j * width)) & mask]));
+    }
+    for (unsigned j = 0; i < count; ++i, ++j)
+        PyList_SET_ITEM(result, i, Py_NewRef(values[(*p >> (j * width)) & mask]));
+}
+
 static PyObject *pq_unpack_bits(PyObject *self, PyObject *args) {
     PyObject *data;
     int width;
@@ -170,14 +184,13 @@ static PyObject *pq_unpack_bits(PyObject *self, PyObject *args) {
         for (int j = 0; j <= (int)mask; ++j)
             if (!(values[j] = PyLong_FromLong(j)))
                 goto fail;
-        for (Py_ssize_t i = 0; i < count; ++i) {
-            while (bits < width) {
-                acc |= (uint64_t)*p++ << bits;
-                bits += 8;
-            }
-            PyList_SET_ITEM(result, i, Py_NewRef(values[acc & mask]));
-            acc >>= width;
-            bits -= width;
+        if (width == 1)
+            pq_expand_levels(result, values, p, count, 1);
+        else if (width == 2)
+            pq_expand_levels(result, values, p, count, 2);
+        else {
+            for (Py_ssize_t i = 0; i < count; ++i)
+                PyList_SET_ITEM(result, i, Py_NewRef(values[0]));
         }
         for (int j = 0; j < 4; ++j)
             Py_XDECREF(values[j]);
@@ -443,6 +456,30 @@ invalid:
     return pq_invalid("Invalid binary repetition levels");
 }
 
+#if PY_VERSION_HEX >= 0x030C0000
+// Pack eight values into width bytes. On a miss, restart that group in
+// the generic loop so subclasses, invalid values and padding keep their semantics.
+static inline Py_ssize_t pq_pack_small(PyObject *items, Py_ssize_t count, uint8_t *out, unsigned width) {
+    const unsigned lanes = 8;
+    Py_ssize_t i = 0;
+    for (; i + lanes <= count; i += lanes) {
+        uint32_t packed = 0;
+        for (unsigned j = 0; j < lanes; ++j) {
+            PyObject *item = PyTuple_GET_ITEM(items, i + j);
+            if ((!PyLong_CheckExact(item) && !PyBool_Check(item)) || !PyUnstable_Long_IsCompact((PyLongObject *)item))
+                return i;
+            size_t value = (size_t)PyUnstable_Long_CompactValue((PyLongObject *)item);
+            if (value >= (1u << width))
+                return i;
+            packed |= (uint32_t)value << (width * j);
+        }
+        for (unsigned j = 0; j < width; ++j)
+            *out++ = (uint8_t)(packed >> (8 * j));
+    }
+    return i;
+}
+#endif
+
 static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
     PyObject *sequence;
     int width;
@@ -477,7 +514,17 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
     out += len;
     uint64_t acc = 0;
     int bits = 0;
-    for (Py_ssize_t i = 0; i < groups * 8; ++i) {
+    Py_ssize_t start = 0;
+#if PY_VERSION_HEX >= 0x030C0000
+    if (width == 1)
+        start = pq_pack_small(items, count, out, 1);
+    else if (width == 2)
+        start = pq_pack_small(items, count, out, 2);
+    else if (width == 3)
+        start = pq_pack_small(items, count, out, 3);
+    out += start * width / 8;
+#endif
+    for (Py_ssize_t i = start; i < groups * 8; ++i) {
         unsigned long value = 0;
         if (i < count) {
             PyObject *item = PyTuple_GET_ITEM(items, i);

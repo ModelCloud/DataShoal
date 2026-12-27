@@ -214,6 +214,38 @@ Speedup of the current JIT accelerator over the previous release on identical in
 
 String, dictionary and record assembly spend their time creating Python objects and stay within 5% of the previous release. Text packing no longer attaches a cached UTF-8 copy to every non-ASCII input string. That copy previously kept 15.3 MiB alive after writing a 15.7 MiB file. Measured on x86-64 with CPython 3.14.4. [Reproduce with `benchmarks/native.py`](https://github.com/ModelCloud/DataShoal/wiki/Runtime-and-Performance#native-accelerator)
 
+### Parquet bit packing
+
+Apple M5 Ultra, warm JIT, 65,535 values per call. The native comparison uses
+CPython 3.14.10 and reports median nanoseconds per item over 11 alternating
+rounds of 100 calls. Lower is better. For each width, use
+`random.Random(42).randrange(1 << width)` with one generator per input list.
+Encode with `encode_levels` and decode the payload after its three-byte header
+with `unpack_bits`. The Boolean case casts the one-bit values to bool.
+
+| Operation | 2382626 (ns/item) | Updated (ns/item) |
+| --- | ---: | ---: |
+| Encode 1-bit to bytes | 1.374 | 1.033 |
+| Decode 1-bit to integers | 1.186 | 0.838 |
+| Encode 2-bit to bytes | 1.329 | 1.042 |
+| Decode 2-bit to integers | 1.224 | 0.816 |
+| Encode 3-bit to bytes | 1.401 | 1.046 |
+| Decode 3-bit to integers | 1.961 | 1.959 |
+| Encode 8-bit to bytes | 1.486 | 1.531 |
+| Decode 8-bit to integers | 1.732 | 1.732 |
+| Encode Booleans to bytes | 2.011 | 1.077 |
+| Decode Boolean bits to integers | 1.189 | 0.837 |
+
+Public API throughput on the same host with CPython 3.13.15, median of 30
+alternating rounds. Higher is better. Use a single uncompressed row group
+of 65,535 rows with one Boolean column, null when `i % 11 == 0` and otherwise
+`i % 3 == 0` for zero-based row index `i`. Both writers produced identical files.
+
+| Operation | 2382626 (million rows/s) | Updated (million rows/s) |
+| --- | ---: | ---: |
+| `Parquet.save` to file | 10.18 | 15.34 |
+| `Parquet.load(...).collect()` to rows | 22.82 | 23.06 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
