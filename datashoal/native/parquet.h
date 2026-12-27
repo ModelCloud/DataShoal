@@ -811,6 +811,15 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
     PyObject *columns = PyTuple_New(width);
     if (!columns)
         return NULL;
+    // Flat columns only emit levels zero and one. Share these integers
+    // across all cells and avoid converting a parent level on each row.
+    PyObject *binary[2] = {NULL, NULL};
+    if (flat) {
+        binary[0] = PyLong_FromLong(0);
+        binary[1] = PyLong_FromLong(1);
+        if (!binary[0] || !binary[1])
+            goto fail;
+    }
     for (Py_ssize_t j = 0; j < width; j++) {
         PyObject *values = PyList_New(flat ? 0 : n), *defs = PyList_New(n);
         if (!values || !defs) {
@@ -825,18 +834,21 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
     }
     for (Py_ssize_t i = 0; i < n; i++) {
         PyObject *row = PyTuple_GET_ITEM(rows, i);
-        if (row != Py_None && !PyDict_Check(row)) {
-            pq_invalid("Expected a struct mapping");
-            goto fail;
-        }
-        long level = flat ? 0 : PyLong_AsLong(PyTuple_GET_ITEM(levels, i));
-        if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_OverflowError))
-            goto fail;
-        // A huge integer is an invalid level like any other out-of-range value.
-        if (PyErr_Occurred() || level < 0 || level >= INT32_MAX) {
-            PyErr_Clear();
-            pq_invalid("Invalid struct level");
-            goto fail;
+        long level = 0;
+        if (!flat) {
+            if (row != Py_None && !PyDict_Check(row)) {
+                pq_invalid("Expected a struct mapping");
+                goto fail;
+            }
+            level = PyLong_AsLong(PyTuple_GET_ITEM(levels, i));
+            if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_OverflowError))
+                goto fail;
+            // A huge integer is an invalid level like any other out-of-range value.
+            if (PyErr_Occurred() || level < 0 || level >= INT32_MAX) {
+                PyErr_Clear();
+                pq_invalid("Invalid struct level");
+                goto fail;
+            }
         }
         Py_ssize_t found = 0;
         for (Py_ssize_t j = 0; j < width; j++) {
@@ -867,7 +879,7 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
             } else {
                 PyList_SET_ITEM(values, i, v);
             }
-            PyObject *d = PyLong_FromLong(level + present);
+            PyObject *d = flat ? Py_NewRef(binary[present]) : PyLong_FromLong(level + present);
             if (!d)
                 goto fail;
             PyList_SET_ITEM(PyTuple_GET_ITEM(pair, 1), i, d);
@@ -877,10 +889,13 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
             goto fail;
         }
     }
-    return columns;
+    goto done;
 fail:
-    Py_DECREF(columns);
-    return NULL;
+    Py_CLEAR(columns);
+done:
+    Py_XDECREF(binary[0]);
+    Py_XDECREF(binary[1]);
+    return columns;
 }
 
 // For complete dictionaries every lane is valid. Read only the requested
