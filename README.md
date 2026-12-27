@@ -525,6 +525,20 @@ medians of 30 alternating rounds.
 | Optional int64, 96 rows per group | 33.30 | 34.19 |
 | Required int64, 96 rows per group | 29.32 | 30.03 |
 
+The writer reuses serialized PLAIN headers for matching counts and sizes
+and shares dense V1 level prefixes with the reader. All files matched the
+baseline byte for byte and decoded correctly in PyArrow. Medians cover
+30 alternating rounds of 65,535 int64 values. The gzip input has a null
+every seventh row. The uncompressed inputs also serve as read controls.
+
+| Operation | e3c9fb4 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 46.72 | 48.08 |
+| Encode, 96 rows per group | 7.67 | 9.40 |
+| Encode, gzip with nulls, 96 rows per group | 2.44 | 2.57 |
+| Read buffers, one group | 1,157.78 | 1,135.63 |
+| Read buffers, 96 rows per group | 34.50 | 34.18 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
