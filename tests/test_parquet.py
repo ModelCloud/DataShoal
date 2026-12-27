@@ -1939,7 +1939,7 @@ class ParquetTests(unittest.TestCase):
             chunk = header + pack("<q", 42)
             meta = {4: 0, 5: 1, 6: 8, 7: len(chunk), 9: 4}
             file = io.BytesIO(b"PAR1" + chunk)
-            pages = parquet._pages(file, meta, path, 4 + len(chunk), buffers=True)
+            pages = parquet._pages(file, meta, path, 4 + len(chunk), buffer_layout=parquet._buffer_layout(path[0]))
             with patch.object(parquet, "_levels", side_effect=AssertionError):
                 if repetition or definition:
                     with self.assertRaisesRegex(ValueError, "Unexpected Parquet levels"):
@@ -1974,37 +1974,46 @@ class ParquetTests(unittest.TestCase):
                 self.assertGreater(read.call_count, 0)
                 self.assertLess(read.call_count, len(pages))
 
+    def test_numeric_buffer_layout_reused_across_groups(self):
+        Parquet.save(self.path, [{"id": i} for i in range(17)], schema={"id": "int32"}, row_group_size=4)
+        with patch.object(parquet, "_number_format", wraps=parquet._number_format) as fmt:
+            pages = list(Parquet.load_buffers(self.path, "id"))
+        fmt.assert_called_once()
+        self.assertEqual([v for page in pages for v in page], list(range(17)))
+
     def test_small_numeric_pages_require_exact_header_and_budget(self):
         Parquet.save(self.path, [{"id": 42}], schema={"id": "int64"})
         with self.path.open("rb") as file:
             _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
+            layout = parquet._buffer_layout(leaves[0][0])
             meta = groups[0][1][0][3]
             with patch.object(parquet, "native") as module:
-                page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
+                page, = parquet._pages(file, meta, leaves[0], footer, buffer_layout=layout)
                 module.assert_not_called()
                 self.assertEqual(list(page[2]), [42])
             with patch.object(parquet, "sys", byteorder="big"):
-                page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
+                page, = parquet._pages(file, meta, leaves[0], footer, buffer_layout=layout)
                 self.assertEqual(page[2], (42,))
             with self.assertRaisesRegex(ValueError, "page extent"):
-                list(parquet._pages(file, {**meta, 6: 1}, leaves[0], footer, buffers=True))
+                list(parquet._pages(file, {**meta, 6: 1}, leaves[0], footer, buffer_layout=layout))
             file.seek(0)
             corrupt = bytearray(file.read())
             corrupt[meta[9] + 1] = 6  # V2 page type without a V2 header
             with self.assertRaisesRegex(ValueError, "page header"):
-                list(parquet._pages(io.BytesIO(corrupt), meta, leaves[0], footer, buffers=True))
+                list(parquet._pages(io.BytesIO(corrupt), meta, leaves[0], footer, buffer_layout=layout))
 
     def test_small_numeric_pages_reuse_header_read(self):
         rows = [{"id": i} for i in range(97)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=96)
         with self.path.open("rb") as file:
             _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
+            layout = parquet._buffer_layout(leaves[0][0])
             for group in groups:
                 meta = group[1][0][3]
                 with patch.object(file, "read", wraps=file.read) as read, \
                         patch.object(file, "seek", wraps=file.seek) as seek, \
                         patch.object(parquet, "_levels", side_effect=AssertionError):
-                    page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
+                    page, = parquet._pages(file, meta, leaves[0], footer, buffer_layout=layout)
                 self.assertEqual(read.call_count, 1)
                 seek.assert_called_once_with(parquet._chunk_start(meta))
                 self.assertIsNone(page[0])
