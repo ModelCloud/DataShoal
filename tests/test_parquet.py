@@ -522,6 +522,22 @@ class ParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected struct field"):
                 module.split_struct(({"unexpected": 1},), None, names)
 
+    def test_writer_tracks_packed_offsets_across_columns_and_groups(self):
+        rows = [{"id": i, "text": "abc" * (i * 50)} for i in range(5)]
+        schema = {"id": "int64", "text": "string"}
+        write_column = parquet._write_column
+
+        def checked(file, column, layout, compression, offset):
+            self.assertEqual(file.tell(), offset)
+            chunk, size, packed = write_column(file, column, layout, compression, offset)
+            self.assertEqual(file.tell(), offset + packed)
+            return chunk, size, packed
+
+        for compression in ("none", "gzip"):
+            with patch.object(parquet, "_write_column", checked):
+                Parquet.save(self.path, rows, schema=schema, row_group_size=2, compression=compression)
+            self.assertEqual(Parquet.load(self.path).collect(), rows)
+
     def test_flat_writer_missing_values_and_atomic_failure(self):
         schema = {"i": "int64", "s": "string", "b": "bool"}
         rows = [{"i": 0, "s": "", "b": False}, {"s": None}, {}, {"i": -1, "s": "ok", "b": True}]
@@ -630,9 +646,9 @@ class ParquetTests(unittest.TestCase):
         write_column = parquet._write_column
         for offset in (0, -1, -(1 << 40)):
             def with_dictionary_offset(*args, offset=offset):
-                chunk, size = write_column(*args)
+                chunk, size, packed = write_column(*args)
                 chunk[1][2].append((11, _compact.I64, offset))
-                return chunk, size
+                return chunk, size, packed
 
             with patch.object(parquet, "_write_column", with_dictionary_offset):
                 Parquet.save(self.path, rows, schema=schema, row_group_size=2)
@@ -646,9 +662,9 @@ class ParquetTests(unittest.TestCase):
                     )
         # A positive dictionary offset is still where reading starts.
         def misplaced(*args):
-            chunk, size = write_column(*args)
+            chunk, size, packed = write_column(*args)
             chunk[1][2].append((11, _compact.I64, chunk[1][2][-1][2] - 1))
-            return chunk, size
+            return chunk, size, packed
 
         with patch.object(parquet, "_write_column", misplaced):
             Parquet.save(self.path, rows, schema=schema, row_group_size=2)

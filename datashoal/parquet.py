@@ -1176,7 +1176,7 @@ def _column_levels(reps, defs, present, maxrep, maxdef):
     return data
 
 
-def _write_column(file, column, layout, compression):
+def _write_column(file, column, layout, compression, offset):
     reps, defs, present = column
     leaf, maxrep, maxdef, fields = layout
     # A dense flat column can write the cached level bytes directly.
@@ -1207,20 +1207,20 @@ def _write_column(file, column, layout, compression):
     if packed_size > _MAX_PAGE_BYTES:
         raise ValueError("Parquet packed page too large, reduce row_group_size")
     header = _plain_header(len(defs), raw_size, packed_size)
-    offset = file.tell()
     file.write(header)
     if data:
         file.write(data)
     file.write(body)
+    packed_size += len(header)
     size = len(header) + raw_size
     meta = [
         *fields,
         (5, I64, len(defs)),
         (6, I64, size),
-        (7, I64, len(header) + packed_size),
+        (7, I64, packed_size),
         (9, I64, offset),
     ]
-    return [(2, I64, offset), (3, STRUCT, meta)], size
+    return [(2, I64, offset), (3, STRUCT, meta)], size, packed_size
 
 
 def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
@@ -1255,7 +1255,7 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     iterator = iter(rows)
     owned = closing(iterator) if iterator is not rows and hasattr(iterator, "close") else nullcontext()
     with owned, _atomic(path) as file:
-        file.write(b"PAR1")
+        offset = file.write(b"PAR1")
         while batch := tuple(islice(iterator, row_group_size)):
             zeros = None
             if not flat:
@@ -1266,7 +1266,8 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
             chunks = []
             group_size = 0
             for layout, column in zip(layouts, columns, strict=True):
-                chunk, size = _write_column(file, column, layout, codec_id)
+                chunk, size, packed = _write_column(file, column, layout, codec_id, offset)
+                offset += packed
                 chunks.append(chunk)
                 group_size += size
             group = [(1, LIST, (STRUCT, chunks)), (2, I64, group_size), (3, I64, len(batch))]
