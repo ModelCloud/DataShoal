@@ -601,6 +601,17 @@ Rates are medians of three runs with 30 alternating rounds per run.
 | Encode, 96 rows per group | 12.99 | 13.26 |
 | Encode, gzip with nulls, 96 rows per group | 2.78 | 2.80 |
 
+Each Parquet column chunk uses the same PLAIN and RLE encoding IDs. The
+writer emits their compact list as three fixed bytes. The three files above
+matched the previous writer byte for byte and decoded correctly in PyArrow.
+Rates are medians of three runs with 30 alternating rounds each.
+
+| Operation | a019737 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 45.94 | 48.15 |
+| Encode, 96 rows per group | 13.16 | 13.53 |
+| Encode, gzip with nulls, 96 rows per group | 2.74 | 2.74 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
