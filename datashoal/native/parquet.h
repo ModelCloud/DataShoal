@@ -924,6 +924,16 @@ static PyObject *pq_dictionary_values(PyObject *self, PyObject *args) {
             uint64_t acc = 0;
             unsigned bits = 0;
             Py_ssize_t limit = pos + (Py_ssize_t)Py_MIN(run * 8, (uint64_t)(count - pos));
+            // A complete one-bit dictionary makes both indices valid.
+            // Expand whole bytes here and leave padding to the bounded tail.
+            if (width == 1 && size >= 2) {
+                PyObject *pair[] = {PyTuple_GET_ITEM(dictionary, 0), PyTuple_GET_ITEM(dictionary, 1)};
+                while (limit - pos >= 8) {
+                    unsigned byte = *p++;
+                    for (unsigned bit = 0; bit < 8; bit++)
+                        PyTuple_SET_ITEM(result, pos++, Py_NewRef(pair[(byte >> bit) & 1]));
+                }
+            }
             while (pos < limit) {
                 while (bits < width) {
                     acc |= (uint64_t)*p++ << bits;
