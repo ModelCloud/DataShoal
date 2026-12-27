@@ -433,6 +433,17 @@ values and matched PyArrow. Results are medians of 30 alternating rounds.
 | Optional int64, 96 rows per group | 15.27 | 16.95 |
 | Required int64, 96 rows per group | 15.04 | 16.71 |
 
+Tracking the next page offset from the header and payload lengths avoids
+extra seeks and position queries. Repeating the same 65,535-value benchmark
+for 30 alternating rounds gave these medians. All values matched PyArrow.
+
+| Operation | 23d3db8 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 983.65 | 1,020.66 |
+| Required int64, one group | 860.41 | 873.32 |
+| Optional int64, 96 rows per group | 17.53 | 18.81 |
+| Required int64, 96 rows per group | 17.07 | 18.28 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

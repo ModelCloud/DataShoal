@@ -261,11 +261,12 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
                 head, used = module.compact_fields(probe)
             except EOFError:
                 continue
-            file.seek(pos + used)
+            payload_start = pos + used
             break
         else:
             file.seek(pos)
             head = thrift.fields(_HeaderReader(file, end))
+            payload_start = file.tell()
             probe, used = b"", 0
         _struct(head, "page header", (1, 2, 3), (4,))
         page, size, packed = head[1], head[2], head[3]
@@ -274,23 +275,22 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
             info = _struct(head.get(field), "page header", required)
             if page == 3 and not isinstance(info.get(7, True), bool):
                 raise ValueError("Invalid Parquet page header")
-        if not 0 <= packed <= min(_MAX_PAGE_BYTES, end - file.tell()) or not 0 <= size <= min(
+        if not 0 <= packed <= min(_MAX_PAGE_BYTES, end - payload_start) or not 0 <= size <= min(
             _MAX_PAGE_BYTES, decoded_budget
         ):
             raise ValueError("Invalid Parquet page extent")
         decoded_budget -= size
-        # Small pages often fit entirely in the header probe. Reuse those
-        # bytes and advance the cursor just as a payload read would.
+        # Each header probe seeks to pos. Only reposition for a separate payload read.
         if packed <= len(probe) - used:
             data = probe[used : used + packed]
-            file.seek(file.tell() + packed)
         else:
+            file.seek(payload_start)
             data = thrift.exact(file, packed)
         if 4 in head and zlib.crc32(data) != head[4] & 0xFFFFFFFF:
             raise ValueError("Parquet page CRC mismatch")
         if page in (0, 2):
             data = _decompress(data, meta[4], size)
-        pos = file.tell()
+        pos = payload_start + packed
         if page == 1:  # INDEX_PAGE
             continue
         if page == 2:
