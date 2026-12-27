@@ -665,6 +665,16 @@ same 65,535 int64 values as PyArrow. Rates are medians of three runs with
 | Read buffers, one group | 1,059.51 | 1,088.83 |
 | Read buffers, 96 rows per group | 47.82 | 51.25 |
 
+The buffer reader now prepares definition depth, byte width and numeric
+format once per projected flat column. Both layouts matched PyArrow on
+65,535 int64 values. Rates are medians of three runs with 30 alternating
+rounds each.
+
+| Operation | 6f26fca (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Read buffers, one group | 1,161.21 | 1,171.99 |
+| Read buffers, 96 rows per group | 52.13 | 54.32 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

@@ -260,11 +260,21 @@ def _dense_page_prefix(count, width):
     return _plain_header(count, size, size) + levels
 
 
-def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
-    maxdef = maxrep = 0
-    for node in path:
-        maxdef += node.repetition != 0
-        maxrep += node.repetition == 2
+def _buffer_layout(node):
+    # Flat numeric columns have no repetition levels and at most one definition level.
+    return node.repetition, _NUMBER_WIDTHS[node.physical], _number_format(node)
+
+
+def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
+    buffers = buffer_layout is not None
+    if not buffers:
+        maxdef = maxrep = 0
+        for node in path:
+            maxdef += node.repetition != 0
+            maxrep += node.repetition == 2
+    else:
+        maxdef, width, fmt = buffer_layout
+        maxrep = 0
     if not meta[5] and not meta[7] and not meta.get(11):
         # PyArrow writes a chunk without values and pages at offset 0.
         return
@@ -289,12 +299,11 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
                     and type(probe) is bytes and len(probe) == meta[7]
                     and len(probe) <= decoded_budget and len(probe) <= _MAX_PAGE_BYTES
                 ):
-                    width = _NUMBER_WIDTHS[path[-1].physical]
                     prefix = _dense_page_prefix(remaining, width)
                     if len(probe) == len(prefix) + remaining * width and probe.startswith(prefix):
                         payload = memoryview(probe)[len(prefix):]
                         if sys.byteorder == "little":
-                            values = payload.cast(_number_format(path[-1]))
+                            values = payload.cast(fmt)
                         else:
                             values = _plain(payload, remaining, path[-1], buffers=True)
                         yield None, None, values, maxdef
@@ -1058,6 +1067,7 @@ def _load_buffers(path, column):
         ):
             raise ValueError("Expected a flat numeric Parquet column")
         column_path = [column.encode()]
+        layout = _buffer_layout(node)
         # Consecutive tiny chunks can share positional reads. Restrict
         # read-ahead to single-column files to preserve projection.
         buffered = (
@@ -1075,11 +1085,13 @@ def _load_buffers(path, column):
                     or meta[5] != group[3]
                 ):
                     raise ValueError("Invalid numeric Parquet column")
-                for _, defs, values, _ in _pages(reader, meta, leaf, footer, buffers=True, padded_plain=padded_plain):
+                for _, defs, values, _ in _pages(
+                    reader, meta, leaf, footer, buffer_layout=layout, padded_plain=padded_plain
+                ):
                     if defs is not None and len(values) != len(defs):
                         raise ValueError("Numeric page buffers require non-null values")
                     if not isinstance(values, memoryview):
-                        values = memoryview(array(_number_format(node), values)).toreadonly()
+                        values = memoryview(array(layout[2], values)).toreadonly()
                     yield values
 
 
