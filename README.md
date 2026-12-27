@@ -468,6 +468,17 @@ rounds include required columns as controls.
 | Optional int64, 96 rows per group | 18.76 | 20.68 |
 | Required int64, 96 rows per group | 19.33 | 19.06 |
 
+Direct loops check required and optional integer fields without allocating
+generators for every header and metadata record. The same 65,535-value
+inputs matched PyArrow. Results are medians of 30 alternating rounds.
+
+| Operation | 8f45abb (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 1,122.26 | 1,143.88 |
+| Required int64, one group | 863.48 | 909.95 |
+| Optional int64, 96 rows per group | 20.73 | 25.18 |
+| Required int64, 96 rows per group | 19.12 | 22.79 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
