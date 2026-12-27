@@ -698,6 +698,19 @@ three runs of 30 alternating rounds. Single-group timings varied.
 | Read buffers, 1,024 rows per group | 204.19 | 320.59 |
 | Read buffers, one group | 1,117.87 | 1,148.90 |
 
+For single-column files with at least eight small groups, numeric buffer
+reads now use at least 64 KiB of read-ahead. CPython 3.13 defaults to
+8 KiB. CPython 3.14 already uses a larger buffer. All 65,535 int64 values
+matched PyArrow in each layout. Rates are medians of three CPython 3.13
+runs with 30 alternating rounds each. Single-group timings varied.
+
+| Operation | aa894bb (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Read buffers, 96 rows per group | 53.25 | 55.05 |
+| Read buffers, 256 rows per group | 120.44 | 127.64 |
+| Read buffers, 1,024 rows per group | 319.81 | 319.29 |
+| Read buffers, one group | 1,153.97 | 1,180.37 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

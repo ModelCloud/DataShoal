@@ -1076,7 +1076,12 @@ def _load_buffers(path, column):
             len(leaves) == 1 and len(groups) > 1
             and groups[0][1][index][3][7] < io.DEFAULT_BUFFER_SIZE
         )
-        with (io.BufferedReader(file) if buffered else nullcontext(file)) as reader:
+        # Older interpreters default to 8 KiB. Amortize positional reads
+        # across more small groups when at least eight groups are available.
+        buffer_size = io.DEFAULT_BUFFER_SIZE
+        if len(groups) >= 8:
+            buffer_size = max(buffer_size, 65536)
+        with (io.BufferedReader(file, buffer_size) if buffered else nullcontext(file)) as reader:
             for group in groups:
                 chunk = group[1][index]
                 meta = chunk[3]
