@@ -276,7 +276,6 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     decoded_budget = meta[6]
     dictionary = None
     while pos < end:
-        module = native()
         # Statistics can make page headers several KiB even for small groups.
         for budget in (1024, 8192, 65536):
             file.seek(pos)
@@ -294,8 +293,13 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
                     prefix = _dense_page_prefix(remaining, width)
                     if len(probe) == len(prefix) + remaining * width and probe.startswith(prefix):
                         payload = memoryview(probe)[len(prefix):]
-                        yield None, None, _plain(payload, remaining, path[-1], buffers=True), maxdef
+                        if sys.byteorder == "little":
+                            values = payload.cast(_number_format(path[-1]))
+                        else:
+                            values = _plain(payload, remaining, path[-1], buffers=True)
+                        yield None, None, values, maxdef
                         return
+                module = native()
                 head, used = module.compact_fields(probe)
             except EOFError:
                 continue
@@ -303,6 +307,7 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
             break
         else:
             file.seek(pos)
+            module = native()
             head = thrift.fields(_HeaderReader(file, end))
             payload_start = file.tell()
             probe, used = b"", 0

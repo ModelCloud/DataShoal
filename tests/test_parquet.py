@@ -1981,8 +1981,11 @@ class ParquetTests(unittest.TestCase):
             meta = groups[0][1][0][3]
             with patch.object(parquet, "native") as module:
                 page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
-                module.return_value.compact_fields.assert_not_called()
+                module.assert_not_called()
                 self.assertEqual(list(page[2]), [42])
+            with patch.object(parquet, "sys", byteorder="big"):
+                page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
+                self.assertEqual(page[2], (42,))
             with self.assertRaisesRegex(ValueError, "page extent"):
                 list(parquet._pages(file, {**meta, 6: 1}, leaves[0], footer, buffers=True))
             file.seek(0)
