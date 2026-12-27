@@ -451,6 +451,7 @@ static PyMethodDef methods[] = {{"byte_arrays", pq_byte_arrays, METH_VARARGS, NU
                                 {"split_struct", pq_split_struct, METH_VARARGS, NULL},
                                 {"compact_fields", pq_fields, METH_O, NULL},
                                 {"list_column", pq_list_column, METH_VARARGS, NULL},
+                                {"expand_nulls", pq_expand_nulls, METH_VARARGS, NULL},
                                 {"records", pq_records, METH_VARARGS, NULL},
                                 {"snappy_region", pq_snappy_region, METH_VARARGS, NULL},
                                 {"wire_check_header", st_header_limits, METH_VARARGS, NULL},

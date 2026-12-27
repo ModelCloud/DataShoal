@@ -431,10 +431,7 @@ def _assemble(selected, leaves, pages, count, batch_size, row_limit):
         if len(path) == 1:
             if len(defs) != count:
                 raise ValueError("Invalid flat Parquet column length")
-            if defs.count(maximum) != count:
-                values = iter(values)
-                values = [next(values) if d == maximum else None for d in defs]
-            columns[name] = tuple(values)
+            columns[name] = _flat_values(defs, values, maximum)
         elif not _repeated(path):
             columns[name] = _struct_column(
                 path[0], [leaves[i] for i in indices], [pages[i] for i in indices], count, row_limit
@@ -483,14 +480,17 @@ def _assemble(selected, leaves, pages, count, batch_size, row_limit):
         yield codec.records(names, values, start, min(size, stop - start))
 
 
+def _flat_values(defs, values, maximum):
+    values = tuple(values)
+    if maximum == 1 and len(values) != len(defs):
+        return codec.expand_nulls(defs, values)
+    return values
+
+
 def _flat_pages(pages):
     """Yield one tuple per page of a flat column, with None for null slots."""
     for _, defs, values, maximum in pages:
-        if defs.count(maximum) == len(defs):
-            yield values if type(values) is tuple else tuple(values)
-        else:
-            values = iter(values)
-            yield tuple([next(values) if d == maximum else None for d in defs])
+        yield _flat_values(defs, values, maximum)
 
 
 def _flat_batches(selected, paths, columns, count, batch_size, row_limit):
