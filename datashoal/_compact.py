@@ -7,6 +7,8 @@ import sys
 
 BOOL, BYTE, I16, I32, I64, DOUBLE, BINARY, LIST, SET, MAP, STRUCT = 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
 
+_INTEGER_TYPES = (I16, I32, I64)
+
 # Match the budgets in native/compact.h.
 MAX_METADATA_ITEMS = 1 << 20
 _MAX_LIST_ITEMS = 1_000_000
@@ -68,7 +70,7 @@ def _value(stream, kind, depth, budget):
         return kind == 1
     if kind == BYTE:
         return int.from_bytes(exact(stream, 1), "little", signed=True)
-    if kind in (I16, I32, I64):
+    if kind in _INTEGER_TYPES:
         n = uint(stream)
         return (n >> 1) ^ -(n & 1)
     if kind == DOUBLE:
@@ -150,7 +152,7 @@ def _remaining_value_items(kind, value, budget):
 
 
 def _encode_value(kind, value, out, max_bytes):
-    if kind in (I16, I32, I64):
+    if kind in _INTEGER_TYPES:
         _append_varint(out, value * 2 if value >= 0 else -value * 2 - 1)
     elif kind == BINARY:
         _append_varint(out, len(value))

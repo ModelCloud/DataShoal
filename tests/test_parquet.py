@@ -1797,6 +1797,15 @@ class ParquetTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "column chunk extents"):
                                 read()
 
+    def test_writer_prepares_column_layouts_once_per_file(self):
+        rows = [{"id": i, "tags": [i, None] if i % 2 else []} for i in range(9)]
+        schema = {"id": "int64", "tags": ["int32"]}
+        for compression in ("none", "gzip"):
+            with patch.object(parquet, "_column_layout", wraps=parquet._column_layout) as layout:
+                Parquet.save(self.path, rows, schema=schema, row_group_size=2, compression=compression)
+            self.assertEqual(layout.call_count, 2)
+            self.assertEqual(Parquet.load(self.path).collect(), rows)
+
     def test_compact_writer_varint_boundaries_and_size_budget(self):
         values = [0, 63, -64, 64, -65, 8191, -8192, 8192, -(1 << 63), (1 << 63) - 1]
         for length in (14, 15, 127, 128):

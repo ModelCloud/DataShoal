@@ -1094,12 +1094,10 @@ def _schema_entries(node, root=False):
         yield from _schema_entries(child)
 
 
-def _shred(node, values, reps, defs, depth):
+def _shred(node, values, reps, defs, depth, flat_names=None):
     """Walk each logical group once, sharing its repetition levels across its leaves."""
-    if defs is None:
-        # Flat roots need no repetition vector or parent definition levels.
-        names = tuple(child.name for child in node.children)
-        for present, levels in native().split_struct(values, None, names, True):
+    if flat_names is not None:
+        for present, levels in native().split_struct(values, None, flat_names, True):
             yield (), levels, present
         return
     if node.physical is not None:
@@ -1138,13 +1136,25 @@ def _plain_header(count, raw_size, packed_size):
     return thrift.encode([(1, I32, 0), (2, I32, raw_size), (3, I32, packed_size), (5, STRUCT, page)])
 
 
-def _write_column(file, column, path, compression):
-    reps, defs, present = column
-    data = bytearray()
+def _column_layout(path, compression):
+    """Prepare immutable schema fields once for every group in this file."""
     maxdef = maxrep = 0
     for node in path:
         maxdef += node.repetition != 0
         maxrep += node.repetition == 2
+    fields = (
+        (1, I32, path[-1].physical),
+        (2, LIST, (I32, (0, 3))),
+        (3, LIST, (BINARY, tuple(node.name.encode() for node in path))),
+        (4, I32, compression),
+    )
+    return path[-1], maxrep, maxdef, fields
+
+
+def _write_column(file, column, layout, compression):
+    reps, defs, present = column
+    leaf, maxrep, maxdef, fields = layout
+    data = bytearray()
     for levels, maximum, at_maximum in (
         (reps, maxrep, None),
         (defs, maxdef, len(present)),
@@ -1165,7 +1175,6 @@ def _write_column(file, column, path, compression):
                 encoded = codec.encode_levels(levels, maximum.bit_length())
             data.extend(struct.pack("<I", len(encoded)))
             data.extend(encoded)
-    leaf = path[-1]
     if leaf.physical == 6:
         body = codec.pack_arrays(present, leaf.annotation == "string")
     elif leaf.physical == 0:
@@ -1195,10 +1204,7 @@ def _write_column(file, column, path, compression):
     file.write(body)
     size = len(header) + raw_size
     meta = [
-        (1, I32, leaf.physical),
-        (2, LIST, (I32, [0, 3])),
-        (3, LIST, (BINARY, [n.name.encode() for n in path])),
-        (4, I32, compression),
+        *fields,
         (5, I64, len(defs)),
         (6, I64, size),
         (7, I64, len(header) + packed_size),
@@ -1221,6 +1227,8 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     leaves = tuple(_paths(root))
     flat = all(len(path) == 1 for path in leaves)
     codec_id = 2 if compression == "gzip" else 0
+    layouts = tuple(_column_layout(leaf, codec_id) for leaf in leaves)
+    names = tuple(child.name for child in root.children) if flat else None
     groups = []
     footer_fields = [
         (1, I32, 1),
@@ -1243,11 +1251,11 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
                 if any(not isinstance(row, dict) for row in batch):
                     raise ValueError("Expected Parquet rows to be dictionaries")
                 zeros = [0] * len(batch)
-            columns = _shred(root, batch, zeros, zeros, 0)
+            columns = _shred(root, batch, zeros, zeros, 0, names)
             chunks = []
             group_size = 0
-            for leaf, column in zip(leaves, columns, strict=True):
-                chunk, size = _write_column(file, column, leaf, codec_id)
+            for layout, column in zip(layouts, columns, strict=True):
+                chunk, size = _write_column(file, column, layout, codec_id)
                 chunks.append(chunk)
                 group_size += size
             group = [(1, LIST, (STRUCT, chunks)), (2, I64, group_size), (3, I64, len(batch))]
