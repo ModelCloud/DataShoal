@@ -295,7 +295,15 @@ def split_list(values, reps, defs, depth):
 
 @oracle("split_struct")
 def split_struct(values, defs, names):
-    _tuples(values, defs, names)
+    _tuples(values, names)
+    flat = defs is None
+    if flat:
+        if len(values) > _MAX_VALUES:
+            raise ValueError("Parquet page too large, reduce row_group_size")
+        if any(not isinstance(row, dict) for row in values):
+            raise ValueError("Expected Parquet rows to be dictionaries")
+        defs = (0,) * len(values)
+    _tuples(defs)
     if len(defs) != len(values):
         raise ValueError("Invalid struct levels")
     known = set(names)
@@ -308,7 +316,8 @@ def split_struct(values, defs, names):
         number = _level(level, _MAX_LEVEL - 1, "struct")
         for name, (column, levels) in zip(names, split):
             item = value.get(name) if value is not None else None
-            column.append(item)
+            if not flat or item is not None:
+                column.append(item)
             levels.append(number + (item is not None))
         if value is not None and not value.keys() <= known:
             raise ValueError("Unexpected struct field")

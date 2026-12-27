@@ -501,6 +501,36 @@ class ParquetTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "train.parquet"
 
+    def test_flat_writer_projection(self):
+        rows = ({"a": 0, "b": False}, {"b": None}, {}, {"a": 3, "b": True})
+        names = ("a", "b")
+        expected = (([0, 3], [1, 0, 0, 1]), ([False, True], [1, 0, 0, 1]))
+        for module in (_jit.native(), _jit.oracles):
+            self.assertEqual(tuple(module.split_struct(rows, None, names)), expected)
+            # Nested projections must still preserve one slot per parent.
+            nested = module.split_struct(rows, (0, 0, 0, 0), names)
+            self.assertEqual(nested[0][0], [0, None, None, 3])
+            with self.assertRaisesRegex(ValueError, "Expected Parquet rows"):
+                module.split_struct(({"unexpected": 1}, None), None, names)
+            with self.assertRaisesRegex(ValueError, "Unexpected struct field"):
+                module.split_struct(({"unexpected": 1},), None, names)
+
+    def test_flat_writer_missing_values_and_atomic_failure(self):
+        schema = {"i": "int64", "s": "string", "b": "bool"}
+        rows = [{"i": 0, "s": "", "b": False}, {"s": None}, {}, {"i": -1, "s": "ok", "b": True}]
+        expected = [{key: row.get(key) for key in schema} for row in rows]
+        images = []
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
+                Parquet.save(self.path, iter(rows), schema=schema, row_group_size=2)
+                self.assertEqual(Parquet.load(self.path).collect(), expected)
+                images.append(self.path.read_bytes())
+                for bad in (None, 7, {"extra": 1}):
+                    with self.assertRaises(ValueError):
+                        Parquet.save(self.path, rows + [bad], schema=schema, row_group_size=2)
+                    self.assertEqual(self.path.read_bytes(), images[-1])
+        self.assertEqual(images[0], images[1])
+
     def test_expand_nulls(self):
         values = (False, 0, "", b"", 3)
         defs = bytes([0, 1, 1, 0, 1, 0, 1, 1, 0])
