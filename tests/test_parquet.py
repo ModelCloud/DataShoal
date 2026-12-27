@@ -1797,6 +1797,20 @@ class ParquetTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "column chunk extents"):
                                 read()
 
+    def test_compact_writer_varint_boundaries_and_size_budget(self):
+        values = [0, 63, -64, 64, -65, 8191, -8192, 8192, -(1 << 63), (1 << 63) - 1]
+        for length in (14, 15, 127, 128):
+            fields = [
+                (1, _compact.LIST, (_compact.I64, values + [0] * (length - len(values)))),
+                (2, _compact.BINARY, b"x" * length),
+            ]
+            encoded = _compact.encode(fields)
+            decoded = _compact.fields(io.BytesIO(encoded))
+            self.assertEqual(decoded, {1: fields[0][2][1], 2: fields[1][2]})
+            self.assertEqual(_compact.encode(fields, max_bytes=len(encoded)), encoded)
+            with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
+                _compact.encode(fields, max_bytes=len(encoded) - 1)
+
     def test_compact_budget_counts_nested_column_metadata(self):
         fields = [
             (1, _compact.I64, 3),
