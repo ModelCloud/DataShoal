@@ -153,7 +153,15 @@ def _remaining_value_items(kind, value, budget):
 
 def _encode_value(kind, value, out, max_bytes):
     if kind in _INTEGER_TYPES:
-        _append_varint(out, value * 2 if value >= 0 else -value * 2 - 1)
+        # Most counts and sizes in a small row group fit in two varint bytes.
+        unsigned = value * 2 if value >= 0 else -value * 2 - 1
+        if unsigned < 128:
+            out.append(unsigned)
+        elif unsigned < 16384:
+            out.append(128 | (unsigned & 127))
+            out.append(unsigned >> 7)
+        else:
+            _append_varint(out, unsigned)
     elif kind == BINARY:
         _append_varint(out, len(value))
         if len(value) > max_bytes - len(out):
@@ -167,8 +175,12 @@ def _encode_value(kind, value, out, max_bytes):
         out.append(min(n, 15) * 16 + item)
         if n >= 15:
             _append_varint(out, n)
-        for entry in values:
-            _encode_value(item, entry, out, max_bytes)
+        if item == STRUCT:
+            for entry in values:
+                _encode_fields(entry, out, max_bytes)
+        else:
+            for entry in values:
+                _encode_value(item, entry, out, max_bytes)
     else:
         raise ValueError(f"Unsupported compact type {kind}")
     if len(out) > max_bytes:
