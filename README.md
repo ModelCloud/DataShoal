@@ -405,6 +405,21 @@ byte for byte and agreed with PyArrow. End-to-end results varied by about 3%.
 | String rows to file | 45.08 | 46.39 |
 | String file to rows | 35.46 | 34.38 |
 
+Numeric buffer reads reuse immutable PLAIN page bytes and check the
+decoded value count for nulls. Time `list(Parquet.load_buffers(path, "flag"))`
+on the same host over 30 alternating rounds, using one uncompressed row
+group of 65,535 int64 values equal to their row index. The optional column
+uses DataShoal's writer with no nulls. The required column uses PyArrow 27
+with page version 2.0 and dictionaries disabled. Both matched PyArrow and
+the source values. The row controls use the nullable int64 workload above.
+
+| Operation | 6c74100 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64 to buffers | 645.27 | 1,026.33 |
+| Required int64 to buffers | 637.55 | 817.48 |
+| Nullable int64 rows to file | 45.50 | 45.13 |
+| Nullable int64 file to rows | 33.91 | 34.02 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
