@@ -331,6 +331,23 @@ host and Python version. File throughput changed by less than 1%.
 | Native binary level expansion | 9,012.89 | 26,713.53 |
 | Boolean file to rows, `i % 3 == 0` | 42.12 | 42.53 |
 
+Reusing the count of present leaf values avoids scanning definition levels
+on write. Use the same 65,535-row public API workloads and 30 alternating
+rounds above. The required Boolean read uses PyArrow 27.0.0 with a non-nullable
+Boolean field, `i % 3 == 0`, data page version 2.0 and no compression.
+All file pairs were byte-identical and decoded to the source rows in both
+DataShoal and PyArrow.
+
+| Operation | 316c613 (million rows/s) | Updated (million rows/s) |
+| --- | ---: | ---: |
+| Nullable Boolean rows to file | 50.67 | 52.75 |
+| Nullable Boolean file to rows | 41.72 | 41.80 |
+| Nullable int64 rows to file | 37.35 | 39.06 |
+| Nullable int64 file to rows | 36.18 | 36.12 |
+| Nullable string rows to file | 35.97 | 36.74 |
+| Nullable string file to rows | 35.12 | 34.25 |
+| Required Boolean file to rows | 44.78 | 45.37 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

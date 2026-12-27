@@ -548,6 +548,11 @@ class ParquetTests(unittest.TestCase):
                 codec.expand_nulls(defs, list(values))
         self.assertEqual(parquet._flat_values(defs, iter(values), 1), expected)
 
+    def test_list_definition_counts_across_row_groups(self):
+        rows = [{"items": items} for items in ([1, 2], [3], [], None, [4, None], [5])]
+        Parquet.save(self.path, rows, schema={"items": ["int32"]}, row_group_size=2)
+        self.assertEqual(Parquet.load(self.path).collect(), rows)
+
     def test_nullable_flat_columns_with_and_without_lists(self):
         rows = [{"i": None if i % 3 else i, "s": str(i) if i % 2 else None,
                  "flag": None if i % 7 == 0 else i % 2 == 0} for i in range(513)]

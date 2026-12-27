@@ -306,7 +306,7 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         if v2:
             payload = _decompress(payload, meta[4] if info.get(7, True) else 0, size - info[5] - info[6])
         encoding = info[4 if v2 else 2]
-        present = defs.count(maxdef)
+        present = defs.count(maxdef) if maxdef else count
         if encoding == 0:
             values = _plain(payload, present, path[-1], buffers=buffers, padded=padded_plain and not v2)
         elif encoding in (2, 8) and dictionary is not None:
@@ -1078,12 +1078,16 @@ def _write_column(file, column, path, compression):
 
     reps, defs, present = column
     data = bytearray()
-    for levels, maximum in (
-        (reps, sum(n.repetition == 2 for n in path)),
-        (defs, sum(n.repetition != 0 for n in path)),
+    for levels, maximum, at_maximum in (
+        (reps, sum(n.repetition == 2 for n in path), None),
+        (defs, sum(n.repetition != 0 for n in path), len(present)),
     ):
         if maximum:
-            if levels.count(maximum) == len(levels):
+            # Each maximum definition level contributes exactly one leaf
+            # value. Repetition levels have no corresponding value count.
+            if at_maximum is None:
+                at_maximum = levels.count(maximum)
+            if at_maximum == len(levels):
                 encoded = thrift.varint(len(levels) * 2) + maximum.to_bytes(
                     (maximum.bit_length() + 7) // 8, "little"
                 )
