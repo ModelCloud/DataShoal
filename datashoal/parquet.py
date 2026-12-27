@@ -1132,6 +1132,15 @@ def _number_error(name, fmt, values):
     return ValueError(f"Invalid numbers for {name}")
 
 
+@lru_cache(maxsize=128)
+def _plain_header(count, raw_size, packed_size):
+    """Identical page shapes share immutable serialized V1 headers."""
+    from ._compact import I32, STRUCT
+
+    page = [(1, I32, count), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
+    return thrift.encode([(1, I32, 0), (2, I32, raw_size), (3, I32, packed_size), (5, STRUCT, page)])
+
+
 def _write_column(file, column, path, compression):
     from ._compact import BINARY, I32, I64, LIST, STRUCT
 
@@ -1146,6 +1155,9 @@ def _write_column(file, column, path, compression):
             # value. Repetition levels have no corresponding value count.
             if at_maximum is None:
                 at_maximum = levels.count(maximum)
+            if maximum == 1 and at_maximum == len(levels):
+                data.extend(_dense_v1_prefix(len(levels)))
+                continue
             if at_maximum == len(levels):
                 encoded = thrift.varint(len(levels) * 2) + maximum.to_bytes(
                     (maximum.bit_length() + 7) // 8, "little"
@@ -1177,8 +1189,7 @@ def _write_column(file, column, path, compression):
     packed_size = len(data) + len(body)
     if packed_size > _MAX_PAGE_BYTES:
         raise ValueError("Parquet packed page too large, reduce row_group_size")
-    page = [(1, I32, len(defs)), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
-    header = thrift.encode([(1, I32, 0), (2, I32, raw_size), (3, I32, packed_size), (5, STRUCT, page)])
+    header = _plain_header(len(defs), raw_size, packed_size)
     offset = file.tell()
     file.write(header)
     file.write(data)

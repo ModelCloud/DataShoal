@@ -1797,6 +1797,13 @@ class ParquetTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "column chunk extents"):
                                 read()
 
+    def test_plain_header_reuse_preserves_counts_and_sizes(self):
+        for count, raw, packed in ((10, 80, 80), (9, 80, 80), (9, 80, 30), (9, 75, 30)):
+            data = parquet._plain_header(count, raw, packed)
+            self.assertIs(data, parquet._plain_header(count, raw, packed))
+            header = _compact.fields(io.BytesIO(data))
+            self.assertEqual((header[5][1], header[2], header[3]), (count, raw, packed))
+
     def test_writer_rejects_a_gzip_page_past_its_packed_limit(self):
         schema = {"payload": "binary"}
         original = [{"payload": b"original"}]
