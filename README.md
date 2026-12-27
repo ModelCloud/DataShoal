@@ -634,6 +634,17 @@ Rates are medians of three runs with 30 alternating rounds each.
 | Encode, 96 rows per group | 13.98 | 14.61 |
 | Encode, gzip with nulls, 96 rows per group | 2.80 | 2.83 |
 
+The Parquet writer reuses compiled numeric packers for repeated types
+and counts. The three files above
+matched the previous writer byte for byte and decoded correctly in PyArrow.
+Rates are medians of three runs with 30 alternating rounds each.
+
+| Operation | c8fb52f (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 45.98 | 50.20 |
+| Encode, 96 rows per group | 14.32 | 14.76 |
+| Encode, gzip with nulls, 96 rows per group | 2.75 | 2.76 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

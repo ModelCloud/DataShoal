@@ -1894,6 +1894,13 @@ class ParquetTests(unittest.TestCase):
             self.assertEqual(levels.call_count, 1)
             self.assertEqual(Parquet.load(self.path).collect(), rows)
 
+    def test_numeric_packer_reuses_only_matching_shapes(self):
+        for fmt in ("i", "q", "f", "d"):
+            for values in ((), (1,), (1, -2, 3)):
+                packer = parquet._numeric_packer(len(values), fmt)
+                self.assertIs(packer, parquet._numeric_packer(len(values), fmt))
+                self.assertEqual(packer(*values), pack(f"<{len(values)}{fmt}", *values))
+
     def test_plain_header_reuse_preserves_counts_and_sizes(self):
         for count, raw, packed in ((10, 80, 80), (9, 80, 80), (9, 80, 30), (9, 75, 30)):
             data = parquet._plain_header(count, raw, packed)

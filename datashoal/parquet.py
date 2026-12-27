@@ -1176,6 +1176,11 @@ def _column_levels(reps, defs, present, maxrep, maxdef):
     return data
 
 
+@lru_cache(maxsize=128)
+def _numeric_packer(count, fmt):
+    return struct.Struct(f"<{count}{fmt}").pack
+
+
 def _write_column(file, column, layout, compression, offset):
     reps, defs, present = column
     leaf, maxrep, maxdef, fields = layout
@@ -1194,7 +1199,7 @@ def _write_column(file, column, layout, compression, offset):
     else:
         fmt = _NUMBERS[leaf.physical]
         try:
-            body = struct.pack(f"<{len(present)}{fmt}", *present)
+            body = _numeric_packer(len(present), fmt)(*present)
         except (struct.error, OverflowError) as exc:
             raise _number_error(leaf.name, fmt, present) from exc
     raw_size = len(data) + len(body)
