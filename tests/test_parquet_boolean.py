@@ -78,6 +78,10 @@ class BooleanPages(unittest.TestCase):
         from datashoal._jit import native, oracles
 
         for codec in (native(), oracles):
+            for position in range(17):
+                values = (True,) * position + (1,) + (False,) * (16 - position)
+                with self.assertRaises(TypeError):
+                    codec.pack_bools(values)
             for values in ([True], (0,), (True,) * 8 + (1,), (False, None)):
                 with self.assertRaises(TypeError):
                     codec.pack_bools(values)

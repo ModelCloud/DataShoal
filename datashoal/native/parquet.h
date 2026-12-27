@@ -176,20 +176,33 @@ static PyObject *pq_pack_bools(PyObject *self, PyObject *items) {
     if (!result)
         return NULL;
     uint8_t *out = (uint8_t *)PyBytes_AS_STRING(result);
-    for (Py_ssize_t i = 0; i < count; i += 8) {
-        uint8_t byte = 0;
-        for (unsigned j = 0; j < 8 && i + j < count; ++j) {
+    Py_ssize_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        unsigned byte = 0, valid = 1;
+        for (unsigned j = 0; j < 8; ++j) {
             PyObject *item = PyTuple_GET_ITEM(items, i + j);
-            if (!PyBool_Check(item)) {
-                Py_DECREF(result);
-                PyErr_SetString(PyExc_TypeError, "Expected booleans");
-                return NULL;
-            }
+            valid &= PyBool_Check(item);
             byte |= (item == Py_True) << j;
         }
-        *out++ = byte;
+        if (!valid)
+            goto invalid;
+        *out++ = (uint8_t)byte;
+    }
+    if (i < count) {
+        unsigned byte = 0;
+        for (unsigned j = 0; i < count; ++i, ++j) {
+            PyObject *item = PyTuple_GET_ITEM(items, i);
+            if (!PyBool_Check(item))
+                goto invalid;
+            byte |= (item == Py_True) << j;
+        }
+        *out = (uint8_t)byte;
     }
     return result;
+invalid:
+    Py_DECREF(result);
+    PyErr_SetString(PyExc_TypeError, "Expected booleans");
+    return NULL;
 }
 
 static PyObject *pq_unpack_bools(PyObject *self, PyObject *args) {
