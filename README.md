@@ -514,6 +514,17 @@ rounds with 65,535 values per file. All outputs matched PyArrow.
 | Optional int64, 96 rows per group | 27.96 | 33.42 |
 | Required int64, 96 rows per group | 25.66 | 29.75 |
 
+The reader reuses page header definitions, numeric widths and existing
+byte views. The same 65,535-value inputs matched PyArrow. Results are
+medians of 30 alternating rounds.
+
+| Operation | 3698de1 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 1,201.57 | 1,228.79 |
+| Required int64, one group | 903.15 | 919.79 |
+| Optional int64, 96 rows per group | 33.30 | 34.19 |
+| Required int64, 96 rows per group | 29.32 | 30.03 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
