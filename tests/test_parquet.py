@@ -1718,10 +1718,12 @@ class ParquetTests(unittest.TestCase):
             "row group columns not a list": lambda meta: meta[4][0].update({1: 7}),
             "schema name not bytes": lambda meta: meta[2][1].update({4: 7}),
             "schema children not an integer": lambda meta: meta[2][0].update({5: b"x"}),
+            "invalid optional dictionary offset": lambda meta: chunk(meta).update({11: b"x"}),
             "missing data page offset": lambda meta: chunk(meta).pop(9),
             "compressed size not an integer": lambda meta: chunk(meta).update({7: {1: 1}}),
         }
         headers = {
+            "invalid optional CRC": lambda head: head.update({4: b"x"}),
             "missing data page header": lambda head: head.pop(5),
             "page value count not an integer": lambda head: head[5].update({1: b"x"}),
         }

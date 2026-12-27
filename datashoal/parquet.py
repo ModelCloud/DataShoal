@@ -45,12 +45,14 @@ class Node:
 
 def _struct(value, label, ints=(), optional=()):
     """Check the compact fields a reader uses before indexing or comparing them."""
-    if (
-        not isinstance(value, dict)
-        or any(type(value.get(key)) is not int for key in ints)
-        or any(key in value and type(value[key]) is not int for key in optional)
-    ):
+    if not isinstance(value, dict):
         raise ValueError(f"Invalid Parquet {label}")
+    for key in ints:
+        if type(value.get(key)) is not int:
+            raise ValueError(f"Invalid Parquet {label}")
+    for key in optional:
+        if key in value and type(value[key]) is not int:
+            raise ValueError(f"Invalid Parquet {label}")
     return value
 
 
