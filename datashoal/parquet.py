@@ -316,7 +316,9 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         elif encoding == 3 and path[-1].physical == 0:
             if len(payload) < 4 or int.from_bytes(payload[:4], "little") != len(payload) - 4:
                 raise ValueError("Invalid RLE boolean payload")
-            values = map(bool, codec.hybrid(payload[4:], 1, present))
+            # Boolean RLE is a one-bit hybrid stream. Replace its byte length
+            # with the dictionary width and decode directly to bool singletons.
+            values = module.dictionary_values(b"\x01" + memoryview(payload)[4:], (False, True), present)
         else:
             raise ValueError(f"Unsupported Parquet page encoding {encoding}")
         yield reps, defs, values, maxdef

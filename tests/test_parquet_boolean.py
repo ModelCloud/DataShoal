@@ -1,14 +1,45 @@
 # SPDX-FileCopyrightText: 2026 ModelCloud.ai, @qubitiium (https://x.com/qubitium), and DataShoal contributors
 
+import base64
 import tempfile
 import unittest
 from pathlib import Path
 
 from datashoal import Parquet
-from oracles import python_oracles
+from oracles import backends, python_oracles
 
 
 class BooleanPages(unittest.TestCase):
+    def test_rle_boolean_data_page_v2(self):
+        # PyArrow 27, uncompressed Data Page V2, store_schema=False. The
+        # non-null payload mixes two packed groups and two repeated runs.
+        data = base64.b64decode(
+            "UEFSMRUGFSIVIlwVehUQFXoVBhUMFQASHBgBARgBABYQKAEBGAEAEREAAAAHtm3bSgEHAAAABVVVJAEm"
+            "ABUEGSw1ABgGc2NoZW1hFQIAFQAlAhgEZmxhZwAWehkcGRwmABwVABkVBhkYBGZsYWcVABZ6FnIWciYI"
+            "PBgBARgBABYQKAEBGAEAEREAGRwVABUGFQIAPCkGGSYQagAAABZyFnomCBZyACggcGFycXVldC1jcHAt"
+            "YXJyb3cgdmVyc2lvbiAyNy4wLjAZHBwAAACRAAAAUEFSMQ=="
+        )
+        expected = [None, True, False] * 8 + [True] * 18 + [False] * 19
+        stream = bytes.fromhex("07 00 00 00 05 55 55 24 01 26 00")
+        self.assertEqual(data.count(stream), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rle.parquet"
+            for label, backend in backends():
+                with self.subTest(backend=label), backend:
+                    path.write_bytes(data)
+                    rows = Parquet.load(path).collect()
+                    self.assertEqual(len(rows), len(expected))
+                    for row, value in zip(rows, expected):
+                        self.assertIs(row["flag"], value)
+                    # Wrong byte count, impossible packed size, invalid RLE
+                    # boolean, and a run longer than the remaining values.
+                    for index, bad in ((0, 6), (4, 17), (8, 2), (9, 40)):
+                        corrupt = bytearray(stream)
+                        corrupt[index] = bad
+                        path.write_bytes(data.replace(stream, corrupt))
+                        with self.assertRaises(ValueError):
+                            Parquet.load(path).collect()
+
     def test_nullable_plain_bits(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "flags.parquet"
