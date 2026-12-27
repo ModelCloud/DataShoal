@@ -22,6 +22,9 @@ class FuzzHarnessTests(unittest.TestCase):
         real_popen = subprocess.Popen
 
         def popen(cmd, **kwargs):
+            # macOS also calls Popen through subprocess.run to sample RSS with ps.
+            if "--worker" not in cmd:
+                return real_popen(cmd, **kwargs)
             launched.append((cmd, kwargs))
             # A worker that exits at once, so the runner reaps a real child.
             return real_popen([sys.executable, "-c", ""])
