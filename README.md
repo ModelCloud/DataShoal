@@ -362,6 +362,19 @@ PyArrow. Reads are included as controls.
 | String rows to file | 39.06 | 41.64 |
 | String file to rows | 35.98 | 35.10 |
 
+PLAIN Boolean packing validates eight values at a time and handles the
+partial byte separately. On the same host and Python version, the native
+benchmark packs a tuple of 65,535 values (`i % 3 == 0`) over 30 alternating
+rounds. The public API rows use the nullable Boolean workload above and
+report the median of five 30-round runs. Output matched PyArrow and files
+were byte-identical. The full write speed varied within a few percent.
+
+| Operation | ba34d89 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Native Boolean packing | 3,397.11 | 4,681.04 |
+| Boolean rows to file | 57.79 | 58.12 |
+| Boolean file to rows | 41.99 | 41.90 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
