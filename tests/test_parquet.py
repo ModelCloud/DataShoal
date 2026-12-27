@@ -1714,6 +1714,10 @@ class ParquetTests(unittest.TestCase):
         self.assertEqual(Parquet.load(self.path).collect(), [{"id": 1}, {"id": 2}])
         chunk = lambda meta: meta[4][0][1][0][3]
         cases = {
+            "wrong total rows": lambda meta: meta.update({3: 3}),
+            "wrong group size": lambda meta: meta[4][0].update({2: 0}),
+            "too few column values": lambda meta: chunk(meta).update({5: 1}),
+            "negative uncompressed size": lambda meta: chunk(meta).update({6: -1}),
             "missing row groups": lambda meta: meta.pop(4),
             "row group columns not a list": lambda meta: meta[4][0].update({1: 7}),
             "schema name not bytes": lambda meta: meta[2][1].update({4: 7}),
