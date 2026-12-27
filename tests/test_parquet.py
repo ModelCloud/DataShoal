@@ -1974,6 +1974,23 @@ class ParquetTests(unittest.TestCase):
                 self.assertGreater(read.call_count, 0)
                 self.assertLess(read.call_count, len(pages))
 
+    def test_small_numeric_pages_require_exact_header_and_budget(self):
+        Parquet.save(self.path, [{"id": 42}], schema={"id": "int64"})
+        with self.path.open("rb") as file:
+            _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
+            meta = groups[0][1][0][3]
+            with patch.object(parquet, "native") as module:
+                page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
+                module.return_value.compact_fields.assert_not_called()
+                self.assertEqual(list(page[2]), [42])
+            with self.assertRaisesRegex(ValueError, "page extent"):
+                list(parquet._pages(file, {**meta, 6: 1}, leaves[0], footer, buffers=True))
+            file.seek(0)
+            corrupt = bytearray(file.read())
+            corrupt[meta[9] + 1] = 6  # V2 page type without a V2 header
+            with self.assertRaisesRegex(ValueError, "page header"):
+                list(parquet._pages(io.BytesIO(corrupt), meta, leaves[0], footer, buffers=True))
+
     def test_small_numeric_pages_reuse_header_read(self):
         rows = [{"id": i} for i in range(97)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=96)
