@@ -655,6 +655,16 @@ as PyArrow. Rates are medians of three runs with 30 alternating rounds each.
 | Read buffers, one group | 1,033.41 | 1,028.00 |
 | Read buffers, 96 rows per group | 32.34 | 44.75 |
 
+After an exact page match, little-endian readers cast the verified payload
+directly and skip the general decoder lookup. Both layouts returned the
+same 65,535 int64 values as PyArrow. Rates are medians of three runs with
+30 alternating rounds each.
+
+| Operation | 418529a (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Read buffers, one group | 1,059.51 | 1,088.83 |
+| Read buffers, 96 rows per group | 47.82 | 51.25 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
