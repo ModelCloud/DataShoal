@@ -276,6 +276,18 @@ definition levels for flat schemas. The read path is unchanged.
 | String rows to file | 18.80 | 37.55 |
 | String file to rows | 35.74 | 35.66 |
 
+For RLE Boolean reads, use the same host, Python version, nullable row pattern,
+row group size and timing method. Write the input once with PyArrow 27.0.0
+using `data_page_version="2.0"` and `compression="NONE"`. After warming the JIT,
+time only `Parquet.load(path).collect()`. The rows matched both the source and
+PyArrow. Higher throughput is better.
+
+| Boolean file to rows, non-null value at row i | d54268d (million rows/s) | Updated (million rows/s) |
+| --- | ---: | ---: |
+| `i % 3 == 0` | 32.90 | 42.14 |
+| `(i // 16) % 2 == 0` | 21.11 | 42.26 |
+| `(i // 256) % 2 == 0` | 33.19 | 42.38 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
