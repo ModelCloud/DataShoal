@@ -389,6 +389,22 @@ as controls.
 | String rows to file | 39.82 | 43.80 |
 | String file to rows | 34.27 | 34.62 |
 
+The binary level packer gathers eight validated bytes into one output
+byte. The native benchmark uses width 1 and 65,535 definition bytes
+(`i % 3 == 0`). The public API measurements use the same nullable workloads
+above. All results are medians of 30 alternating rounds. Files matched
+byte for byte and agreed with PyArrow. End-to-end results varied by about 3%.
+
+| Operation | 2b57f62 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Native binary level packing | 3,845.54 | 20,699.42 |
+| Boolean rows to file | 65.04 | 64.69 |
+| Boolean file to rows | 41.17 | 41.45 |
+| int64 rows to file | 46.43 | 46.29 |
+| int64 file to rows | 35.93 | 35.94 |
+| String rows to file | 45.08 | 46.39 |
+| String file to rows | 35.46 | 34.38 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

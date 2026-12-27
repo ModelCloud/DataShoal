@@ -585,18 +585,25 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
     if (binary) {
         // The flat writer supplies one definition byte per row.
         const uint8_t *levels = (const uint8_t *)PyBytes_AS_STRING(items);
-        unsigned invalid = 0;
-        for (Py_ssize_t i = 0; i < count; i += 8) {
+        // Gather the low bit of each little-endian byte into the high
+        // byte of the product. Check all other bits before returning.
+        uint64_t seen = 0;
+        Py_ssize_t i = 0;
+        for (; i + 8 <= count; i += 8) {
+            uint64_t lanes = read32(levels + i) | (uint64_t)read32(levels + i + 4) << 32;
+            seen |= lanes;
+            *out++ = (uint8_t)((lanes * UINT64_C(0x0102040810204080)) >> 56);
+        }
+        if (i < count) {
             unsigned byte = 0;
-            for (unsigned j = 0; j < 8 && i + j < count; ++j) {
-                unsigned level = levels[i + j];
-                invalid |= level;
-                byte |= level << j;
+            for (unsigned j = 0; i < count; ++i, ++j) {
+                seen |= levels[i];
+                byte |= (unsigned)levels[i] << j;
             }
-            *out++ = (uint8_t)byte;
+            *out = (uint8_t)byte;
         }
         Py_DECREF(items);
-        if (invalid > 1) {
+        if (seen & UINT64_C(0xfefefefefefefefe)) {
             Py_DECREF(result);
             return pq_invalid("Invalid level value");
         }
