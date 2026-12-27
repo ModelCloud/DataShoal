@@ -1869,6 +1869,15 @@ class ParquetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Oversized compact metadata"):
             _compact.remaining_items(fields, 8)
 
+    def test_dense_groups_reuse_definition_prefix_between_nullable_groups(self):
+        rows = [{"id": n} for n in (1, 2, None, 3, 4)]
+        for compression in ("none", "gzip"):
+            with patch.object(parquet, "_column_levels", wraps=parquet._column_levels) as levels:
+                Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=2,
+                             compression=compression)
+            self.assertEqual(levels.call_count, 1)
+            self.assertEqual(Parquet.load(self.path).collect(), rows)
+
     def test_plain_header_reuse_preserves_counts_and_sizes(self):
         for count, raw, packed in ((10, 80, 80), (9, 80, 80), (9, 80, 30), (9, 75, 30)):
             data = parquet._plain_header(count, raw, packed)

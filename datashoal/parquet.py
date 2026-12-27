@@ -1151,9 +1151,7 @@ def _column_layout(path, compression):
     return path[-1], maxrep, maxdef, fields
 
 
-def _write_column(file, column, layout, compression):
-    reps, defs, present = column
-    leaf, maxrep, maxdef, fields = layout
+def _column_levels(reps, defs, present, maxrep, maxdef):
     data = bytearray()
     for levels, maximum, at_maximum in (
         (reps, maxrep, None),
@@ -1175,6 +1173,17 @@ def _write_column(file, column, layout, compression):
                 encoded = codec.encode_levels(levels, maximum.bit_length())
             data.extend(struct.pack("<I", len(encoded)))
             data.extend(encoded)
+    return data
+
+
+def _write_column(file, column, layout, compression):
+    reps, defs, present = column
+    leaf, maxrep, maxdef, fields = layout
+    # A dense flat column can write the cached level bytes directly.
+    if not maxrep and maxdef == 1 and len(defs) == len(present):
+        data = _dense_v1_prefix(len(defs))
+    else:
+        data = _column_levels(reps, defs, present, maxrep, maxdef)
     if leaf.physical == 6:
         body = codec.pack_arrays(present, leaf.annotation == "string")
     elif leaf.physical == 0:
@@ -1193,14 +1202,15 @@ def _write_column(file, column, layout, compression):
         raise ValueError("Parquet page too large, reduce row_group_size")
     if compression:
         body = gzip.compress(data + body, mtime=0)
-        data.clear()
+        data = b""
     packed_size = len(data) + len(body)
     if packed_size > _MAX_PAGE_BYTES:
         raise ValueError("Parquet packed page too large, reduce row_group_size")
     header = _plain_header(len(defs), raw_size, packed_size)
     offset = file.tell()
     file.write(header)
-    file.write(data)
+    if data:
+        file.write(data)
     file.write(body)
     size = len(header) + raw_size
     meta = [
