@@ -1847,6 +1847,22 @@ class ParquetTests(unittest.TestCase):
                 self.assertEqual([len(page) for page in pages], [4, 4, 4, 1])
                 self.assertEqual([v for page in pages for v in page], list(range(13)))
 
+    def test_small_numeric_groups_share_reads_only_for_single_column_files(self):
+        for projected in (False, True):
+            schema = {"id": "int64"}
+            if projected:
+                schema["other"] = "int64"
+            rows = [dict.fromkeys(schema, i) for i in range(64)]
+            Parquet.save(self.path, rows, schema=schema, row_group_size=4)
+            with patch.object(MappedReader, "readinto", autospec=True, side_effect=MappedReader.readinto) as read:
+                pages = list(Parquet.load_buffers(self.path, "id"))
+            self.assertEqual([v for page in pages for v in page], list(range(64)))
+            if projected:
+                read.assert_not_called()
+            else:
+                self.assertGreater(read.call_count, 0)
+                self.assertLess(read.call_count, len(pages))
+
     def test_small_numeric_pages_reuse_header_read(self):
         rows = [{"id": i} for i in range(97)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=96)

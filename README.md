@@ -502,6 +502,18 @@ PyArrow. Results are medians of 30 alternating rounds.
 | Optional int64, 96 rows per group | 26.68 | 28.38 |
 | Required int64, 96 rows per group | 24.09 | 25.21 |
 
+When a single-column file starts with a small chunk, the numeric buffer
+reader can share one read across nearby row groups. Multi-column files
+keep their existing projection behavior. These medians cover 30 alternating
+rounds with 65,535 values per file. All outputs matched PyArrow.
+
+| Operation | bdcd55a (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 1,171.15 | 1,183.48 |
+| Required int64, one group | 927.10 | 925.20 |
+| Optional int64, 96 rows per group | 27.96 | 33.42 |
+| Required int64, 96 rows per group | 25.66 | 29.75 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
