@@ -1025,22 +1025,29 @@ def _load_buffers(path, column):
         ):
             raise ValueError("Expected a flat numeric Parquet column")
         column_path = [column.encode()]
-        for group in groups:
-            chunk = group[1][index]
-            meta = chunk[3]
-            if (
-                chunk.get(1)
-                or meta[1] != node.physical
-                or meta[3] != column_path
-                or meta[5] != group[3]
-            ):
-                raise ValueError("Invalid numeric Parquet column")
-            for _, defs, values, _ in _pages(file, meta, leaf, footer, buffers=True, padded_plain=padded_plain):
-                if defs is not None and len(values) != len(defs):
-                    raise ValueError("Numeric page buffers require non-null values")
-                if not isinstance(values, memoryview):
-                    values = memoryview(array(_number_format(node), values)).toreadonly()
-                yield values
+        # Consecutive tiny chunks can share positional reads. Restrict
+        # read-ahead to single-column files to preserve projection.
+        buffered = (
+            len(leaves) == 1 and len(groups) > 1
+            and groups[0][1][index][3][7] < io.DEFAULT_BUFFER_SIZE
+        )
+        with (io.BufferedReader(file) if buffered else nullcontext(file)) as reader:
+            for group in groups:
+                chunk = group[1][index]
+                meta = chunk[3]
+                if (
+                    chunk.get(1)
+                    or meta[1] != node.physical
+                    or meta[3] != column_path
+                    or meta[5] != group[3]
+                ):
+                    raise ValueError("Invalid numeric Parquet column")
+                for _, defs, values, _ in _pages(reader, meta, leaf, footer, buffers=True, padded_plain=padded_plain):
+                    if defs is not None and len(values) != len(defs):
+                        raise ValueError("Numeric page buffers require non-null values")
+                    if not isinstance(values, memoryview):
+                        values = memoryview(array(_number_format(node), values)).toreadonly()
+                    yield values
 
 
 _TYPES = {"bool": 0, "int32": 1, "int64": 2, "float32": 4, "float64": 5, "binary": 6, "string": 6}
