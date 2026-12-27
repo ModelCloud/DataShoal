@@ -491,6 +491,17 @@ The table reports median throughput.
 | Optional int64, 96 rows per group | 25.03 | 26.81 |
 | Required int64, 96 rows per group | 23.22 | 24.83 |
 
+The reader computes both level depths in one pass and encodes the selected
+numeric column path once per load. The same 65,535-value inputs matched
+PyArrow. Results are medians of 30 alternating rounds.
+
+| Operation | d26d1f3 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 1,129.51 | 1,172.88 |
+| Required int64, one group | 903.41 | 909.42 |
+| Optional int64, 96 rows per group | 26.68 | 28.38 |
+| Required int64, 96 rows per group | 24.09 | 25.21 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
