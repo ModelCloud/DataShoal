@@ -306,21 +306,25 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         if not 0 <= count <= min(remaining, 1 << 24):
             raise ValueError("Invalid Parquet page value count")
         remaining -= count
-        stream = io.BytesIO(data)
         if not v2 and ((maxrep and info[4] != 3) or (maxdef and info[3] != 3)):
             raise ValueError("Unsupported Parquet level encoding")
-        # Numeric buffers only need the number of present values. Omitted
-        # levels and a single dense run need no per-row storage.
-        reps = _levels(stream, maxrep, count, info[6] if v2 else None, compact=buffers)
-        defs = _levels(stream, maxdef, count, info[5] if v2 else None, compact=buffers)
         encoding = info[4 if v2 else 2]
         compression = meta[4] if v2 and info.get(7, True) else 0
-        # PLAIN numeric buffers can borrow the immutable page after levels.
-        # Keep bytes for codecs and the fastparquet padding probe.
-        if buffers and encoding == 0 and not compression and not padded_plain and type(data) is bytes:
-            payload = memoryview(data)[stream.tell():]
+        if buffers and not maxrep and not maxdef:
+            # Required flat pages contain only values, even in V2.
+            if v2 and (info[6] or info[5]):
+                raise ValueError("Unexpected Parquet levels")
+            reps = defs = None
+            payload = data
         else:
-            payload = stream.read()
+            stream = io.BytesIO(data)
+            reps = _levels(stream, maxrep, count, info[6] if v2 else None, compact=buffers)
+            defs = _levels(stream, maxdef, count, info[5] if v2 else None, compact=buffers)
+            # Borrow immutable PLAIN bytes unless the padding probe needs bytes.
+            if buffers and encoding == 0 and not compression and not padded_plain and type(data) is bytes:
+                payload = memoryview(data)[stream.tell():]
+            else:
+                payload = stream.read()
         if v2:
             payload = _decompress(payload, compression, size - info[5] - info[6])
         # Binary levels are validated by _levels. A missing zero certifies
