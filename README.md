@@ -645,6 +645,16 @@ Rates are medians of three runs with 30 alternating rounds each.
 | Encode, 96 rows per group | 14.32 | 14.76 |
 | Encode, gzip with nulls, 96 rows per group | 2.75 | 2.76 |
 
+For a small uncompressed numeric chunk, the buffer reader recognizes a
+complete PLAIN page by matching its exact header, dense level prefix and
+payload length. Both layouts below returned the same 65,535 int64 values
+as PyArrow. Rates are medians of three runs with 30 alternating rounds each.
+
+| Operation | ae891f6 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Read buffers, one group | 1,033.41 | 1,028.00 |
+| Read buffers, 96 rows per group | 32.34 | 44.75 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

@@ -253,6 +253,13 @@ def _chunk_start(meta):
 _PAGE_HEADERS = {0: (5, (1, 2, 3, 4)), 2: (7, (1, 2)), 3: (8, (1, 4, 5, 6))}
 
 
+@lru_cache(maxsize=128)
+def _dense_page_prefix(count, width):
+    levels = _dense_v1_prefix(count)
+    size = len(levels) + count * width
+    return _plain_header(count, size, size) + levels
+
+
 def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     maxdef = maxrep = 0
     for node in path:
@@ -275,6 +282,20 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
             file.seek(pos)
             try:
                 probe = file.read(min(budget, end - pos))
+                # A complete tiny numeric chunk can certify its header, levels
+                # and payload extent by matching the canonical writer layout.
+                if (
+                    buffers and not padded_plain and not maxrep and maxdef == 1
+                    and not meta[4] and 0 < remaining <= 256
+                    and type(probe) is bytes and len(probe) == meta[7]
+                    and len(probe) <= decoded_budget and len(probe) <= _MAX_PAGE_BYTES
+                ):
+                    width = _NUMBER_WIDTHS[path[-1].physical]
+                    prefix = _dense_page_prefix(remaining, width)
+                    if len(probe) == len(prefix) + remaining * width and probe.startswith(prefix):
+                        payload = memoryview(probe)[len(prefix):]
+                        yield None, None, _plain(payload, remaining, path[-1], buffers=True), maxdef
+                        return
                 head, used = module.compact_fields(probe)
             except EOFError:
                 continue
