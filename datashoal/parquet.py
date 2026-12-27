@@ -285,9 +285,11 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
     remaining = meta[5]
     decoded_budget = meta[6]
     dictionary = None
+    # Cover the complete header, levels and payload of up to 256 int64s
+    # in one bounded probe. Keep the smaller initial read for large chunks.
+    budgets = (4096, 8192, 65536) if buffers and meta[7] <= 4096 else (1024, 8192, 65536)
     while pos < end:
-        # Statistics can make page headers several KiB even for small groups.
-        for budget in (1024, 8192, 65536):
+        for budget in budgets:
             file.seek(pos)
             try:
                 probe = file.read(min(budget, end - pos))
