@@ -76,6 +76,12 @@ with st.load("example.safetensors") as archive:
 
 For large weights, iterate over `archive.chunks("scale")`. With PyTorch installed, `archive.torch("scale")` returns a writable tensor. A sharded `SafeTensors.index` applies `max_tensors` to each archive. [SafeTensors guide](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors)
 
+To convert a legacy PyTorch ZIP state-dict shard, use
+`st.convert_pytorch_zip("pytorch_model.bin", "model.safetensors")`.
+DataShoal streams contiguous, little-endian tensor payloads and checks their
+CRC before publishing. The converter interprets tensor descriptors without
+unpickling objects or importing PyTorch. [Legacy conversion limits and examples](https://github.com/ModelCloud/DataShoal/wiki/SafeTensors#convert-a-legacy-pytorch-zip-shard)
+
 ### 3. Sample across several shards
 
 Read your training files in a stable order. Filter out blank text, then select up to 128 examples with a repeatable seed. Sampling scans every shard and keeps only the selected rows in memory.

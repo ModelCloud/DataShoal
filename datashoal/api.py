@@ -308,6 +308,13 @@ class SafeTensors:
         return _save_archive(Path(path), tensors, metadata=metadata, limits=limits, durable=durable)
 
     @staticmethod
+    def convert_pytorch_zip(src, dst, *, expected_keys=None, limits=_DEFAULT_LIMITS, durable=False):
+        """Convert one dense torch.save ZIP shard and return its tensor byte counts."""
+        from ._torch_zip import convert_pytorch_zip
+
+        return convert_pytorch_zip(src, dst, expected_keys=expected_keys, limits=limits, durable=durable)
+
+    @staticmethod
     def dumps(tensors, *, metadata=None, limits=_DEFAULT_LIMITS):
         """Encode a complete archive into owned bytes within the materialization budget."""
         return _save_archive(None, tensors, metadata=metadata, limits=limits)
