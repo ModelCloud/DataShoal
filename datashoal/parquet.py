@@ -193,17 +193,19 @@ def _decompress(data, compression, size):
     return data
 
 
-def _levels(stream, maximum, count, length):
+def _levels(stream, maximum, count, length, *, compact=False):
     if not maximum:
         if length:
             raise ValueError("Unexpected Parquet levels")
-        return bytes(count)
+        return None if compact else bytes(count)
     if length is None:
         length = int.from_bytes(thrift.exact(stream, 4), "little")
     data = thrift.exact(stream, length)
     width = maximum.bit_length()
     if width <= 8 and len(data) <= 6 and data and not data[0] & 1:
         if data[:-1] == thrift.varint(count * 2) and data[-1] <= maximum:
+            if compact and data[-1] == maximum:
+                return None
             return data[-1:] * count
     if maximum == 1:
         return native().binary_levels(data, count)
@@ -250,13 +252,13 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     decoded_budget = meta[6]
     dictionary = None
     while pos < end:
-        file.seek(pos)
         module = native()
         # Statistics can make page headers several KiB even for small groups.
         for budget in (1024, 8192, 65536):
             file.seek(pos)
             try:
-                head, used = module.compact_fields(file.read(min(budget, end - pos)))
+                probe = file.read(min(budget, end - pos))
+                head, used = module.compact_fields(probe)
             except EOFError:
                 continue
             file.seek(pos + used)
@@ -264,6 +266,7 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         else:
             file.seek(pos)
             head = thrift.fields(_HeaderReader(file, end))
+            probe, used = b"", 0
         _struct(head, "page header", (1, 2, 3), (4,))
         page, size, packed = head[1], head[2], head[3]
         if page in (0, 2, 3):
@@ -276,7 +279,13 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         ):
             raise ValueError("Invalid Parquet page extent")
         decoded_budget -= size
-        data = thrift.exact(file, packed)
+        # Small pages often fit entirely in the header probe. Reuse those
+        # bytes and advance the cursor just as a payload read would.
+        if packed <= len(probe) - used:
+            data = probe[used : used + packed]
+            file.seek(file.tell() + packed)
+        else:
+            data = thrift.exact(file, packed)
         if 4 in head and zlib.crc32(data) != head[4] & 0xFFFFFFFF:
             raise ValueError("Parquet page CRC mismatch")
         if page in (0, 2):
@@ -300,8 +309,10 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         stream = io.BytesIO(data)
         if not v2 and ((maxrep and info[4] != 3) or (maxdef and info[3] != 3)):
             raise ValueError("Unsupported Parquet level encoding")
-        reps = _levels(stream, maxrep, count, info[6] if v2 else None)
-        defs = _levels(stream, maxdef, count, info[5] if v2 else None)
+        # Numeric buffers only need the number of present values. Omitted
+        # levels and a single dense run need no per-row storage.
+        reps = _levels(stream, maxrep, count, info[6] if v2 else None, compact=buffers)
+        defs = _levels(stream, maxdef, count, info[5] if v2 else None, compact=buffers)
         encoding = info[4 if v2 else 2]
         compression = meta[4] if v2 and info.get(7, True) else 0
         # PLAIN numeric buffers can borrow the immutable page after levels.
@@ -315,7 +326,7 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
         # Binary levels are validated by _levels. A missing zero certifies
         # a dense page without counting each one.
         present = count
-        if maxdef > 1 or (maxdef == 1 and 0 in defs):
+        if defs is not None and (maxdef > 1 or (maxdef == 1 and 0 in defs)):
             present = defs.count(maxdef)
         if encoding == 0:
             values = _plain(payload, present, path[-1], buffers=buffers, padded=padded_plain and not v2)
@@ -1000,7 +1011,7 @@ def _load_buffers(path, column):
             ):
                 raise ValueError("Invalid numeric Parquet column")
             for _, defs, values, _ in _pages(file, meta, leaf, footer, buffers=True, padded_plain=padded_plain):
-                if len(values) != len(defs):
+                if defs is not None and len(values) != len(defs):
                     raise ValueError("Numeric page buffers require non-null values")
                 if not isinstance(values, memoryview):
                     values = memoryview(array(_number_format(node), values)).toreadonly()
