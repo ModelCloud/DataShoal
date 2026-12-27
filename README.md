@@ -294,6 +294,16 @@ PyArrow. Higher throughput is better.
 | `(i // 16) % 2 == 0` | 21.11 | 42.26 |
 | `(i // 256) % 2 == 0` | 33.19 | 42.38 |
 
+The one-bit dictionary optimization below uses the same 30 alternating
+rounds. The isolated call decodes 65,535 indices from a single packed run
+of 8,192 bytes of `0x96` with dictionary `(False, True)`. The file benchmark
+includes row construction and uses the nullable mixed Boolean input above.
+
+| Workload | 9fdb7bd (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Native dictionary expansion | 1,140.97 | 2,372.32 |
+| Boolean file to rows, `i % 3 == 0` | 41.76 | 42.92 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

@@ -112,6 +112,17 @@ def lz4_program(rng, size=None):
     return bytes(frame), bytes(out)
 
 class NativeTests(unittest.TestCase):
+    def test_one_bit_dictionary_tail(self):
+        dictionary = (object(), object())
+        data = bytes([1, 5, 0x96, 0xff])
+        for count in range(8, 17):
+            expected = tuple(dictionary[(0xff96 >> i) & 1] for i in range(count))
+            self.assertEqual(_native.dictionary_values(data, dictionary, count), expected)
+            with self.assertRaises(ValueError):
+                _native.dictionary_values(data[:-1], dictionary, count)
+        with self.assertRaises(ValueError):
+            _native.dictionary_values(data, dictionary[:1], 16)
+
     def test_packed_level_byte_boundaries(self):
         from datashoal import _parquet_codec  # noqa: F401 - Register the level oracles.
         from datashoal._jit import oracles
