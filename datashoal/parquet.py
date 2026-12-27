@@ -193,6 +193,13 @@ def _decompress(data, compression, size):
     return data
 
 
+@lru_cache(maxsize=128)
+def _dense_v1_prefix(count):
+    # Length-prefixed RLE run of present values for a flat optional column.
+    run = thrift.varint(count * 2) + b"\x01"
+    return len(run).to_bytes(4, "little") + run
+
+
 def _levels(stream, maximum, count, length, *, compact=False):
     if not maximum:
         if length:
@@ -316,6 +323,13 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
                 raise ValueError("Unexpected Parquet levels")
             reps = defs = None
             payload = data
+        elif (
+            buffers and not v2 and not maxrep and maxdef == 1 and encoding == 0
+            and not padded_plain and type(data) is bytes
+            and data.startswith(prefix := _dense_v1_prefix(count))
+        ):
+            reps = defs = None
+            payload = memoryview(data)[len(prefix):]
         else:
             stream = io.BytesIO(data)
             reps = _levels(stream, maxrep, count, info[6] if v2 else None, compact=buffers)

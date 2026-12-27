@@ -1840,7 +1840,8 @@ class ParquetTests(unittest.TestCase):
             for group in groups:
                 meta = group[1][0][3]
                 with patch.object(file, "read", wraps=file.read) as read, \
-                        patch.object(file, "seek", wraps=file.seek) as seek:
+                        patch.object(file, "seek", wraps=file.seek) as seek, \
+                        patch.object(parquet, "_levels", side_effect=AssertionError):
                     page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
                 self.assertEqual(read.call_count, 1)
                 seek.assert_called_once_with(parquet._chunk_start(meta))

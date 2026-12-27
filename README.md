@@ -456,6 +456,18 @@ All four outputs matched PyArrow.
 | Optional int64, 96 rows per group | 18.96 | 18.87 |
 | Required int64, 96 rows per group | 18.31 | 19.25 |
 
+For optional flat V1 columns, the buffer reader recognizes the exact
+length-prefixed run of present values before opening a level stream.
+The same 65,535-value inputs matched PyArrow. Medians from 30 alternating
+rounds include required columns as controls.
+
+| Operation | 18b99b2 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 1,076.54 | 1,115.49 |
+| Required int64, one group | 885.35 | 880.16 |
+| Optional int64, 96 rows per group | 18.76 | 20.68 |
+| Required int64, 96 rows per group | 19.33 | 19.06 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
