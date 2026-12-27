@@ -117,7 +117,7 @@ class NativeTests(unittest.TestCase):
         from datashoal._jit import oracles
 
         rng = random.Random(421)
-        for width in (1, 2):
+        for width in (1, 2, 3):
             for count in range(255, 273):
                 levels = [rng.randrange(1 << width) for _ in range(count)]
                 encoded = oracles.encode_levels(levels, width)

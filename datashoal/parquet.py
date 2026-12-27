@@ -1089,10 +1089,10 @@ def _write_column(file, column, path, compression):
     elif leaf.physical == 0:
         if any(type(v) is not bool for v in present):
             raise TypeError(f"Expected booleans for {leaf.name}")
-        body = bytes(
-            sum(v << i for i, v in enumerate(present[start : start + 8]))
-            for start in range(0, len(present), 8)
-        )
+        # PLAIN booleans use the same padded LSB-first bits as a single
+        # width-one packed run, without its variable-length run header.
+        size = (len(present) + 7) // 8
+        body = codec.encode_levels(present, 1)[-size:] if size else b""
     else:
         fmt = _NUMBERS[leaf.physical]
         try:

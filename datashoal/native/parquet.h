@@ -457,13 +457,13 @@ invalid:
 }
 
 #if PY_VERSION_HEX >= 0x030C0000
-// Pack whole bytes of exact small integers or booleans. On a miss, restart that byte in
+// Pack eight values into width bytes. On a miss, restart that group in
 // the generic loop so subclasses, invalid values and padding keep their semantics.
 static inline Py_ssize_t pq_pack_small(PyObject *items, Py_ssize_t count, uint8_t *out, unsigned width) {
-    const unsigned lanes = 8 / width;
+    const unsigned lanes = 8;
     Py_ssize_t i = 0;
     for (; i + lanes <= count; i += lanes) {
-        unsigned byte = 0;
+        uint32_t packed = 0;
         for (unsigned j = 0; j < lanes; ++j) {
             PyObject *item = PyTuple_GET_ITEM(items, i + j);
             if ((!PyLong_CheckExact(item) && !PyBool_Check(item)) || !PyUnstable_Long_IsCompact((PyLongObject *)item))
@@ -471,9 +471,10 @@ static inline Py_ssize_t pq_pack_small(PyObject *items, Py_ssize_t count, uint8_
             size_t value = (size_t)PyUnstable_Long_CompactValue((PyLongObject *)item);
             if (value >= (1u << width))
                 return i;
-            byte |= (unsigned)value << (width * j);
+            packed |= (uint32_t)value << (width * j);
         }
-        *out++ = (uint8_t)byte;
+        for (unsigned j = 0; j < width; ++j)
+            *out++ = (uint8_t)(packed >> (8 * j));
     }
     return i;
 }
@@ -519,6 +520,8 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
         start = pq_pack_small(items, count, out, 1);
     else if (width == 2)
         start = pq_pack_small(items, count, out, 2);
+    else if (width == 3)
+        start = pq_pack_small(items, count, out, 3);
     out += start * width / 8;
 #endif
     for (Py_ssize_t i = start; i < groups * 8; ++i) {
