@@ -331,9 +331,9 @@ def check_case(rng, root, native, pool):
     write_column = parquet_module._write_column
 
     def with_dictionary_offset(*args):
-        chunk, size = write_column(*args)
+        chunk, size, packed = write_column(*args)
         chunk[1][2].append((11, _compact.I64, offset))
-        return chunk, size
+        return chunk, size, packed
 
     with patch.object(parquet_module, "_write_column", with_dictionary_offset):
         Parquet.save(path, rows, schema=schema, row_group_size=1)
