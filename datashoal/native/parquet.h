@@ -643,6 +643,35 @@ static PyObject *pq_record_at(PyObject *names, PyObject *columns, Py_ssize_t i) 
     return row;
 }
 
+// Flat optional columns have one definition byte per row and no value for nulls.
+static PyObject *pq_expand_nulls(PyObject *self, PyObject *args) {
+    PyObject *defs, *values;
+    if (!PyArg_ParseTuple(args, "SO!", &defs, &PyTuple_Type, &values))
+        return NULL;
+    Py_ssize_t count = PyBytes_GET_SIZE(defs), size = PyTuple_GET_SIZE(values);
+    if (count > (1 << 24) || size > count)
+        return pq_invalid("Invalid optional column");
+    const uint8_t *levels = (const uint8_t *)PyBytes_AS_STRING(defs);
+    PyObject *out = PyTuple_New(count);
+    if (!out)
+        return NULL;
+    Py_ssize_t pos = 0;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        PyObject *item = Py_None;
+        if (levels[i]) {
+            if (levels[i] != 1 || pos == size)
+                goto invalid;
+            item = PyTuple_GET_ITEM(values, pos++);
+        }
+        PyTuple_SET_ITEM(out, i, Py_NewRef(item));
+    }
+    if (pos == size)
+        return out;
+invalid:
+    Py_DECREF(out);
+    return pq_invalid("Invalid optional column");
+}
+
 // Assemble projected columns in one pass while keeping the names shared.
 // All inputs are snapshots owned by the decoder.
 static PyObject *pq_records(PyObject *self, PyObject *args) {

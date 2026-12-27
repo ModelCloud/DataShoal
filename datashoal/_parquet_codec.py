@@ -199,6 +199,15 @@ def encode_levels(values, width):
     return varint(groups * 2 + 1) + out
 
 
+def expand_nulls(defs, values):
+    _bytes(defs)
+    _tuples(values)
+    if len(defs) > _MAX_VALUES or defs.count(1) != len(values) or defs.count(0) + len(values) != len(defs):
+        raise ValueError("Invalid optional column")
+    present = iter(values)
+    return tuple(next(present) if level else None for level in defs)
+
+
 def records(names, columns, start, count):
     _tuples(names, columns)
     if start < 0 or not 0 <= count <= _MAX_VALUES or len(names) != len(columns):
@@ -311,6 +320,7 @@ encode_levels = native_call(encode_levels)
 pack_arrays = native_call(pack_arrays)
 pack_bools = native_call(pack_bools)
 unpack_bools = native_call(unpack_bools)
+expand_nulls = native_call(expand_nulls)
 records = native_call(records)
 snappy = native_call(snappy)
 unpack_bits = native_call(unpack_bits)

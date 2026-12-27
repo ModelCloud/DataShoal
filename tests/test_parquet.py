@@ -501,6 +501,35 @@ class ParquetTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "train.parquet"
 
+    def test_expand_nulls(self):
+        values = (False, 0, "", b"", 3)
+        defs = bytes([0, 1, 1, 0, 1, 0, 1, 1, 0])
+        expected = (None, False, 0, None, "", None, b"", 3, None)
+        for codec in (_jit.native(), _jit.oracles):
+            self.assertEqual(codec.expand_nulls(b"", ()), ())
+            self.assertEqual(codec.expand_nulls(bytes(17), ()), (None,) * 17)
+            self.assertEqual(codec.expand_nulls(defs, values), expected)
+            for bad, items in ((b"\x02", (1,)), (b"\x01", ()), (bytes(1), (1,)), (b"", (1,))):
+                with self.assertRaises(ValueError):
+                    codec.expand_nulls(bad, items)
+            with self.assertRaises(TypeError):
+                codec.expand_nulls(bytearray(defs), values)
+            with self.assertRaises(TypeError):
+                codec.expand_nulls(defs, list(values))
+        self.assertEqual(parquet._flat_values(defs, iter(values), 1), expected)
+
+    def test_nullable_flat_columns_with_and_without_lists(self):
+        rows = [{"i": None if i % 3 else i, "s": str(i) if i % 2 else None,
+                 "flag": None if i % 7 == 0 else i % 2 == 0} for i in range(513)]
+        schema = {"i": "int64", "s": "string", "flag": "bool"}
+        for nested in (False, True):
+            if nested:
+                schema["tags"] = ["int32"]
+                for i, row in enumerate(rows):
+                    row["tags"] = [i, i + 1]
+            Parquet.save(self.path, rows, schema=schema, row_group_size=256)
+            self.assertEqual(Parquet.load(self.path).collect(), rows)
+
     def test_format_namespaces_resolve_files_like_load(self):
         import datashoal
 
