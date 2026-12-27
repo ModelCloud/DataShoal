@@ -248,8 +248,10 @@ def _chunk_start(meta):
 
 
 def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
-    maxdef = sum(n.repetition != 0 for n in path)
-    maxrep = sum(n.repetition == 2 for n in path)
+    maxdef = maxrep = 0
+    for node in path:
+        maxdef += node.repetition != 0
+        maxrep += node.repetition == 2
     if not meta[5] and not meta[7] and not meta.get(11):
         # PyArrow writes a chunk without values and pages at offset 0.
         return
@@ -1022,13 +1024,14 @@ def _load_buffers(path, column):
             or node.annotation not in ("", "unsigned")
         ):
             raise ValueError("Expected a flat numeric Parquet column")
+        column_path = [column.encode()]
         for group in groups:
             chunk = group[1][index]
             meta = chunk[3]
             if (
                 chunk.get(1)
                 or meta[1] != node.physical
-                or meta[3] != [column.encode()]
+                or meta[3] != column_path
                 or meta[5] != group[3]
             ):
                 raise ValueError("Invalid numeric Parquet column")

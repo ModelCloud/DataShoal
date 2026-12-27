@@ -1838,6 +1838,15 @@ class ParquetTests(unittest.TestCase):
                     self.assertEqual(list(page[2]), [42])
                     self.assertTrue(page[2].readonly)
 
+    def test_numeric_buffer_path_across_unicode_row_groups(self):
+        rows = [{"编号": i, "other": -i} for i in range(13)]
+        Parquet.save(self.path, rows, schema={"编号": "int64", "other": "int64"}, row_group_size=4)
+        for name, backend in backends():
+            with self.subTest(backend=name), backend:
+                pages = list(Parquet.load_buffers(self.path, "编号"))
+                self.assertEqual([len(page) for page in pages], [4, 4, 4, 1])
+                self.assertEqual([v for page in pages for v in page], list(range(13)))
+
     def test_small_numeric_pages_reuse_header_read(self):
         rows = [{"id": i} for i in range(97)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=96)
