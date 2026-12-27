@@ -50,11 +50,15 @@ def uint32(stream):
 
 def varint(value):
     out = bytearray()
+    _append_varint(out, value)
+    return bytes(out)
+
+
+def _append_varint(out, value):
     while value >= 128:
         out.append(128 | (value & 127))
         value >>= 7
     out.append(value)
-    return bytes(out)
 
 
 def _value(stream, kind, depth, budget):
@@ -147,9 +151,9 @@ def _remaining_value_items(kind, value, budget):
 
 def _encode_value(kind, value, out, max_bytes):
     if kind in (I16, I32, I64):
-        out.extend(varint(value * 2 if value >= 0 else -value * 2 - 1))
+        _append_varint(out, value * 2 if value >= 0 else -value * 2 - 1)
     elif kind == BINARY:
-        out.extend(varint(len(value)))
+        _append_varint(out, len(value))
         if len(value) > max_bytes - len(out):
             raise ValueError("Oversized compact metadata bytes")
         out.extend(value)
@@ -160,7 +164,7 @@ def _encode_value(kind, value, out, max_bytes):
         n = len(values)
         out.append(min(n, 15) * 16 + item)
         if n >= 15:
-            out.extend(varint(n))
+            _append_varint(out, n)
         for entry in values:
             _encode_value(item, entry, out, max_bytes)
     else:

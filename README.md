@@ -553,6 +553,19 @@ The gzip input has a null every seventh row.
 | Read buffers, one group | 1,204.31 | 1,196.99 |
 | Read buffers, 96 rows per group | 33.66 | 33.90 |
 
+Writing variable-length integers directly into the compact metadata buffer
+avoids temporary byte strings. All three 65,535-value files matched the
+baseline byte for byte and decoded correctly in PyArrow. The table reports
+medians of 30 alternating rounds. The gzip input has a null every seventh row.
+
+| Operation | e455291 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 46.50 | 45.89 |
+| Encode, 96 rows per group | 10.02 | 10.98 |
+| Encode, gzip with nulls, 96 rows per group | 2.62 | 2.68 |
+| Read buffers, one group | 1,237.47 | 1,263.33 |
+| Read buffers, 96 rows per group | 34.27 | 34.50 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
