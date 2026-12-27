@@ -178,26 +178,41 @@ static PyObject *pq_unpack_bits(PyObject *self, PyObject *args) {
     PyObject *result = PyList_New(count);
     if (!result)
         return NULL;
-    if (width <= 2 && count > 256) {
-        // Booleans and levels repeat at most four ints; resolve them once.
-        PyObject *values[4] = {NULL, NULL, NULL, NULL};
-        for (int j = 0; j <= (int)mask; ++j)
-            if (!(values[j] = PyLong_FromLong(j)))
+    if (width <= 8 && count > 256 && count > (16 << width)) {
+        // Amortize the small-integer table over at least 16 uses per possible value.
+        PyObject *values[256];
+        int used = 0;
+        for (; used <= (int)mask; ++used)
+            if (!(values[used] = PyLong_FromLong(used)))
                 goto fail;
         if (width == 1)
             pq_expand_levels(result, values, p, count, 1);
         else if (width == 2)
             pq_expand_levels(result, values, p, count, 2);
-        else {
+        else if (width == 0) {
             for (Py_ssize_t i = 0; i < count; ++i)
                 PyList_SET_ITEM(result, i, Py_NewRef(values[0]));
+        } else if (width == 4)
+            pq_expand_levels(result, values, p, count, 4);
+        else if (width == 8)
+            pq_expand_levels(result, values, p, count, 8);
+        else {
+            for (Py_ssize_t i = 0; i < count; ++i) {
+                if (bits < width) {
+                    acc |= (uint64_t)*p++ << bits;
+                    bits += 8;
+                }
+                PyList_SET_ITEM(result, i, Py_NewRef(values[acc & mask]));
+                acc >>= width;
+                bits -= width;
+            }
         }
-        for (int j = 0; j < 4; ++j)
-            Py_XDECREF(values[j]);
+        while (used)
+            Py_DECREF(values[--used]);
         return result;
     fail:
-        for (int j = 0; j < 4; ++j)
-            Py_XDECREF(values[j]);
+        while (used)
+            Py_DECREF(values[--used]);
         Py_DECREF(result);
         return NULL;
     }
@@ -463,7 +478,7 @@ static inline Py_ssize_t pq_pack_small(PyObject *items, Py_ssize_t count, uint8_
     const unsigned lanes = 8;
     Py_ssize_t i = 0;
     for (; i + lanes <= count; i += lanes) {
-        uint32_t packed = 0;
+        uint64_t packed = 0;
         for (unsigned j = 0; j < lanes; ++j) {
             PyObject *item = PyTuple_GET_ITEM(items, i + j);
             if ((!PyLong_CheckExact(item) && !PyBool_Check(item)) || !PyUnstable_Long_IsCompact((PyLongObject *)item))
@@ -471,7 +486,7 @@ static inline Py_ssize_t pq_pack_small(PyObject *items, Py_ssize_t count, uint8_
             size_t value = (size_t)PyUnstable_Long_CompactValue((PyLongObject *)item);
             if (value >= (1u << width))
                 return i;
-            packed |= (uint32_t)value << (width * j);
+            packed |= (uint64_t)value << (width * j);
         }
         for (unsigned j = 0; j < width; ++j)
             *out++ = (uint8_t)(packed >> (8 * j));
@@ -522,6 +537,16 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
         start = pq_pack_small(items, count, out, 2);
     else if (width == 3)
         start = pq_pack_small(items, count, out, 3);
+    else if (width == 4)
+        start = pq_pack_small(items, count, out, 4);
+    else if (width == 5)
+        start = pq_pack_small(items, count, out, 5);
+    else if (width == 6)
+        start = pq_pack_small(items, count, out, 6);
+    else if (width == 7)
+        start = pq_pack_small(items, count, out, 7);
+    else if (width == 8)
+        start = pq_pack_small(items, count, out, 8);
     out += start * width / 8;
 #endif
     for (Py_ssize_t i = start; i < groups * 8; ++i) {
