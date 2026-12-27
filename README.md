@@ -249,9 +249,12 @@ alternating rounds. Higher is better. Use one uncompressed row group of 65,535
 rows with a single nullable column. For zero-based row index `i`, store null
 when `i % 11 == 0`. Otherwise use `i % 3 == 0` for Boolean, `i` for int64 and
 `str(i)` for string. Read with `Parquet.load(path).collect()` and write with
-`Parquet.save`. Both versions produced identical files and matched PyArrow.
+`Parquet.save`. Each pair produced identical files and matched PyArrow.
+Compare within each table because the two runs used different baselines.
 
-| Operation | 12eff45 (million rows/s) | Updated (million rows/s) |
+Nullable column read optimization
+
+| Operation | 12eff45 (million rows/s) | d874e35 (million rows/s) |
 | --- | ---: | ---: |
 | Boolean rows to file | 21.87 | 20.80 |
 | Boolean file to rows | 26.19 | 39.93 |
@@ -259,6 +262,19 @@ when `i % 11 == 0`. Otherwise use `i % 3 == 0` for Boolean, `i` for int64 and
 | int64 file to rows | 23.09 | 35.25 |
 | String rows to file | 19.21 | 18.96 |
 | String file to rows | 22.96 | 33.10 |
+
+Flat column write optimization, with a fresh paired run against `d874e35`.
+The native writer validates rows and keeps only present values while building
+definition levels for flat schemas. The read path is unchanged.
+
+| Operation | d874e35 (million rows/s) | Updated (million rows/s) |
+| --- | ---: | ---: |
+| Boolean rows to file | 22.34 | 50.97 |
+| Boolean file to rows | 42.27 | 41.99 |
+| int64 rows to file | 19.22 | 38.24 |
+| int64 file to rows | 36.54 | 36.01 |
+| String rows to file | 18.80 | 37.55 |
+| String file to rows | 35.74 | 35.66 |
 
 ## Attributions and citations 📚
 

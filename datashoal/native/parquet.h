@@ -794,17 +794,28 @@ fail:
 // Project nullable struct fields and derive their definition levels together.
 static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
     PyObject *rows, *levels, *names;
-    if (!PyArg_ParseTuple(args, "O!O!O!", &PyTuple_Type, &rows, &PyTuple_Type, &levels, &PyTuple_Type,
-                          &names))
+    if (!PyArg_ParseTuple(args, "O!OO!", &PyTuple_Type, &rows, &levels, &PyTuple_Type, &names))
         return NULL;
     Py_ssize_t n = PyTuple_GET_SIZE(rows), width = PyTuple_GET_SIZE(names);
-    if (PyTuple_GET_SIZE(levels) != n)
+    // Flat root rows start at level zero. Only present values go to the writer.
+    int flat = levels == Py_None;
+    if (flat) {
+        if (n > (1 << 24))
+            return pq_invalid("Parquet page too large, reduce row_group_size");
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (!PyDict_Check(PyTuple_GET_ITEM(rows, i)))
+                return pq_invalid("Expected Parquet rows to be dictionaries");
+        }
+    } else if (!PyTuple_Check(levels)) {
+        PyErr_SetString(PyExc_TypeError, "Expected a tuple of struct levels");
+        return NULL;
+    } else if (PyTuple_GET_SIZE(levels) != n)
         return pq_invalid("Invalid struct levels");
     PyObject *columns = PyTuple_New(width);
     if (!columns)
         return NULL;
     for (Py_ssize_t j = 0; j < width; j++) {
-        PyObject *values = PyList_New(n), *defs = PyList_New(n);
+        PyObject *values = PyList_New(flat ? 0 : n), *defs = PyList_New(n);
         if (!values || !defs) {
             Py_XDECREF(values);
             Py_XDECREF(defs);
@@ -821,7 +832,7 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
             pq_invalid("Expected a struct mapping");
             goto fail;
         }
-        long level = PyLong_AsLong(PyTuple_GET_ITEM(levels, i));
+        long level = flat ? 0 : PyLong_AsLong(PyTuple_GET_ITEM(levels, i));
         if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_OverflowError))
             goto fail;
         // A huge integer is an invalid level like any other out-of-range value.
@@ -849,8 +860,17 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
                 found++;
             else
                 v = Py_NewRef(Py_None);
-            PyList_SET_ITEM(PyTuple_GET_ITEM(pair, 0), i, v);
-            PyObject *d = PyLong_FromLong(level + (v != Py_None));
+            PyObject *values = PyTuple_GET_ITEM(pair, 0);
+            int present = v != Py_None;
+            if (flat) {
+                int status = present ? PyList_Append(values, v) : 0;
+                Py_DECREF(v);
+                if (status < 0)
+                    goto fail;
+            } else {
+                PyList_SET_ITEM(values, i, v);
+            }
+            PyObject *d = PyLong_FromLong(level + present);
             if (!d)
                 goto fail;
             PyList_SET_ITEM(PyTuple_GET_ITEM(pair, 1), i, d);

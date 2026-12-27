@@ -1036,6 +1036,12 @@ def _schema_entries(node, root=False):
 
 def _shred(node, values, reps, defs, depth):
     """Walk each logical group once, sharing its repetition levels across its leaves."""
+    if defs is None:
+        # Flat roots need no repetition vector or parent definition levels.
+        names = tuple(child.name for child in node.children)
+        for present, levels in native().split_struct(values, None, names):
+            yield (), levels, present
+        return
     if node.physical is not None:
         present = [value for value in values if value is not None]
         yield reps, defs, present
@@ -1140,6 +1146,7 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     path = Path(path).absolute()
     root = _writer_node("schema", schema, 0)
     leaves = tuple(_paths(root))
+    flat = all(len(path) == 1 for path in leaves)
     groups = []
     footer_fields = [
         (1, I32, 1),
@@ -1156,10 +1163,12 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     owned = closing(iterator) if iterator is not rows and hasattr(iterator, "close") else nullcontext()
     with owned, _atomic(path) as file:
         file.write(b"PAR1")
-        while batch := list(islice(iterator, row_group_size)):
-            if any(not isinstance(row, dict) for row in batch):
-                raise ValueError("Expected Parquet rows to be dictionaries")
-            zeros = [0] * len(batch)
+        while batch := tuple(islice(iterator, row_group_size)):
+            zeros = None
+            if not flat:
+                if any(not isinstance(row, dict) for row in batch):
+                    raise ValueError("Expected Parquet rows to be dictionaries")
+                zeros = [0] * len(batch)
             columns = _shred(root, batch, zeros, zeros, 0)
             chunks, sizes = zip(
                 *(
