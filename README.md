@@ -282,7 +282,7 @@ using `data_page_version="2.0"` and `compression="NONE"`. After warming the JIT,
 time only `Parquet.load(path).collect()`. The rows matched both the source and
 PyArrow. Higher throughput is better.
 
-| Boolean file to rows, non-null value at row i | d54268d (million rows/s) | Updated (million rows/s) |
+| Boolean file to rows, non-null value at row i | f93916a (million rows/s) | Updated (million rows/s) |
 | --- | ---: | ---: |
 | `i % 3 == 0` | 32.90 | 42.14 |
 | `(i // 16) % 2 == 0` | 21.11 | 42.26 |
