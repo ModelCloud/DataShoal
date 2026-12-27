@@ -112,6 +112,31 @@ def lz4_program(rng, size=None):
     return bytes(frame), bytes(out)
 
 class NativeTests(unittest.TestCase):
+    def test_packed_level_byte_boundaries(self):
+        from datashoal import _parquet_codec  # noqa: F401 - Register the level oracles.
+        from datashoal._jit import oracles
+
+        rng = random.Random(421)
+        for width in (1, 2):
+            for count in range(255, 273):
+                levels = [rng.randrange(1 << width) for _ in range(count)]
+                encoded = oracles.encode_levels(levels, width)
+                self.assertEqual(_native.encode_levels(levels, width), encoded)
+                # These counts fit a single header byte. Omit all padding bytes.
+                raw = bytes(encoded[1:1 + (count * width + 7) // 8])
+                self.assertEqual(_native.unpack_bits(raw, width, count), levels)
+                with self.assertRaises(ValueError):
+                    _native.unpack_bits(raw[:-1], width, count)
+            for pos in range(8, 16):
+                values = [1] * 24
+                values[pos] = False
+                self.assertEqual(_native.encode_levels(values, width), oracles.encode_levels(values, width))
+                for bad in (-1, 1 << width, 1 << 80):
+                    values[pos] = bad
+                    with self.assertRaises(ValueError):
+                        _native.encode_levels(values, width)
+        self.assertEqual(_native.unpack_bits(b"", 0, 257), [0] * 257)
+
     def test_shared_immutable_inputs(self):
         data = random.Random(73).randbytes(131072)
         key = bytes(range(32))
