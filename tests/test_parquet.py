@@ -1974,6 +1974,14 @@ class ParquetTests(unittest.TestCase):
                 self.assertGreater(read.call_count, 0)
                 self.assertLess(read.call_count, len(pages))
 
+    def test_many_small_numeric_groups_share_bounded_reads(self):
+        rows = [{"id": i} for i in range(8192)]
+        Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=256)
+        with patch.object(MappedReader, "readinto", autospec=True, side_effect=MappedReader.readinto) as read:
+            pages = list(Parquet.load_buffers(self.path, "id"))
+        self.assertEqual([v for page in pages for v in page], list(range(len(rows))))
+        self.assertLessEqual(read.call_count, 2)
+
     def test_numeric_buffer_layout_reused_across_groups(self):
         Parquet.save(self.path, [{"id": i} for i in range(17)], schema={"id": "int32"}, row_group_size=4)
         with patch.object(parquet, "_number_format", wraps=parquet._number_format) as fmt:
