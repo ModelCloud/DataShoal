@@ -556,10 +556,11 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
         return NULL;
     if (width < 1 || width > 32)
         return pq_invalid("Invalid Parquet bit width");
-    PyObject *items = PySequence_Tuple(sequence);
+    int binary = width == 1 && PyBytes_CheckExact(sequence);
+    PyObject *items = binary ? Py_NewRef(sequence) : PySequence_Tuple(sequence);
     if (!items)
         return NULL;
-    Py_ssize_t count = PyTuple_GET_SIZE(items);
+    Py_ssize_t count = binary ? PyBytes_GET_SIZE(items) : PyTuple_GET_SIZE(items);
     if (count > (1 << 24)) {
         Py_DECREF(items);
         return pq_invalid("Oversized Parquet run");
@@ -581,6 +582,26 @@ static PyObject *pq_encode_levels(PyObject *self, PyObject *args) {
     uint8_t *out = (uint8_t *)PyBytes_AS_STRING(result);
     memcpy(out, prefix, len);
     out += len;
+    if (binary) {
+        // The flat writer supplies one definition byte per row.
+        const uint8_t *levels = (const uint8_t *)PyBytes_AS_STRING(items);
+        unsigned invalid = 0;
+        for (Py_ssize_t i = 0; i < count; i += 8) {
+            unsigned byte = 0;
+            for (unsigned j = 0; j < 8 && i + j < count; ++j) {
+                unsigned level = levels[i + j];
+                invalid |= level;
+                byte |= level << j;
+            }
+            *out++ = (uint8_t)byte;
+        }
+        Py_DECREF(items);
+        if (invalid > 1) {
+            Py_DECREF(result);
+            return pq_invalid("Invalid level value");
+        }
+        return result;
+    }
     uint64_t acc = 0;
     int bits = 0;
     Py_ssize_t start = 0;
@@ -804,11 +825,14 @@ fail:
 // Project nullable struct fields and derive their definition levels together.
 static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
     PyObject *rows, *levels, *names;
-    if (!PyArg_ParseTuple(args, "O!OO!", &PyTuple_Type, &rows, &levels, &PyTuple_Type, &names))
+    int byte_levels = 0;
+    if (!PyArg_ParseTuple(args, "O!OO!|p", &PyTuple_Type, &rows, &levels, &PyTuple_Type, &names, &byte_levels))
         return NULL;
     Py_ssize_t n = PyTuple_GET_SIZE(rows), width = PyTuple_GET_SIZE(names);
     // Flat root rows start at level zero. Only present values go to the writer.
     int flat = levels == Py_None;
+    if (byte_levels && !flat)
+        return pq_invalid("Byte levels require flat rows");
     if (flat) {
         if (n > (1 << 24))
             return pq_invalid("Parquet page too large, reduce row_group_size");
@@ -827,14 +851,15 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
     // Flat columns only emit levels zero and one. Share these integers
     // across all cells and avoid converting a parent level on each row.
     PyObject *binary[2] = {NULL, NULL};
-    if (flat) {
+    if (flat && !byte_levels) {
         binary[0] = PyLong_FromLong(0);
         binary[1] = PyLong_FromLong(1);
         if (!binary[0] || !binary[1])
             goto fail;
     }
     for (Py_ssize_t j = 0; j < width; j++) {
-        PyObject *values = PyList_New(flat ? 0 : n), *defs = PyList_New(n);
+        PyObject *values = PyList_New(flat ? 0 : n);
+        PyObject *defs = byte_levels ? PyBytes_FromStringAndSize(NULL, n) : PyList_New(n);
         if (!values || !defs) {
             Py_XDECREF(values);
             Py_XDECREF(defs);
@@ -891,6 +916,10 @@ static PyObject *pq_split_struct(PyObject *self, PyObject *args) {
                     goto fail;
             } else {
                 PyList_SET_ITEM(values, i, v);
+            }
+            if (byte_levels) {
+                PyBytes_AS_STRING(PyTuple_GET_ITEM(pair, 1))[i] = (char)present;
+                continue;
             }
             PyObject *d = flat ? Py_NewRef(binary[present]) : PyLong_FromLong(level + present);
             if (!d)

@@ -510,6 +510,10 @@ class ParquetTests(unittest.TestCase):
             self.assertEqual(flat, expected)
             self.assertTrue(all(type(level) is int for _, levels in flat for level in levels))
             self.assertEqual(tuple(module.split_struct((), None, names)), (([], []), ([], [])))
+            compact = module.split_struct(rows, None, names, True)
+            self.assertEqual(tuple(compact), tuple((v, bytes(d)) for v, d in expected))
+            with self.assertRaises(ValueError):
+                module.split_struct(rows, (0,) * len(rows), names, True)
             # Nested projections must still preserve one slot per parent.
             nested = module.split_struct(rows, (0, 0, 0, 0), names)
             self.assertEqual(nested[0][0], [0, None, None, 3])

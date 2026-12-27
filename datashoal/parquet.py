@@ -1041,7 +1041,7 @@ def _shred(node, values, reps, defs, depth):
     if defs is None:
         # Flat roots need no repetition vector or parent definition levels.
         names = tuple(child.name for child in node.children)
-        for present, levels in native().split_struct(values, None, names):
+        for present, levels in native().split_struct(values, None, names, True):
             yield (), levels, present
         return
     if node.physical is not None:
