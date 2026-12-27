@@ -302,11 +302,21 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
             raise ValueError("Unsupported Parquet level encoding")
         reps = _levels(stream, maxrep, count, info[6] if v2 else None)
         defs = _levels(stream, maxdef, count, info[5] if v2 else None)
-        payload = stream.read()
-        if v2:
-            payload = _decompress(payload, meta[4] if info.get(7, True) else 0, size - info[5] - info[6])
         encoding = info[4 if v2 else 2]
-        present = defs.count(maxdef) if maxdef else count
+        compression = meta[4] if v2 and info.get(7, True) else 0
+        # PLAIN numeric buffers can borrow the immutable page after levels.
+        # Keep bytes for codecs and the fastparquet padding probe.
+        if buffers and encoding == 0 and not compression and not padded_plain and type(data) is bytes:
+            payload = memoryview(data)[stream.tell():]
+        else:
+            payload = stream.read()
+        if v2:
+            payload = _decompress(payload, compression, size - info[5] - info[6])
+        # Binary levels are validated by _levels. A missing zero certifies
+        # a dense page without counting each one.
+        present = count
+        if maxdef > 1 or (maxdef == 1 and 0 in defs):
+            present = defs.count(maxdef)
         if encoding == 0:
             values = _plain(payload, present, path[-1], buffers=buffers, padded=padded_plain and not v2)
         elif encoding in (2, 8) and dictionary is not None:
@@ -989,8 +999,8 @@ def _load_buffers(path, column):
                 or meta[5] != group[3]
             ):
                 raise ValueError("Invalid numeric Parquet column")
-            for _, defs, values, maximum in _pages(file, meta, leaf, footer, buffers=True, padded_plain=padded_plain):
-                if defs.count(maximum) != len(defs):
+            for _, defs, values, _ in _pages(file, meta, leaf, footer, buffers=True, padded_plain=padded_plain):
+                if len(values) != len(defs):
                     raise ValueError("Numeric page buffers require non-null values")
                 if not isinstance(values, memoryview):
                     values = memoryview(array(_number_format(node), values)).toreadonly()

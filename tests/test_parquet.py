@@ -1809,6 +1809,18 @@ class ParquetTests(unittest.TestCase):
             result = Parquet.load(self.path, columns=["id"]).collect()
         self.assertEqual(result, [{"id": n} for n in range(len(rows))])
 
+    def test_numeric_buffers_keep_page_bytes_and_reject_late_nulls(self):
+        rows = [{"id": i} for i in range(257)]
+        for compression in ("none", "gzip"):
+            Parquet.save(self.path, rows, schema={"id": "int64"}, compression=compression)
+            page, = Parquet.load_buffers(self.path, "id")
+            self.assertTrue(page.readonly)
+            Parquet.save(self.path, rows[:-1] + [{"id": None}], schema={"id": "int64"},
+                         compression=compression)
+            self.assertEqual(list(page), list(range(257)))
+            with self.assertRaisesRegex(ValueError, "non-null"):
+                list(Parquet.load_buffers(self.path, "id"))
+
     def test_parallel_collection_and_numeric_buffers(self):
 
         rows = [{"id": i, "words": [str(i), None]} for i in range(33)]
