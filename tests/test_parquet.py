@@ -1271,6 +1271,22 @@ class ParquetTests(unittest.TestCase):
             with self.subTest(backend=name), backend:
                 self.assertEqual(Parquet.load(self.path).collect(), rows[:2])
 
+    def test_nested_group_budget_matches_full_footer(self):
+        schema = {"id": "int64", "tags": ["int32"]}
+        rows = [{"id": i, "tags": list(range(i))} for i in range(7)]
+        with patch.object(_compact, "encode", wraps=_compact.encode) as encode:
+            Parquet.save(self.path, rows, schema=schema, row_group_size=2)
+        footer = encode.call_args.args[0]
+        limit = _compact.MAX_METADATA_ITEMS
+        cost = limit - _compact.remaining_items(footer, limit)
+        with patch.object(_compact, "MAX_METADATA_ITEMS", cost):
+            Parquet.save(self.path, rows, schema=schema, row_group_size=2)
+        original = self.path.read_bytes()
+        with patch.object(_compact, "MAX_METADATA_ITEMS", cost - 1):
+            with self.assertRaisesRegex(ValueError, "Oversized compact metadata"):
+                Parquet.save(self.path, rows, schema=schema, row_group_size=2)
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_writer_enforces_encoded_footer_byte_limit(self):
         rows = [{"text": "first"}]
         schema = {"text": "string"}

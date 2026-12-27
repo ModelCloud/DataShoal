@@ -1238,6 +1238,7 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
         (6, BINARY, b"DataShoal"),
     ]
     budget = thrift.remaining_items(footer_fields, thrift.MAX_METADATA_ITEMS)
+    group_cost = None
     total = 0
     # Close a pass opened here before the error reaches the caller: a Dataset
     # source holds its file and mapping until then. A caller's iterator stays open.
@@ -1259,7 +1260,13 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
                 chunks.append(chunk)
                 group_size += size
             group = [(1, LIST, (STRUCT, chunks)), (2, I64, group_size), (3, I64, len(batch))]
-            budget = thrift.remaining_items(group, budget - 1)  # One member of the row-group list.
+            # Each group has the same leaves, paths and encodings. Only scalar
+            # values vary, so charge the first group's item count for every group.
+            if group_cost is None:
+                group_cost = budget - thrift.remaining_items(group, budget - 1)
+            budget -= group_cost
+            if budget < 0:
+                raise ValueError("Oversized compact metadata")
             groups.append(group)
             total += len(batch)
         footer_fields[2] = (3, I64, total)

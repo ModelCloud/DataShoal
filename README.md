@@ -579,6 +579,17 @@ byte and decoded correctly in PyArrow. Results are medians of four runs with
 | Read buffers, one group | 1,194.50 | 1,143.97 |
 | Read buffers, 96 rows per group | 34.52 | 34.13 |
 
+The Parquet writer counts the metadata items in the first row group and
+charges the same cost for each subsequent group. The same three inputs above
+matched the baseline byte for byte and decoded correctly in PyArrow. Each
+rate is the median of 30 alternating rounds.
+
+| Operation | a00fb9c (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 47.03 | 47.67 |
+| Encode, 96 rows per group | 11.44 | 12.76 |
+| Encode, gzip with nulls, 96 rows per group | 2.72 | 2.79 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
