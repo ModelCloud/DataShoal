@@ -1836,6 +1836,14 @@ class ParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
                 _compact.encode(fields, max_bytes=len(encoded) - 1)
 
+    def test_plain_rle_list_matches_generic_encoding_and_limit(self):
+        fields = [(2, _compact.LIST, _compact.PLAIN_RLE)]
+        generic = [(2, _compact.LIST, (_compact.I32, [0, 3]))]
+        expected = _compact.encode(generic)
+        self.assertEqual(_compact.encode(fields, max_bytes=len(expected)), expected)
+        with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
+            _compact.encode(fields, max_bytes=len(expected) - 2)
+
     def test_compact_struct_list_matches_canonical_integer_bytes(self):
         values = [0, 63, -64, 64, -65, 8191, -8192, 8192, -8193]
         groups = [[(1, _compact.I64, n)] for n in values]

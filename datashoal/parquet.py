@@ -1144,7 +1144,7 @@ def _column_layout(path, compression):
         maxrep += node.repetition == 2
     fields = (
         (1, I32, path[-1].physical),
-        (2, LIST, (I32, (0, 3))),
+        (2, LIST, thrift.PLAIN_RLE),
         (3, LIST, (BINARY, tuple(node.name.encode() for node in path))),
         (4, I32, compression),
     )

@@ -7,6 +7,7 @@ import sys
 
 BOOL, BYTE, I16, I32, I64, DOUBLE, BINARY, LIST, SET, MAP, STRUCT = 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
 
+PLAIN_RLE = (I32, (0, 3))
 _INTEGER_TYPES = (I16, I32, I64)
 
 # Match the budgets in native/compact.h.
@@ -170,6 +171,12 @@ def _encode_value(kind, value, out, max_bytes):
     elif kind == STRUCT:
         _encode_fields(value, out, max_bytes)
     elif kind == LIST:
+        if value is PLAIN_RLE:
+            # Two I32 encoding IDs, PLAIN (0) and RLE (3), zigzag encoded.
+            out.extend(b"\x25\x00\x06")
+            if len(out) > max_bytes:
+                raise ValueError("Oversized compact metadata bytes")
+            return
         item, values = value
         n = len(values)
         out.append(min(n, 15) * 16 + item)
