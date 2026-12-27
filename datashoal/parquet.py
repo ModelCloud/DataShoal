@@ -18,6 +18,7 @@ from itertools import chain, groupby, islice
 from pathlib import Path
 
 from . import _compact as thrift
+from ._compact import BINARY, I32, I64, LIST, STRUCT
 from . import _parquet_codec as codec
 from .dataset import Dataset, _Cursor
 from .hub import _atomic
@@ -1078,8 +1079,6 @@ def _writer_node(name, spec, depth):
 
 
 def _schema_entries(node, root=False):
-    from ._compact import BINARY, I32
-
     fields = []
     if node.physical is not None:
         fields.append((1, I32, node.physical))
@@ -1135,20 +1134,20 @@ def _number_error(name, fmt, values):
 @lru_cache(maxsize=128)
 def _plain_header(count, raw_size, packed_size):
     """Identical page shapes share immutable serialized V1 headers."""
-    from ._compact import I32, STRUCT
-
     page = [(1, I32, count), (2, I32, 0), (3, I32, 3), (4, I32, 3)]
     return thrift.encode([(1, I32, 0), (2, I32, raw_size), (3, I32, packed_size), (5, STRUCT, page)])
 
 
 def _write_column(file, column, path, compression):
-    from ._compact import BINARY, I32, I64, LIST, STRUCT
-
     reps, defs, present = column
     data = bytearray()
+    maxdef = maxrep = 0
+    for node in path:
+        maxdef += node.repetition != 0
+        maxrep += node.repetition == 2
     for levels, maximum, at_maximum in (
-        (reps, sum(n.repetition == 2 for n in path), None),
-        (defs, sum(n.repetition != 0 for n in path), len(present)),
+        (reps, maxrep, None),
+        (defs, maxdef, len(present)),
     ):
         if maximum:
             # Each maximum definition level contributes exactly one leaf
@@ -1210,8 +1209,6 @@ def _write_column(file, column, path, compression):
 
 def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     """Atomically write row groups using an explicit mapping of names to types."""
-    from ._compact import BINARY, I32, I64, LIST, STRUCT
-
     if (
         not isinstance(schema, dict)
         or not schema
@@ -1223,6 +1220,7 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
     root = _writer_node("schema", schema, 0)
     leaves = tuple(_paths(root))
     flat = all(len(path) == 1 for path in leaves)
+    codec_id = 2 if compression == "gzip" else 0
     groups = []
     footer_fields = [
         (1, I32, 1),
@@ -1246,13 +1244,13 @@ def _save(path, rows, *, schema, row_group_size=1024, compression="none"):
                     raise ValueError("Expected Parquet rows to be dictionaries")
                 zeros = [0] * len(batch)
             columns = _shred(root, batch, zeros, zeros, 0)
-            chunks, sizes = zip(
-                *(
-                    _write_column(file, column, leaf, 2 if compression == "gzip" else 0)
-                    for leaf, column in zip(leaves, columns, strict=True)
-                )
-            )
-            group = [(1, LIST, (STRUCT, chunks)), (2, I64, sum(sizes)), (3, I64, len(batch))]
+            chunks = []
+            group_size = 0
+            for leaf, column in zip(leaves, columns, strict=True):
+                chunk, size = _write_column(file, column, leaf, codec_id)
+                chunks.append(chunk)
+                group_size += size
+            group = [(1, LIST, (STRUCT, chunks)), (2, I64, group_size), (3, I64, len(batch))]
             budget = thrift.remaining_items(group, budget - 1)  # One member of the row-group list.
             groups.append(group)
             total += len(batch)

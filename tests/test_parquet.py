@@ -1797,6 +1797,19 @@ class ParquetTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "column chunk extents"):
                                 read()
 
+    def test_compact_budget_counts_nested_column_metadata(self):
+        fields = [
+            (1, _compact.I64, 3),
+            (2, _compact.LIST, (_compact.STRUCT, [
+                [(1, _compact.I32, 1), (2, _compact.LIST, (_compact.I32, [0, 3]))],
+                [(1, _compact.I32, 2)],
+            ])),
+        ]
+        # Two root fields, two list members, three child fields and two encodings.
+        self.assertEqual(_compact.remaining_items(fields, 9), 0)
+        with self.assertRaisesRegex(ValueError, "Oversized compact metadata"):
+            _compact.remaining_items(fields, 8)
+
     def test_plain_header_reuse_preserves_counts_and_sizes(self):
         for count, raw, packed in ((10, 80, 80), (9, 80, 80), (9, 80, 30), (9, 75, 30)):
             data = parquet._plain_header(count, raw, packed)

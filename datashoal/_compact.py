@@ -124,7 +124,9 @@ def remaining_items(entries, budget):
     if budget < 0:
         raise ValueError("Oversized compact metadata")
     for _, kind, value in entries:
-        budget = _remaining_value_items(kind, value, budget)
+        # Scalar fields are fully charged by len(entries).
+        if kind == STRUCT or kind == LIST:
+            budget = _remaining_value_items(kind, value, budget)
     return budget
 
 
