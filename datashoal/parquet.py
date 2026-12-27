@@ -113,6 +113,7 @@ def _paths(node, prefix=()):
 
 
 _NUMBERS = {1: "i", 2: "q", 4: "f", 5: "d"}
+_NUMBER_WIDTHS = {kind: struct.calcsize("<" + fmt) for kind, fmt in _NUMBERS.items()}
 
 
 def _number_format(node):
@@ -132,12 +133,12 @@ def _plain(data, count, node, *, buffers=False, padded=False):
         return codec.byte_arrays(data, count, node.annotation == "string")
     if kind == 0 and len(data) == (count + 7) // 8:
         return codec.unpack_bools(data, count)
-    if kind in _NUMBERS:
+    if kind in _NUMBERS and len(data) == count * _NUMBER_WIDTHS[kind]:
         fmt = _number_format(node)
-        if len(data) == count * struct.calcsize("<" + fmt):
-            if buffers and sys.byteorder == "little":
-                return memoryview(data).cast(fmt)
-            return struct.unpack(f"<{count}{fmt}", data)
+        if buffers and sys.byteorder == "little":
+            view = data if type(data) is memoryview else memoryview(data)
+            return view.cast(fmt)
+        return struct.unpack(f"<{count}{fmt}", data)
     if kind == 7 and node.width > 0 and len(data) == count * node.width:
         return [data[i : i + node.width] for i in range(0, len(data), node.width)]
     raise ValueError(f"Invalid or unsupported Parquet PLAIN type {kind}")
@@ -247,6 +248,10 @@ def _chunk_start(meta):
     return dictionary if dictionary > 0 else meta[9]
 
 
+# Page type to header field and required integer fields.
+_PAGE_HEADERS = {0: (5, (1, 2, 3, 4)), 2: (7, (1, 2)), 3: (8, (1, 4, 5, 6))}
+
+
 def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
     maxdef = maxrep = 0
     for node in path:
@@ -281,13 +286,14 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
             probe, used = b"", 0
         _struct(head, "page header", (1, 2, 3), (4,))
         page, size, packed = head[1], head[2], head[3]
-        if page in (0, 2, 3):
-            field, required = {0: (5, (1, 2, 3, 4)), 2: (7, (1, 2)), 3: (8, (1, 4, 5, 6))}[page]
+        if (header := _PAGE_HEADERS.get(page)) is not None:
+            field, required = header
             info = _struct(head.get(field), "page header", required)
             if page == 3 and not isinstance(info.get(7, True), bool):
                 raise ValueError("Invalid Parquet page header")
-        if not 0 <= packed <= min(_MAX_PAGE_BYTES, end - payload_start) or not 0 <= size <= min(
-            _MAX_PAGE_BYTES, decoded_budget
+        if (
+            not 0 <= packed <= _MAX_PAGE_BYTES or packed > end - payload_start
+            or not 0 <= size <= _MAX_PAGE_BYTES or size > decoded_budget
         ):
             raise ValueError("Invalid Parquet page extent")
         decoded_budget -= size
@@ -314,7 +320,7 @@ def _pages(file, meta, path, footer, *, buffers=False, padded_plain=False):
             raise ValueError(f"Unsupported Parquet page {page}")
         v2 = page == 3
         count = info[1]
-        if not 0 <= count <= min(remaining, 1 << 24):
+        if not 0 <= count <= remaining or count > 1 << 24:
             raise ValueError("Invalid Parquet page value count")
         remaining -= count
         if not v2 and ((maxrep and info[4] != 3) or (maxdef and info[3] != 3)):

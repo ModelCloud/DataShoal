@@ -1881,6 +1881,15 @@ class ParquetTests(unittest.TestCase):
                 self.assertEqual(len(page[2]), group[3])
         self.assertEqual([v for b in Parquet.load_buffers(self.path, "id") for v in b], list(range(97)))
 
+    def test_plain_numeric_buffer_widths_and_truncated_views(self):
+        for kind, fmt in ((1, "i"), (2, "q"), (4, "f"), (5, "d")):
+            node = parquet.Node("value", 0, kind, "")
+            data = memoryview(b"header" + pack("<2" + fmt, 7, -3))[6:]
+            with self.subTest(fmt=fmt):
+                self.assertEqual(list(parquet._plain(data, 2, node, buffers=True)), [7, -3])
+                with self.assertRaises(ValueError):
+                    parquet._plain(data[:-1], 2, node, buffers=True)
+
     def test_numeric_buffers_keep_page_bytes_and_reject_late_nulls(self):
         rows = [{"id": i} for i in range(257)]
         for compression in ("none", "gzip"):
