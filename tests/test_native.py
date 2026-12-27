@@ -138,6 +138,17 @@ class NativeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _native.dictionary_values(data, dictionary[:1], 16)
 
+    def test_binary_level_byte_input(self):
+        from datashoal import _parquet_codec  # noqa: F401 - Register the level oracles.
+        from datashoal._jit import oracles
+
+        for count in (*range(18), 511, 512, 513):
+            levels = bytes(i % 3 == 1 for i in range(count))
+            self.assertEqual(_native.encode_levels(levels, 1), oracles.encode_levels(levels, 1))
+        for position in range(17):
+            with self.assertRaises(ValueError):
+                _native.encode_levels(bytes(position) + b"\xff" + bytes(16 - position), 1)
+
     def test_packed_level_byte_boundaries(self):
         from datashoal import _parquet_codec  # noqa: F401 - Register the level oracles.
         from datashoal._jit import oracles

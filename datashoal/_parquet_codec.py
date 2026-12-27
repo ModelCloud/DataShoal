@@ -294,9 +294,11 @@ def split_list(values, reps, defs, depth):
 
 
 @oracle("split_struct")
-def split_struct(values, defs, names):
+def split_struct(values, defs, names, byte_levels=False):
     _tuples(values, names)
     flat = defs is None
+    if byte_levels and not flat:
+        raise ValueError("Byte levels require flat rows")
     if flat:
         if len(values) > _MAX_VALUES:
             raise ValueError("Parquet page too large, reduce row_group_size")
@@ -321,6 +323,8 @@ def split_struct(values, defs, names):
             levels.append(number + (item is not None))
         if value is not None and not value.keys() <= known:
             raise ValueError("Unexpected struct field")
+    if byte_levels:
+        return [(column, bytes(levels)) for column, levels in split]
     return split
 
 

@@ -375,6 +375,20 @@ were byte-identical. The full write speed varied within a few percent.
 | Boolean rows to file | 57.79 | 58.12 |
 | Boolean file to rows | 41.99 | 41.90 |
 
+Flat writes now store one definition byte per row before bit packing.
+These results use the same nullable 65,535-row workloads and 30 alternating
+rounds. The file pairs were byte-identical and matched PyArrow. Reads serve
+as controls.
+
+| Operation | 4e413a8 (million rows/s) | Updated (million rows/s) |
+| --- | ---: | ---: |
+| Boolean rows to file | 58.13 | 65.11 |
+| Boolean file to rows | 41.77 | 42.02 |
+| int64 rows to file | 42.52 | 46.86 |
+| int64 file to rows | 36.26 | 36.39 |
+| String rows to file | 39.82 | 43.80 |
+| String file to rows | 34.27 | 34.62 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
