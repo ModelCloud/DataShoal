@@ -27,3 +27,31 @@ class BooleanPages(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(TypeError):
                 Parquet.save(Path(directory) / "flags.parquet", [{"flag": 1}], schema={"flag": "bool"})
+
+    def test_plain_native_bools(self):
+        from datashoal._jit import native, oracles
+
+        codec = native()
+        for count in (*range(18), 255, 256, 257, 65535):
+            values = tuple(i % 3 == 1 for i in range(count))
+            raw = codec.pack_bools(values)
+            self.assertEqual(raw, oracles.pack_bools(values))
+            # Nonzero padding bits must be ignored.
+            if count % 8:
+                raw = raw[:-1] + bytes([raw[-1] | (255 << (count % 8) & 255)])
+            actual = codec.unpack_bools(raw, count)
+            self.assertEqual(actual, oracles.unpack_bools(raw, count))
+            self.assertTrue(all(x is y for x, y in zip(actual, values)))
+
+    def test_plain_native_bounds(self):
+        from datashoal._jit import native, oracles
+
+        for codec in (native(), oracles):
+            for values in ([True], (0,), (True,) * 8 + (1,), (False, None)):
+                with self.assertRaises(TypeError):
+                    codec.pack_bools(values)
+            for raw, count in ((b"", -1), (b"", 1), (b"x", 9), (b"xx", 8), (b"", (1 << 24) + 1)):
+                with self.assertRaises(ValueError):
+                    codec.unpack_bools(raw, count)
+            with self.assertRaises(TypeError):
+                codec.unpack_bools(bytearray(1), 1)

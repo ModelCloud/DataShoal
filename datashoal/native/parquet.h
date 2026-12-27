@@ -163,6 +163,50 @@ static inline void pq_expand_levels(PyObject *result, PyObject **values, const u
         PyList_SET_ITEM(result, i, Py_NewRef(values[(*p >> (j * width)) & mask]));
 }
 
+// PLAIN booleans have no run header. Validate while packing the tuple snapshot.
+static PyObject *pq_pack_bools(PyObject *self, PyObject *items) {
+    if (!PyTuple_Check(items)) {
+        PyErr_SetString(PyExc_TypeError, "Expected a tuple of booleans");
+        return NULL;
+    }
+    Py_ssize_t count = PyTuple_GET_SIZE(items);
+    if (count > (1 << 24))
+        return pq_invalid("Oversized Parquet run");
+    PyObject *result = PyBytes_FromStringAndSize(NULL, (count + 7) / 8);
+    if (!result)
+        return NULL;
+    uint8_t *out = (uint8_t *)PyBytes_AS_STRING(result);
+    for (Py_ssize_t i = 0; i < count; i += 8) {
+        uint8_t byte = 0;
+        for (unsigned j = 0; j < 8 && i + j < count; ++j) {
+            PyObject *item = PyTuple_GET_ITEM(items, i + j);
+            if (!PyBool_Check(item)) {
+                Py_DECREF(result);
+                PyErr_SetString(PyExc_TypeError, "Expected booleans");
+                return NULL;
+            }
+            byte |= (item == Py_True) << j;
+        }
+        *out++ = byte;
+    }
+    return result;
+}
+
+static PyObject *pq_unpack_bools(PyObject *self, PyObject *args) {
+    PyObject *data;
+    Py_ssize_t count;
+    if (!PyArg_ParseTuple(args, "Sn", &data, &count))
+        return NULL;
+    if (count < 0 || count > (1 << 24) || PyBytes_GET_SIZE(data) != (count + 7) / 8)
+        return pq_invalid("Invalid PLAIN boolean page");
+    PyObject *result = PyList_New(count);
+    if (!result)
+        return NULL;
+    PyObject *values[2] = {Py_False, Py_True};
+    pq_expand_levels(result, values, (const uint8_t *)PyBytes_AS_STRING(data), count, 1);
+    return result;
+}
+
 static PyObject *pq_unpack_bits(PyObject *self, PyObject *args) {
     PyObject *data;
     int width;
