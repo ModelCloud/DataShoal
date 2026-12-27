@@ -285,9 +285,9 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
     remaining = meta[5]
     decoded_budget = meta[6]
     dictionary = None
-    # A default 1024-row numeric group needs at most 8 KiB of values
+    # A 2048-row numeric group needs at most 16 KiB of values
     # plus a small header and levels. Never read beyond the column extent.
-    budgets = (8256, 65536) if buffers and meta[7] <= 8256 else (1024, 8192, 65536)
+    budgets = (16448, 65536) if buffers and meta[7] <= 16448 else (1024, 8192, 65536)
     while pos < end:
         for budget in budgets:
             file.seek(pos)
@@ -297,7 +297,7 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
                 # and payload extent by matching the canonical writer layout.
                 if (
                     buffers and not padded_plain and not maxrep and maxdef == 1
-                    and not meta[4] and 0 < remaining <= 1024
+                    and not meta[4] and 0 < remaining <= 2048
                     and type(probe) is bytes and len(probe) == meta[7]
                     and len(probe) <= decoded_budget and len(probe) <= _MAX_PAGE_BYTES
                 ):

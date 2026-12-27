@@ -711,6 +711,17 @@ runs with 30 alternating rounds each. Single-group timings varied.
 | Read buffers, 1,024 rows per group | 319.81 | 319.29 |
 | Read buffers, one group | 1,153.97 | 1,180.37 |
 
+Numeric buffer reads can now consume a complete dense page of up to
+2,048 values with one bounded read. All 65,535 int64 values matched
+PyArrow in each layout. Rates are medians of three CPython 3.13 runs
+with 30 alternating rounds each. Control timings varied.
+
+| Operation | 0.1.10 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Read buffers, 1,024 rows per group | 269.16 | 271.74 |
+| Read buffers, 2,048 rows per group | 298.23 | 435.63 |
+| Read buffers, one group | 960.22 | 998.00 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
