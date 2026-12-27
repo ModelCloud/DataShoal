@@ -1809,6 +1809,21 @@ class ParquetTests(unittest.TestCase):
             result = Parquet.load(self.path, columns=["id"]).collect()
         self.assertEqual(result, [{"id": n} for n in range(len(rows))])
 
+    def test_small_numeric_pages_reuse_header_read(self):
+        rows = [{"id": i} for i in range(97)]
+        Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=96)
+        with self.path.open("rb") as file:
+            _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
+            for group in groups:
+                meta = group[1][0][3]
+                with patch.object(file, "read", wraps=file.read) as read:
+                    page, = parquet._pages(file, meta, leaves[0], footer, buffers=True)
+                self.assertEqual(read.call_count, 1)
+                self.assertIsNone(page[0])
+                self.assertIsNone(page[1])
+                self.assertEqual(len(page[2]), group[3])
+        self.assertEqual([v for b in Parquet.load_buffers(self.path, "id") for v in b], list(range(97)))
+
     def test_numeric_buffers_keep_page_bytes_and_reject_late_nulls(self):
         rows = [{"id": i} for i in range(257)]
         for compression in ("none", "gzip"):

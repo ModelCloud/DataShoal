@@ -420,6 +420,19 @@ the source values. The row controls use the nullable int64 workload above.
 | Nullable int64 rows to file | 45.50 | 45.13 |
 | Nullable int64 file to rows | 33.91 | 34.02 |
 
+Small pages can reuse the payload already read with their header. Numeric
+buffer reads also skip allocating omitted levels and dense definition runs.
+The table uses the same optional and required int64 buffer benchmarks above,
+with either one group or groups of 96 rows. Both inputs contain 65,535
+values and matched PyArrow. Results are medians of 30 alternating rounds.
+
+| Operation | 4668176 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Optional int64, one group | 997.36 | 1,048.56 |
+| Required int64, one group | 831.10 | 849.04 |
+| Optional int64, 96 rows per group | 15.27 | 16.95 |
+| Required int64, 96 rows per group | 15.04 | 16.71 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
