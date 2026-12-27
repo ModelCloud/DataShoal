@@ -1836,6 +1836,18 @@ class ParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
                 _compact.encode(fields, max_bytes=len(encoded) - 1)
 
+    def test_compact_struct_list_matches_canonical_integer_bytes(self):
+        values = [0, 63, -64, 64, -65, 8191, -8192, 8192, -8193]
+        groups = [[(1, _compact.I64, n)] for n in values]
+        fields = [(1, _compact.LIST, (_compact.STRUCT, groups))]
+        expected = bytearray(b"\x19\x9c")
+        for n in values:
+            expected.extend(b"\x16" + _compact.varint((n << 1) ^ (n >> 63)) + b"\0")
+        expected.append(0)
+        self.assertEqual(_compact.encode(fields, max_bytes=len(expected)), expected)
+        with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
+            _compact.encode(fields, max_bytes=len(expected) - 3)
+
     def test_compact_budget_counts_nested_column_metadata(self):
         fields = [
             (1, _compact.I64, 3),

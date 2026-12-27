@@ -590,6 +590,17 @@ rate is the median of 30 alternating rounds.
 | Encode, 96 rows per group | 11.44 | 12.76 |
 | Encode, gzip with nulls, 96 rows per group | 2.72 | 2.79 |
 
+The compact writer emits one- and two-byte integers directly and encodes
+struct lists without repeating type dispatch for each entry. These same three
+files matched DataShoal 0.1.9 byte for byte and decoded correctly in PyArrow.
+Rates are medians of three runs with 30 alternating rounds per run.
+
+| Operation | 0.1.9 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 45.48 | 46.16 |
+| Encode, 96 rows per group | 12.99 | 13.26 |
+| Encode, gzip with nulls, 96 rows per group | 2.78 | 2.80 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
