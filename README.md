@@ -348,6 +348,20 @@ DataShoal and PyArrow.
 | Nullable string file to rows | 35.12 | 34.25 |
 | Required Boolean file to rows | 44.78 | 45.37 |
 
+Flat writes reuse the two definition-level integers for the whole row group
+and validate row types once. The same 65,535-row nullable workloads above
+use 30 alternating rounds. File pairs were byte-identical and matched
+PyArrow. Reads are included as controls.
+
+| Operation | cb01a4f (million rows/s) | Updated (million rows/s) |
+| --- | ---: | ---: |
+| Boolean rows to file | 52.60 | 57.78 |
+| Boolean file to rows | 42.11 | 43.46 |
+| int64 rows to file | 40.52 | 42.93 |
+| int64 file to rows | 36.15 | 36.14 |
+| String rows to file | 39.06 | 41.64 |
+| String file to rows | 35.98 | 35.10 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

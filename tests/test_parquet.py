@@ -506,7 +506,10 @@ class ParquetTests(unittest.TestCase):
         names = ("a", "b")
         expected = (([0, 3], [1, 0, 0, 1]), ([False, True], [1, 0, 0, 1]))
         for module in (_jit.native(), _jit.oracles):
-            self.assertEqual(tuple(module.split_struct(rows, None, names)), expected)
+            flat = tuple(module.split_struct(rows, None, names))
+            self.assertEqual(flat, expected)
+            self.assertTrue(all(type(level) is int for _, levels in flat for level in levels))
+            self.assertEqual(tuple(module.split_struct((), None, names)), (([], []), ([], [])))
             # Nested projections must still preserve one slot per parent.
             nested = module.split_struct(rows, (0, 0, 0, 0), names)
             self.assertEqual(nested[0][0], [0, None, None, 3])
