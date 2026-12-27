@@ -61,6 +61,26 @@ def check_case(rng, root, native, pool):
     from datashoal import Parquet
     from datashoal import _compact, _jit, _parquet_codec
     from oracles import backends, python_oracles
+    from test_torch_zip import zip_state_dict
+
+    payload = rng.randbytes(rng.randrange(1, 97))
+    offset = rng.randrange(len(payload))
+    archive_bytes = zip_state_dict(payload, offset=offset, size=len(payload) - offset)
+    src = root / "state_dict.bin"
+    dst = root / "converted.safetensors"
+    src.write_bytes(archive_bytes)
+    assert st.convert_pytorch_zip(src, dst) == {"x": len(payload) - offset}
+    with st.load(dst) as archive:
+        assert archive.read("x") == payload[offset:]
+    previous = dst.read_bytes()
+    src.write_bytes(mutate(rng, archive_bytes))
+    try:
+        st.convert_pytorch_zip(src, dst)
+    except ValueError:
+        assert dst.read_bytes() == previous
+    else:
+        with st.load(dst) as archive:
+            assert archive.read("x") == payload[offset:]
 
     count = rng.randrange(1, 129)
     bits = [rng.randrange(2) for _ in range(count)]
