@@ -539,6 +539,20 @@ every seventh row. The uncompressed inputs also serve as read controls.
 | Read buffers, one group | 1,157.78 | 1,135.63 |
 | Read buffers, 96 rows per group | 34.50 | 34.18 |
 
+The writer now collects column chunks and row-group sizes in one pass
+and skips redundant metadata accounting for scalar values. All three
+65,535-value files matched DataShoal 0.1.8 byte for byte and were checked
+against PyArrow. The table reports medians of 30 alternating rounds.
+The gzip input has a null every seventh row.
+
+| Operation | 0.1.8 (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Encode, one group | 46.45 | 47.91 |
+| Encode, 96 rows per group | 9.45 | 10.11 |
+| Encode, gzip with nulls, 96 rows per group | 2.58 | 2.61 |
+| Read buffers, one group | 1,204.31 | 1,196.99 |
+| Read buffers, 96 rows per group | 33.66 | 33.90 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
