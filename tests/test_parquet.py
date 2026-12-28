@@ -1747,7 +1747,11 @@ class ParquetTests(unittest.TestCase):
         chunk = lambda meta: meta[4][0][1][0][3]
         cases = {
             "missing total rows": lambda meta: meta.pop(3),
+            "non-struct group": lambda meta: meta.update({4: [7]}),
             "missing group size": lambda meta: meta[4][0].pop(2),
+            "missing group row count": lambda meta: meta[4][0].pop(3),
+            "group size not an integer": lambda meta: meta[4][0].update({2: b"x"}),
+            "group row count not an integer": lambda meta: meta[4][0].update({3: b"x"}),
             "non-struct column chunk": lambda meta: meta[4][0].update({1: [7]}),
             "wrong total rows": lambda meta: meta.update({3: 3}),
             "wrong group size": lambda meta: meta[4][0].update({2: 0}),
