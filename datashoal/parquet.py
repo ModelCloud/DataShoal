@@ -835,12 +835,24 @@ def _metadata(file, columns):
             if not isinstance(chunk, dict):
                 raise ValueError("Invalid Parquet column chunk")
             meta = chunk.get(3)
-            if not isinstance(_struct(meta, "column metadata", (1, 4, 5, 6, 7, 9), (11,)).get(3), list):
+            if not isinstance(meta, dict):
                 raise ValueError("Invalid Parquet column metadata")
-            if meta[5] < rows or meta[6] < 0:
+            try:
+                count = meta[5]
+                decoded = meta[6]
+                size = meta[7]
+                if (
+                    type(meta[1]) is not int or not isinstance(meta[3], list)
+                    or type(meta[4]) is not int or type(count) is not int
+                    or type(decoded) is not int or type(size) is not int
+                    or type(meta[9]) is not int or type(meta.get(11, 0)) is not int
+                ):
+                    raise ValueError("Invalid Parquet column metadata")
+            except KeyError:
+                raise ValueError("Invalid Parquet column metadata") from None
+            if count < rows or decoded < 0:
                 raise ValueError("Invalid Parquet row group counts")
-            decoded_bytes += meta[6]
-            size = meta[7]
+            decoded_bytes += decoded
             if size and not chunk.get(1):
                 start = _chunk_start(meta)
                 if size < 0 or start < 4 or size > footer - start:

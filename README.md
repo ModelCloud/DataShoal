@@ -912,6 +912,24 @@ int64 values in one column. Higher rates are better.
 | 2,048 | 550.77 | 553.87 |
 | 8,192 | 858.58 | 863.89 |
 
+### Parquet column metadata validation
+
+The reader reuses validated column sizes and value counts. Each rate
+is the median of six warm-cache runs of 30 alternating rounds on an
+Apple M5 Ultra with CPython 3.14. Process order reversed after three
+runs. Parquet returned read-only buffers over 65,535 uncompressed int64
+values in one column. Higher rates are better.
+
+| Rows per group | e63af62 (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 16 | 12.92 | 13.54 |
+| 32 | 25.04 | 26.28 |
+| 96 | 69.16 | 72.66 |
+| 256 | 157.31 | 161.75 |
+| 1,024 | 365.99 | 374.35 |
+| 2,048 | 537.59 | 544.71 |
+| 8,192 | 854.46 | 853.06 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
