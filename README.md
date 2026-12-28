@@ -780,6 +780,26 @@ Rates are medians of three CPython 3.13 runs with 30 alternating rounds each.
 | 32,768 | 1,014.08 | 1,049.26 |
 | 65,535 | 1,046.48 | 1,066.34 |
 
+On CPython 3.14, numeric Parquet buffer reads skip read-ahead for chunks
+of 16 KiB or more. This avoids copying medium pages through the default
+128 KiB buffer. All 12 layouts matched PyArrow across 65,535 int64 values.
+Rates are medians of three runs with 30 alternating rounds each.
+
+| Rows per group | 0240302 (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 96 | 66.15 | 65.12 |
+| 256 | 152.57 | 152.16 |
+| 1,024 | 370.34 | 388.21 |
+| 1,536 | 434.49 | 460.30 |
+| 2,048 | 480.92 | 547.36 |
+| 3,072 | 536.90 | 663.92 |
+| 4,096 | 567.51 | 749.51 |
+| 8,192 | 624.39 | 925.48 |
+| 12,288 | 652.49 | 968.21 |
+| 16,384 | 1,075.82 | 1,074.34 |
+| 32,768 | 1,185.25 | 1,183.93 |
+| 65,535 | 1,290.29 | 1,295.06 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

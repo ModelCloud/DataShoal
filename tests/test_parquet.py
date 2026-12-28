@@ -1974,6 +1974,17 @@ class ParquetTests(unittest.TestCase):
                 self.assertGreater(read.call_count, 0)
                 self.assertLess(read.call_count, len(pages))
 
+    def test_medium_numeric_groups_skip_large_read_ahead_buffer(self):
+        rows = [{"id": i} for i in range(4096)]
+        Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=2048)
+        with (
+            patch.object(io, "DEFAULT_BUFFER_SIZE", 128 << 10),
+            patch.object(MappedReader, "readinto", autospec=True, side_effect=MappedReader.readinto) as read,
+        ):
+            pages = list(Parquet.load_buffers(self.path, "id"))
+        self.assertEqual([v for page in pages for v in page], list(range(len(rows))))
+        read.assert_not_called()
+
     def test_many_small_numeric_groups_share_bounded_reads(self):
         rows = [{"id": i} for i in range(8192)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=256)
