@@ -876,6 +876,24 @@ Apple M5 Ultra with CPython 3.14. Parquet returned read-only buffers over
 | 2,048 | 514.50 | 528.60 |
 | 8,192 | 860.41 | 872.59 |
 
+### Parquet chunk extent validation
+
+The reader checks ordered local chunks as it visits the footer and sorts
+extents only if a chunk starts before the preceding one ends. Each rate
+is the median of three warm-cache runs of 30 alternating rounds on an
+Apple M5 Ultra with CPython 3.14. Parquet returned read-only buffers over
+65,535 uncompressed int64 values in one column. Higher rates are better.
+
+| Rows per group | f03acff (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 16 | 12.61 | 12.95 |
+| 32 | 25.02 | 25.26 |
+| 96 | 68.96 | 70.05 |
+| 256 | 156.28 | 161.49 |
+| 1,024 | 376.82 | 403.24 |
+| 2,048 | 567.71 | 578.36 |
+| 8,192 | 929.84 | 932.34 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

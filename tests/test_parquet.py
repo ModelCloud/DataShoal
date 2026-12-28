@@ -1819,6 +1819,17 @@ class ParquetTests(unittest.TestCase):
 
         self.path.write_bytes(build(lambda meta: None))
         self.assertEqual(Parquet.load(self.path).collect(), [{"a": 1, "b": 2}])
+
+        def swap_offsets(meta):
+            first, second = (chunk[3] for chunk in meta[4][0][1])
+            first[9], second[9] = second[9], first[9]
+
+        self.path.write_bytes(build(swap_offsets))
+        for label, backend in backends():
+            with self.subTest(name="disjoint reversed chunks", backend=label), backend:
+                self.assertEqual(Parquet.load(self.path).collect(), [{"a": 2, "b": 1}])
+                self.assertEqual([v for b in Parquet.load_buffers(self.path, "a") for v in b], [2])
+
         for name, edit in (("row groups", repeat_group), ("columns", share_column), ("overlap", widen_column)):
             self.path.write_bytes(build(edit))
             for label, backend in backends():
