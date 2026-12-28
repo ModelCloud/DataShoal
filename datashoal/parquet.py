@@ -257,9 +257,9 @@ _PAGE_HEADERS = {0: (5, (1, 2, 3, 4)), 2: (7, (1, 2)), 3: (8, (1, 4, 5, 6))}
 
 
 @lru_cache(maxsize=128)
-def _dense_page_prefix(count, width):
+def _dense_page_prefix(count, body_size):
     levels = _dense_v1_prefix(count)
-    size = len(levels) + count * width
+    size = len(levels) + body_size
     return _plain_header(count, size, size) + levels
 
 
@@ -310,13 +310,14 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
                 # An exact numeric prefix can certify the header, levels
                 # and payload extent by matching the canonical writer layout.
                 if dense and type(probe) is bytes:
-                    prefix = _dense_page_prefix(remaining, width)
-                    if chunk_size == len(prefix) + remaining * width and probe.startswith(prefix):
+                    body_size = remaining * width
+                    prefix = _dense_page_prefix(remaining, body_size)
+                    if chunk_size == len(prefix) + body_size and probe.startswith(prefix):
                         if len(probe) == chunk_size:
                             payload = memoryview(probe)[len(prefix):]
                         else:
                             file.seek(pos + len(prefix))
-                            payload = memoryview(thrift.exact(file, remaining * width))
+                            payload = memoryview(thrift.exact(file, body_size))
                         if sys.byteorder == "little":
                             values = payload.cast(fmt)
                         else:
@@ -1281,7 +1282,8 @@ def _write_column(file, column, layout, compression, offset):
     reps, defs, present = column
     leaf, maxrep, maxdef, fields = layout
     # A dense flat column can write the cached level bytes directly.
-    if not maxrep and maxdef == 1 and len(defs) == len(present):
+    dense = not maxrep and maxdef == 1 and len(defs) == len(present)
+    if dense:
         data = _dense_v1_prefix(len(defs))
     else:
         data = _column_levels(reps, defs, present, maxrep, maxdef)
@@ -1301,19 +1303,25 @@ def _write_column(file, column, layout, compression, offset):
     raw_size = len(data) + len(body)
     if raw_size > _MAX_PAGE_BYTES or len(defs) > 16 << 20:
         raise ValueError("Parquet page too large, reduce row_group_size")
-    if compression:
-        body = gzip.compress(data + body, mtime=0)
-        data = b""
-    packed_size = len(data) + len(body)
-    if packed_size > _MAX_PAGE_BYTES:
-        raise ValueError("Parquet packed page too large, reduce row_group_size")
-    header = _plain_header(len(defs), raw_size, packed_size)
-    file.write(header)
-    if data:
-        file.write(data)
+    if dense and not compression:
+        # Reuse the serialized header and definition levels as one write.
+        prefix = _dense_page_prefix(len(defs), len(body))
+        file.write(prefix)
+        size = packed_size = len(prefix) + len(body)
+    else:
+        if compression:
+            body = gzip.compress(data + body, mtime=0)
+            data = b""
+        packed_size = len(data) + len(body)
+        if packed_size > _MAX_PAGE_BYTES:
+            raise ValueError("Parquet packed page too large, reduce row_group_size")
+        header = _plain_header(len(defs), raw_size, packed_size)
+        file.write(header)
+        if data:
+            file.write(data)
+        packed_size += len(header)
+        size = len(header) + raw_size
     file.write(body)
-    packed_size += len(header)
-    size = len(header) + raw_size
     meta = [
         *fields,
         (5, I64, len(defs)),

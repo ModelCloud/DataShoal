@@ -1929,6 +1929,16 @@ class ParquetTests(unittest.TestCase):
             header = _compact.fields(io.BytesIO(data))
             self.assertEqual((header[5][1], header[2], header[3]), (count, raw, packed))
 
+    def test_dense_writer_prefix_tracks_variable_payload_sizes(self):
+        rows = [{"payload": value} for value in (b"a", b"abcdef", b"b", b"", None)]
+        schema = {"payload": "binary"}
+        with patch.object(parquet, "_dense_page_prefix", wraps=parquet._dense_page_prefix) as prefix:
+            Parquet.save(self.path, rows, schema=schema, row_group_size=1)
+        self.assertEqual([call.args for call in prefix.call_args_list], [(1, 5), (1, 10), (1, 5), (1, 4)])
+        for label, backend in backends():
+            with self.subTest(backend=label), backend:
+                self.assertEqual(Parquet.load(self.path).collect(), rows)
+
     def test_writer_rejects_a_gzip_page_past_its_packed_limit(self):
         schema = {"payload": "binary"}
         original = [{"payload": b"original"}]

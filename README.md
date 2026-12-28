@@ -930,6 +930,22 @@ values in one column. Higher rates are better.
 | 2,048 | 537.59 | 544.71 |
 | 8,192 | 854.46 | 853.06 |
 
+### Dense Parquet writes
+
+The writer emits each uncompressed dense page header and definition levels
+in one write. Rates below are medians of six warm-cache runs of eight
+alternating rounds on an Apple M5 Ultra with CPython 3.14. Process order
+reversed after three runs. Each save wrote 65,535 int64 values in one
+column and both versions produced identical file hashes. Higher rates
+are better.
+
+| Rows per group | 8698103 (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 16 | 5.32 | 5.42 |
+| 96 | 18.77 | 19.09 |
+| 256 | 28.35 | 28.29 |
+| 1,024 | 38.47 | 38.50 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
