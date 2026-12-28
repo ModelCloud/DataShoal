@@ -946,6 +946,21 @@ are better.
 | 256 | 28.35 | 28.29 |
 | 1,024 | 38.47 | 38.50 |
 
+### Compact integer field encoding
+
+The writer encodes integer fields directly in the compact struct loop.
+Rates below are medians of six warm-cache runs of eight alternating rounds
+on an Apple M5 Ultra with CPython 3.14. Process order reversed after
+three runs. Each save wrote 65,535 uncompressed int64 values in one column.
+Both versions produced identical file hashes. Higher rates are better.
+
+| Rows per group | 0c32d9b (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 16 | 5.32 | 5.44 |
+| 96 | 18.84 | 19.12 |
+| 256 | 28.69 | 28.70 |
+| 1,024 | 38.27 | 38.06 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

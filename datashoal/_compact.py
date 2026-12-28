@@ -154,15 +154,7 @@ def _remaining_value_items(kind, value, budget):
 
 def _encode_value(kind, value, out, max_bytes):
     if kind in _INTEGER_TYPES:
-        # Most counts and sizes in a small row group fit in two varint bytes.
-        unsigned = value * 2 if value >= 0 else -value * 2 - 1
-        if unsigned < 128:
-            out.append(unsigned)
-        elif unsigned < 16384:
-            out.append(128 | (unsigned & 127))
-            out.append(unsigned >> 7)
-        else:
-            _append_varint(out, unsigned)
+        _append_varint(out, value * 2 if value >= 0 else -value * 2 - 1)
     elif kind == BINARY:
         _append_varint(out, len(value))
         if len(value) > max_bytes - len(out):
@@ -203,7 +195,20 @@ def _encode_fields(entries, out, max_bytes):
         else:
             out.append(kind)
             _encode_value(I16, number, out, max_bytes)
-        _encode_value(kind, value, out, max_bytes)
+        if kind in _INTEGER_TYPES:
+            # Most counts and sizes in a small row group fit in two varint bytes.
+            unsigned = value * 2 if value >= 0 else -value * 2 - 1
+            if unsigned < 128:
+                out.append(unsigned)
+            elif unsigned < 16384:
+                out.append(128 | (unsigned & 127))
+                out.append(unsigned >> 7)
+            else:
+                _append_varint(out, unsigned)
+            if len(out) > max_bytes:
+                raise ValueError("Oversized compact metadata bytes")
+        else:
+            _encode_value(kind, value, out, max_bytes)
         previous = number
     out.append(0)
     if len(out) > max_bytes:
