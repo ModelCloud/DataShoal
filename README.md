@@ -859,6 +859,23 @@ are better. The 2,048-row control bypasses read-ahead.
 | Parquet, 1,536 rows/group, million values/s | 408.26 | 427.34 |
 | Parquet, 2,048 rows/group, million values/s | 520.04 | 521.16 |
 
+### Parquet metadata checks
+
+The reader indexes required integer fields directly. Each rate below
+is the median of three warm-cache runs of 30 alternating rounds on an
+Apple M5 Ultra with CPython 3.14. Parquet returned read-only buffers over
+65,535 uncompressed int64 values in one column. Higher rates are better.
+
+| Rows per group | 6913cea (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 16 | 12.06 | 12.65 |
+| 32 | 23.71 | 24.80 |
+| 96 | 65.40 | 69.05 |
+| 256 | 150.58 | 157.90 |
+| 1,024 | 372.80 | 392.57 |
+| 2,048 | 514.50 | 528.60 |
+| 8,192 | 860.41 | 872.59 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
