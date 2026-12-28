@@ -1746,6 +1746,9 @@ class ParquetTests(unittest.TestCase):
         self.assertEqual(Parquet.load(self.path).collect(), [{"id": 1}, {"id": 2}])
         chunk = lambda meta: meta[4][0][1][0][3]
         cases = {
+            "missing total rows": lambda meta: meta.pop(3),
+            "missing group size": lambda meta: meta[4][0].pop(2),
+            "non-struct column chunk": lambda meta: meta[4][0].update({1: [7]}),
             "wrong total rows": lambda meta: meta.update({3: 3}),
             "wrong group size": lambda meta: meta[4][0].update({2: 0}),
             "too few column values": lambda meta: chunk(meta).update({5: 1}),
@@ -1759,6 +1762,7 @@ class ParquetTests(unittest.TestCase):
             "compressed size not an integer": lambda meta: chunk(meta).update({7: {1: 1}}),
         }
         headers = {
+            "missing page type": lambda head: head.pop(1),
             "invalid optional CRC": lambda head: head.update({4: b"x"}),
             "missing data page header": lambda head: head.pop(5),
             "page value count not an integer": lambda head: head[5].update({1: b"x"}),

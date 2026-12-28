@@ -48,9 +48,12 @@ def _struct(value, label, ints=(), optional=()):
     """Check the compact fields a reader uses before indexing or comparing them."""
     if not isinstance(value, dict):
         raise ValueError(f"Invalid Parquet {label}")
-    for key in ints:
-        if type(value.get(key)) is not int:
-            raise ValueError(f"Invalid Parquet {label}")
+    try:
+        for key in ints:
+            if type(value[key]) is not int:
+                raise ValueError(f"Invalid Parquet {label}")
+    except KeyError:
+        raise ValueError(f"Invalid Parquet {label}") from None
     for key in optional:
         if key in value and type(value[key]) is not int:
             raise ValueError(f"Invalid Parquet {label}")
@@ -824,7 +827,9 @@ def _metadata(file, columns):
         total_rows += rows
         decoded_bytes = 0
         for chunk in chunks:
-            meta = _struct(chunk, "column chunk").get(3)
+            if not isinstance(chunk, dict):
+                raise ValueError("Invalid Parquet column chunk")
+            meta = chunk.get(3)
             if not isinstance(_struct(meta, "column metadata", (1, 4, 5, 6, 7, 9), (11,)).get(3), list):
                 raise ValueError("Invalid Parquet column metadata")
             if meta[5] < rows or meta[6] < 0:
