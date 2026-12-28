@@ -83,6 +83,20 @@ class MappedTests(unittest.TestCase):
             reader.seek(200)
             self.assertEqual(reader.read(), b"")
 
+    def test_partial_read_before_truncation_leaves_position_unchanged(self):
+        path = self.root / "data"
+        for locked in (False, True):
+            path.write_bytes(b"abcdef")
+            with self.subTest(locked=locked), _mapped.mapped_file(path) as reader:
+                if locked:
+                    reader.source.lock = Lock()
+                reader.seek(1)
+                os.truncate(path, 4)
+                with self.assertRaisesRegex(ValueError, "truncated"):
+                    reader.read(5)
+                self.assertEqual(reader.tell(), 1)
+                self.assertEqual(reader.read(3), b"bcd")
+
     def test_partial_and_locked_positional_reads_join_pieces(self):
         path = self.root / "data"
         payload = bytes(range(256)) * 4

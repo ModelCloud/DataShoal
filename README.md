@@ -821,6 +821,26 @@ in one column. Higher rates are better.
 | Parquet, 32,768 rows/group, million values/s | 1,052.77 | 1,071.42 |
 | Parquet, 65,535 rows/group, million values/s | 1,101.04 | 1,112.73 |
 
+### Positional read loop
+
+The cursor now handles partial reads directly. On an Apple M5 Ultra with
+CPython 3.14, each rate below is the median of three warm-cache runs of
+30 alternating rounds. Cursor reads returned 4,096 byte strings of 256
+bytes from a 1 MiB file. Parquet returned read-only buffers over 65,535
+uncompressed int64 values in one column. Higher rates are better.
+
+| Operation | b30ec1d | Updated |
+| --- | ---: | ---: |
+| Cursor, million reads/s | 2.258 | 2.423 |
+| Parquet, 96 rows/group, million values/s | 64.37 | 65.04 |
+| Parquet, 256 rows/group, million values/s | 147.52 | 148.75 |
+| Parquet, 1,024 rows/group, million values/s | 353.68 | 364.80 |
+| Parquet, 2,048 rows/group, million values/s | 497.65 | 499.16 |
+| Parquet, 4,096 rows/group, million values/s | 699.35 | 712.18 |
+| Parquet, 8,192 rows/group, million values/s | 845.16 | 854.57 |
+| Parquet, 32,768 rows/group, million values/s | 1,053.48 | 1,079.51 |
+| Parquet, 65,535 rows/group, million values/s | 1,123.86 | 1,154.79 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

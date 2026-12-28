@@ -22,27 +22,6 @@ class _Source:
         # Without pread (Windows), seek and read must not interleave across cursors.
         self.lock = None if hasattr(os, "pread") else Lock()
 
-    def read(self, size, offset):
-        """Read up to size bytes at offset; a file truncated since opening returns fewer."""
-        parts = None
-        while size:
-            if self.lock is None:
-                piece = os.pread(self.fd, size, offset)
-            else:
-                with self.lock:
-                    os.lseek(self.fd, offset, os.SEEK_SET)
-                    piece = os.read(self.fd, size)
-            if not piece:
-                break
-            if parts is None:
-                if len(piece) == size:
-                    return piece
-                parts = []
-            parts.append(piece)
-            size -= len(piece)
-            offset += len(piece)
-        return b"".join(parts) if parts else b""
-
 
 class MappedReader(io.RawIOBase):
     """One position per cursor over a shared descriptor. Returned bytes are owned copies."""
@@ -83,18 +62,35 @@ class MappedReader(io.RawIOBase):
 
     def read(self, size=-1):
         self._checkClosed()
-        remaining = self.source.size - self.pos
+        source = self.source
+        offset = self.pos
+        remaining = source.size - offset
         if remaining <= 0 or not size:
             return b""
         if size < 0 or size > remaining:
             size = remaining
-        data = self.source.read(size, self.pos)
-        if len(data) != size:
-            # The size recorded at open bounds every read; a shorter file was
-            # truncated or rewritten underneath this cursor.
-            raise ValueError(f"Binary shard truncated while reading: {self.source.file.name}")
-        self.pos += size
-        return data
+        parts = None
+        while True:
+            if source.lock is None:
+                piece = os.pread(source.fd, size, offset)
+            else:
+                with source.lock:
+                    os.lseek(source.fd, offset, os.SEEK_SET)
+                    piece = os.read(source.fd, size)
+            if not piece:
+                raise ValueError(f"Binary shard truncated while reading: {source.file.name}")
+            # Commit the cursor only after every requested byte is available.
+            if len(piece) == size:
+                if parts is not None:
+                    parts.append(piece)
+                    piece = b"".join(parts)
+                self.pos = offset + size
+                return piece
+            if parts is None:
+                parts = []
+            parts.append(piece)
+            size -= len(piece)
+            offset += len(piece)
 
     def readinto(self, buffer):
         self._checkClosed()
