@@ -279,38 +279,37 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
         # PyArrow writes a chunk without values and pages at offset 0.
         return
     pos = _chunk_start(meta)
-    end = pos + meta[7]
+    chunk_size = meta[7]
+    end = pos + chunk_size
     if pos < 4 or not pos <= end <= footer:
         raise ValueError("Invalid Parquet column extent")
     remaining = meta[5]
     decoded_budget = meta[6]
     dictionary = None
-    # Read a complete numeric chunk when it fits the existing 64 KiB probe cap.
-    budgets = (65536,) if buffers and meta[7] <= 65536 else (1024, 8192, 65536)
-    # Fetch medium dense chunks together only when the declared extent
-    # fits the page budgets and agrees with the expected fixed-width data.
-    if (
-        buffers and 65536 < meta[7] <= (256 << 10) + 64 and not padded_plain
-        and maxdef == 1 and not meta[4] and meta[7] <= decoded_budget
-        and meta[7] <= _MAX_PAGE_BYTES and 0 < meta[7] - remaining * width <= 64
+    dense = (
+        buffers and not padded_plain and maxdef == 1 and not meta[4]
+        and 0 < remaining <= 1 << 24 and chunk_size <= decoded_budget
+        and chunk_size <= _MAX_PAGE_BYTES
+    )
+    # Read small chunks whole. Larger probes require a plausible dense extent.
+    if buffers and (
+        chunk_size <= 65536
+        or (dense and chunk_size <= (256 << 10) + 64 and 0 < chunk_size - remaining * width <= 64)
     ):
-        budgets = (meta[7],)
+        budgets = (chunk_size,)
+    else:
+        budgets = (1024, 8192, 65536)
     while pos < end:
         for budget in budgets:
             file.seek(pos)
             try:
-                probe = file.read(min(budget, end - pos))
+                probe = file.read(chunk_size if dense and budget == chunk_size else min(budget, end - pos))
                 # An exact numeric prefix can certify the header, levels
                 # and payload extent by matching the canonical writer layout.
-                if (
-                    buffers and not padded_plain and not maxrep and maxdef == 1
-                    and not meta[4] and 0 < remaining <= 1 << 24
-                    and type(probe) is bytes and pos == end - meta[7]
-                    and meta[7] <= decoded_budget and meta[7] <= _MAX_PAGE_BYTES
-                ):
+                if dense and type(probe) is bytes:
                     prefix = _dense_page_prefix(remaining, width)
-                    if meta[7] == len(prefix) + remaining * width and probe.startswith(prefix):
-                        if len(probe) == meta[7]:
+                    if chunk_size == len(prefix) + remaining * width and probe.startswith(prefix):
+                        if len(probe) == chunk_size:
                             payload = memoryview(probe)[len(prefix):]
                         else:
                             file.seek(pos + len(prefix))
@@ -325,6 +324,7 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
                     # A noncanonical chunk may contain many small pages.
                     # Restore the ordinary probe sizes for subsequent pages.
                     budgets = (1024, 8192, 65536)
+                dense = False  # Only the first page can cover the entire chunk.
                 module = native()
                 head, used = module.compact_fields(probe)
             except EOFError:
@@ -334,6 +334,7 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
         else:
             file.seek(pos)
             module = native()
+            dense = False
             head = thrift.fields(_HeaderReader(file, end))
             payload_start = file.tell()
             probe, used = b"", 0

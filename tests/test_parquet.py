@@ -2010,6 +2010,24 @@ class ParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "page header"):
                 list(parquet._pages(io.BytesIO(corrupt), meta, leaves[0], footer, buffer_layout=layout))
 
+    def test_dense_numeric_probe_falls_back_for_multiple_pages(self):
+        rows = [{"id": i} for i in range(2)]
+        Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=1)
+        with self.path.open("rb") as file:
+            _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
+            layout = parquet._buffer_layout(leaves[0][0])
+            # Treat two adjacent single-column chunks as one two-page chunk.
+            first, second = (group[1][0][3] for group in groups)
+            meta = {**first, 5: 2, 6: first[6] + second[6], 7: first[7] + second[7]}
+            with (
+                patch.object(file, "read", wraps=file.read) as read,
+                patch.object(parquet, "_dense_page_prefix", wraps=parquet._dense_page_prefix) as prefix,
+            ):
+                pages = list(parquet._pages(file, meta, leaves[0], footer, buffer_layout=layout))
+            prefix.assert_called_once()
+            self.assertEqual([call.args[0] for call in read.call_args_list], [meta[7], second[7]])
+            self.assertEqual([list(page[2]) for page in pages], [[0], [1]])
+
     def test_medium_dense_numeric_page_uses_one_read(self):
         rows = [{"id": i} for i in range(32768)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=len(rows))
