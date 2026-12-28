@@ -722,6 +722,19 @@ with 30 alternating rounds each. Control timings varied.
 | Read buffers, 2,048 rows per group | 298.23 | 435.63 |
 | Read buffers, one group | 960.22 | 998.00 |
 
+Complete numeric chunks that fit the existing 64 KiB header probe limit
+can now be read in one operation. Each layout matched PyArrow across
+65,535 int64 values. Rates are medians of three CPython 3.13 runs of
+30 alternating rounds. The 1,024, 2,048 and single-group controls varied.
+
+| Operation | 3d6304d (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Read buffers, 1,024 rows per group | 296.54 | 299.62 |
+| Read buffers, 2,048 rows per group | 446.20 | 453.01 |
+| Read buffers, 4,096 rows per group | 479.45 | 631.79 |
+| Read buffers, 6,144 rows per group | 572.57 | 738.77 |
+| Read buffers, one group | 1,086.96 | 1,125.06 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
