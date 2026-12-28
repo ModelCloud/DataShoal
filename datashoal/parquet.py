@@ -816,7 +816,8 @@ def _metadata(file, columns):
         raise ValueError("Unknown projected Parquet column")
     leaves = list(_paths(root))
     total_rows = 0
-    extents = []
+    previous = 4
+    ordered = True
     for group in groups:
         chunks = _struct(group, "row group", (2, 3)).get(1)
         if not isinstance(chunks, list):
@@ -835,19 +836,31 @@ def _metadata(file, columns):
             if meta[5] < rows or meta[6] < 0:
                 raise ValueError("Invalid Parquet row group counts")
             decoded_bytes += meta[6]
-            if meta[7] and not chunk.get(1):
-                extents.append((_chunk_start(meta), meta[7]))
+            size = meta[7]
+            if size and not chunk.get(1):
+                start = _chunk_start(meta)
+                if size < 0 or start < 4 or size > footer - start:
+                    raise ValueError("Invalid Parquet column chunk extents")
+                if start < previous:
+                    ordered = False
+                previous = start + size
         if decoded_bytes != group[2]:
             raise ValueError("Invalid Parquet row group counts")
     if total_rows != metadata[3]:
         raise ValueError("Parquet row count mismatch")
-    # Each local chunk owns its pages. Overlap could decode one page repeatedly.
-    extents.sort()
-    previous = 4
-    for start, size in extents:
-        if size < 0 or start < previous or size > footer - start:
-            raise ValueError("Invalid Parquet column chunk extents")
-        previous = start + size
+    # In file order, each start already cleared the preceding end. Only
+    # out-of-order chunks need a sorted overlap check across all groups.
+    if not ordered:
+        extents = sorted(
+            (_chunk_start(chunk[3]), chunk[3][7])
+            for group in groups for chunk in group[1]
+            if chunk[3][7] and not chunk.get(1)
+        )
+        previous = 4
+        for start, size in extents:
+            if start < previous:
+                raise ValueError("Invalid Parquet column chunk extents")
+            previous = start + size
     writer = metadata.get(6)
     padded_plain = isinstance(writer, bytes) and writer.startswith(b"fastparquet-python version ")
     return root, selected, leaves, groups, footer, padded_plain
