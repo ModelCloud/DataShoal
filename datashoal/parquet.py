@@ -287,6 +287,14 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
     dictionary = None
     # Read a complete numeric chunk when it fits the existing 64 KiB probe cap.
     budgets = (65536,) if buffers and meta[7] <= 65536 else (1024, 8192, 65536)
+    # Fetch medium dense chunks together only when the declared extent
+    # fits the page budgets and agrees with the expected fixed-width data.
+    if (
+        buffers and 65536 < meta[7] <= (256 << 10) + 64 and not padded_plain
+        and maxdef == 1 and not meta[4] and meta[7] <= decoded_budget
+        and meta[7] <= _MAX_PAGE_BYTES and 0 < meta[7] - remaining * width <= 64
+    ):
+        budgets = (meta[7],)
     while pos < end:
         for budget in budgets:
             file.seek(pos)
@@ -313,6 +321,10 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
                             values = _plain(payload, remaining, path[-1], buffers=True)
                         yield None, None, values, maxdef
                         return
+                if budget > 65536:
+                    # A noncanonical chunk may contain many small pages.
+                    # Restore the ordinary probe sizes for subsequent pages.
+                    budgets = (1024, 8192, 65536)
                 module = native()
                 head, used = module.compact_fields(probe)
             except EOFError:
