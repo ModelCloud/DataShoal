@@ -800,6 +800,27 @@ Rates are medians of three runs with 30 alternating rounds each.
 | 32,768 | 1,185.25 | 1,183.93 |
 | 65,535 | 1,290.29 | 1,295.06 |
 
+### Binary shard read overhead
+
+On an Apple M5 Ultra with CPython 3.14, the reader now allocates a list
+only for partial reads and clamps requested sizes with direct comparisons.
+The table shows medians of three warm-cache runs of 30 alternating rounds.
+The cursor returned 4,096 byte strings of 256 bytes from a 1 MiB file.
+Parquet returned read-only buffers over 65,535 uncompressed int64 values
+in one column. Higher rates are better.
+
+| Operation | 5634c03 | Updated |
+| --- | ---: | ---: |
+| Cursor, million reads/s | 2.034 | 2.140 |
+| Parquet, 96 rows/group, million values/s | 58.80 | 58.79 |
+| Parquet, 256 rows/group, million values/s | 141.65 | 145.31 |
+| Parquet, 1,024 rows/group, million values/s | 340.66 | 357.95 |
+| Parquet, 2,048 rows/group, million values/s | 513.41 | 515.26 |
+| Parquet, 4,096 rows/group, million values/s | 681.77 | 686.23 |
+| Parquet, 8,192 rows/group, million values/s | 844.48 | 850.18 |
+| Parquet, 32,768 rows/group, million values/s | 1,052.77 | 1,071.42 |
+| Parquet, 65,535 rows/group, million values/s | 1,101.04 | 1,112.73 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
