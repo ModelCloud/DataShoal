@@ -97,6 +97,11 @@ class MappedReader(io.RawIOBase):
         with memoryview(buffer) as view:
             if view.readonly:
                 raise TypeError("readinto() requires a writable buffer")
+            # BufferedReader already supplies a flat contiguous byte buffer.
+            if view.ndim == 1 and view.format == "B" and view.c_contiguous:
+                data = self.read(len(view))
+                view[: len(data)] = data
+                return len(data)
             with view.cast("B") as destination:
                 data = self.read(len(destination))
                 destination[: len(data)] = data
