@@ -1762,9 +1762,11 @@ class ParquetTests(unittest.TestCase):
             "schema name not bytes": lambda meta: meta[2][1].update({4: 7}),
             "schema children not an integer": lambda meta: meta[2][0].update({5: b"x"}),
             "invalid optional dictionary offset": lambda meta: chunk(meta).update({11: b"x"}),
-            "missing data page offset": lambda meta: chunk(meta).pop(9),
+            "non-struct column metadata": lambda meta: meta[4][0][1][0].update({3: 7}),
             "compressed size not an integer": lambda meta: chunk(meta).update({7: {1: 1}}),
         }
+        for field in (1, 3, 4, 5, 6, 7, 9):
+            cases[f"missing column metadata field {field}"] = lambda meta, key=field: chunk(meta).pop(key)
         headers = {
             "missing page type": lambda head: head.pop(1),
             "invalid optional CRC": lambda head: head.update({4: b"x"}),
