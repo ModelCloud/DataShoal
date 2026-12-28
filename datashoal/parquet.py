@@ -1087,10 +1087,11 @@ def _load_buffers(path, column):
         column_path = [column.encode()]
         layout = _buffer_layout(node)
         # Consecutive tiny chunks can share positional reads. Restrict
-        # read-ahead to single-column files to preserve projection.
+        # read-ahead to single-column files to preserve projection. Even with
+        # a larger I/O buffer, avoid extra copies for chunks of 16 KiB or more.
         buffered = (
             len(leaves) == 1 and len(groups) > 1
-            and groups[0][1][index][3][7] < io.DEFAULT_BUFFER_SIZE
+            and groups[0][1][index][3][7] < min(io.DEFAULT_BUFFER_SIZE, 16384)
         )
         # Older interpreters default to 8 KiB. Amortize positional reads
         # across more small groups when at least eight groups are available.
