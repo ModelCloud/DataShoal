@@ -24,7 +24,7 @@ class _Source:
 
     def read(self, size, offset):
         """Read up to size bytes at offset; a file truncated since opening returns fewer."""
-        parts = []
+        parts = None
         while size:
             if self.lock is None:
                 piece = os.pread(self.fd, size, offset)
@@ -34,12 +34,14 @@ class _Source:
                     piece = os.read(self.fd, size)
             if not piece:
                 break
-            if not parts and len(piece) == size:
-                return piece
+            if parts is None:
+                if len(piece) == size:
+                    return piece
+                parts = []
             parts.append(piece)
             size -= len(piece)
             offset += len(piece)
-        return b"".join(parts)
+        return b"".join(parts) if parts else b""
 
 
 class MappedReader(io.RawIOBase):
@@ -81,10 +83,11 @@ class MappedReader(io.RawIOBase):
 
     def read(self, size=-1):
         self._checkClosed()
-        remaining = max(0, self.source.size - self.pos)
-        size = remaining if size < 0 else min(size, remaining)
-        if not size:
+        remaining = self.source.size - self.pos
+        if remaining <= 0 or not size:
             return b""
+        if size < 0 or size > remaining:
+            size = remaining
         data = self.source.read(size, self.pos)
         if len(data) != size:
             # The size recorded at open bounds every read; a shorter file was

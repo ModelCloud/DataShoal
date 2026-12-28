@@ -56,6 +56,19 @@ class MappedTests(unittest.TestCase):
             self.assertEqual(a.read(), b"")
         self.assertEqual(regions, [])
 
+    def test_read_bounds_do_not_advance_past_end(self):
+        path = self.root / "data"
+        path.write_bytes(b"abc")
+        with _mapped.mapped_file(path) as reader:
+            self.assertEqual(reader.read(0), b"")
+            self.assertEqual(reader.read(1 << 80), b"abc")
+            reader.seek(10)
+            for size in (0, 1, -1):
+                self.assertEqual(reader.read(size), b"")
+                self.assertEqual(reader.tell(), 10)
+            reader.seek(1)
+            self.assertEqual(reader.read(-2), b"bc")
+
     def test_read_past_a_truncation_raises_instead_of_ending_early(self):
         path = self.root / "data"
         path.write_bytes(bytes(range(200)))
