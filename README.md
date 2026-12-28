@@ -735,6 +735,23 @@ can now be read in one operation. Each layout matched PyArrow across
 | Read buffers, 6,144 rows per group | 572.57 | 738.77 |
 | Read buffers, one group | 1,086.96 | 1,125.06 |
 
+Dense numeric pages larger than 64 KiB can now skip general page parsing
+when the header and levels match the canonical encoding and the payload
+fits the declared extent. Each layout matched PyArrow on all 65,535 int64
+values. Rates are medians of three CPython 3.13 runs with 30 alternating
+rounds each.
+
+| Operation | 9fb3ebe (million values/s) | Updated (million values/s) |
+| --- | ---: | ---: |
+| Read buffers, 1,024 rows per group | 321.61 | 317.65 |
+| Read buffers, 2,048 rows per group | 488.76 | 485.97 |
+| Read buffers, 4,096 rows per group | 691.21 | 687.58 |
+| Read buffers, 6,144 rows per group | 781.54 | 788.00 |
+| Read buffers, 8,192 rows per group | 697.18 | 792.56 |
+| Read buffers, 16,384 rows per group | 884.36 | 959.64 |
+| Read buffers, 32,768 rows per group | 1,010.18 | 1,073.99 |
+| Read buffers, one group | 1,184.36 | 1,214.54 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
