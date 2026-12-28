@@ -766,6 +766,20 @@ median of three CPython 3.13 runs with 30 alternating rounds per run.
 | Read buffers, 32,768 rows per group | 1,080.97 | 1,106.46 |
 | Read buffers, one group | 1,231.17 | 1,199.73 |
 
+Numeric buffer reads now check once per chunk whether a dense page can
+span the full extent. All layouts matched PyArrow across 65,535 int64 values.
+Rates are medians of three CPython 3.13 runs with 30 alternating rounds each.
+
+| Rows per group | dba0d93 (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 96 | 49.06 | 51.12 |
+| 256 | 115.29 | 116.62 |
+| 1,024 | 283.65 | 295.31 |
+| 2,048 | 456.29 | 465.13 |
+| 8,192 | 795.97 | 820.90 |
+| 32,768 | 1,014.08 | 1,049.26 |
+| 65,535 | 1,046.48 | 1,066.34 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the
