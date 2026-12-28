@@ -841,6 +841,24 @@ uncompressed int64 values in one column. Higher rates are better.
 | Parquet, 32,768 rows/group, million values/s | 1,053.48 | 1,079.51 |
 | Parquet, 65,535 rows/group, million values/s | 1,123.86 | 1,154.79 |
 
+### Reading into byte buffers
+
+The reader can fill contiguous one-dimensional unsigned byte views directly.
+On an Apple M5 Ultra with CPython 3.14, each rate below is the median
+of three warm-cache runs of 30 alternating rounds. The cursor filled a
+256-byte bytearray 4,096 times from a 1 MiB file. Parquet returned read-only
+buffers over 65,535 uncompressed int64 values in one column. Higher rates
+are better. The 2,048-row control bypasses read-ahead.
+
+| Operation | 36cc87f | Updated |
+| --- | ---: | ---: |
+| Cursor readinto, million reads/s | 1.579 | 1.652 |
+| Parquet, 96 rows/group, million values/s | 64.54 | 65.41 |
+| Parquet, 256 rows/group, million values/s | 146.82 | 148.84 |
+| Parquet, 1,024 rows/group, million values/s | 359.51 | 362.36 |
+| Parquet, 1,536 rows/group, million values/s | 408.26 | 427.34 |
+| Parquet, 2,048 rows/group, million values/s | 520.04 | 521.16 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

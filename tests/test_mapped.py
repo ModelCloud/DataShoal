@@ -113,6 +113,22 @@ class MappedTests(unittest.TestCase):
                     self.assertEqual(reader.read(10), payload[307:317])
                     self.assertEqual(reader.read(), payload[317:])
 
+    def test_readinto_flat_bytes_preserves_tail_and_releases_view(self):
+        path = self.root / "data"
+        path.write_bytes(b"abc")
+        target = bytearray(b"______")
+        with _mapped.mapped_file(path) as reader:
+            with memoryview(target)[1:] as window:
+                self.assertEqual(reader.readinto(window), 3)
+                self.assertEqual(target, b"_abc__")
+            self.assertEqual(reader.readinto(target), 0)
+            self.assertEqual(target, b"_abc__")
+            target.extend(b"x")
+            reader.seek(0)
+            with memoryview(target)[:6].cast("B", (2, 3)) as matrix:
+                self.assertEqual(reader.readinto(matrix), 3)
+            self.assertEqual(target, b"abcc__x")
+
     def test_readinto_validates_and_fills_typed_destination(self):
         size = mmap.ALLOCATIONGRANULARITY
         path = self.root / "data"
