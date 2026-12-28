@@ -894,6 +894,24 @@ Apple M5 Ultra with CPython 3.14. Parquet returned read-only buffers over
 | 2,048 | 567.71 | 578.36 |
 | 8,192 | 929.84 | 932.34 |
 
+### Parquet row group validation
+
+The reader keeps the row count and byte count it validates for each group.
+Each rate is the median of six warm-cache runs of 30 alternating rounds
+on an Apple M5 Ultra with CPython 3.14, with process order reversed for
+three runs. Parquet returned read-only buffers over 65,535 uncompressed
+int64 values in one column. Higher rates are better.
+
+| Rows per group | 140e5d7 (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 16 | 12.45 | 12.89 |
+| 32 | 24.10 | 24.76 |
+| 96 | 65.99 | 68.19 |
+| 256 | 146.01 | 150.12 |
+| 1,024 | 364.42 | 384.50 |
+| 2,048 | 550.77 | 553.87 |
+| 8,192 | 858.58 | 863.89 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

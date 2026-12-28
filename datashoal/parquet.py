@@ -818,12 +818,16 @@ def _metadata(file, columns):
     total_rows = 0
     previous = 4
     ordered = True
+    leaf_count = len(leaves)
     for group in groups:
-        chunks = _struct(group, "row group", (2, 3)).get(1)
-        if not isinstance(chunks, list):
+        if not isinstance(group, dict):
             raise ValueError("Invalid Parquet row group")
-        rows = group[3]
-        if rows < 0 or len(chunks) != len(leaves):
+        chunks = group.get(1)
+        group_bytes = group.get(2)
+        rows = group.get(3)
+        if not isinstance(chunks, list) or type(group_bytes) is not int or type(rows) is not int:
+            raise ValueError("Invalid Parquet row group")
+        if rows < 0 or len(chunks) != leaf_count:
             raise ValueError("Invalid Parquet row group counts")
         total_rows += rows
         decoded_bytes = 0
@@ -844,7 +848,7 @@ def _metadata(file, columns):
                 if start < previous:
                     ordered = False
                 previous = start + size
-        if decoded_bytes != group[2]:
+        if decoded_bytes != group_bytes:
             raise ValueError("Invalid Parquet row group counts")
     if total_rows != metadata[3]:
         raise ValueError("Parquet row count mismatch")
