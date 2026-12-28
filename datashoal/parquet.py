@@ -292,17 +292,21 @@ def _pages(file, meta, path, footer, *, buffer_layout=None, padded_plain=False):
             file.seek(pos)
             try:
                 probe = file.read(min(budget, end - pos))
-                # A complete numeric chunk can certify its header, levels
+                # An exact numeric prefix can certify the header, levels
                 # and payload extent by matching the canonical writer layout.
                 if (
                     buffers and not padded_plain and not maxrep and maxdef == 1
-                    and not meta[4] and 0 < remaining <= 16384
-                    and type(probe) is bytes and len(probe) == meta[7]
-                    and len(probe) <= decoded_budget and len(probe) <= _MAX_PAGE_BYTES
+                    and not meta[4] and 0 < remaining <= 1 << 24
+                    and type(probe) is bytes and pos == end - meta[7]
+                    and meta[7] <= decoded_budget and meta[7] <= _MAX_PAGE_BYTES
                 ):
                     prefix = _dense_page_prefix(remaining, width)
-                    if len(probe) == len(prefix) + remaining * width and probe.startswith(prefix):
-                        payload = memoryview(probe)[len(prefix):]
+                    if meta[7] == len(prefix) + remaining * width and probe.startswith(prefix):
+                        if len(probe) == meta[7]:
+                            payload = memoryview(probe)[len(prefix):]
+                        else:
+                            file.seek(pos + len(prefix))
+                            payload = memoryview(thrift.exact(file, remaining * width))
                         if sys.byteorder == "little":
                             values = payload.cast(fmt)
                         else:
