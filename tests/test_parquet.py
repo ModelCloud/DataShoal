@@ -2010,8 +2010,20 @@ class ParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "page header"):
                 list(parquet._pages(io.BytesIO(corrupt), meta, leaves[0], footer, buffer_layout=layout))
 
+    def test_medium_dense_numeric_page_uses_one_read(self):
+        rows = [{"id": i} for i in range(32768)]
+        Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=len(rows))
+        with self.path.open("rb") as file:
+            _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
+            layout = parquet._buffer_layout(leaves[0][0])
+            meta = groups[0][1][0][3]
+            with patch.object(file, "read", wraps=file.read) as read:
+                page, = parquet._pages(file, meta, leaves[0], footer, buffer_layout=layout)
+            read.assert_called_once_with(meta[7])
+            self.assertEqual(list(page[2]), list(range(len(rows))))
+
     def test_large_dense_numeric_page_checks_payload_extent(self):
-        rows = [{"id": i} for i in range(8192)]
+        rows = [{"id": i} for i in range(32769)]
         Parquet.save(self.path, rows, schema={"id": "int64"}, row_group_size=len(rows))
         with self.path.open("rb") as file:
             _, _, leaves, groups, footer, _ = parquet._metadata(file, ("id",))
