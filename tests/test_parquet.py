@@ -1873,6 +1873,26 @@ class ParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
                 _compact.encode(fields, max_bytes=len(encoded) - 1)
 
+    def test_compact_list_header_lengths(self):
+        for count, header in (
+            (0, b"\x05"), (14, b"\xe5"), (15, b"\xf5\x0f"),
+            (127, b"\xf5\x7f"), (128, b"\xf5\x80\x01"),
+        ):
+            fields = [(1, _compact.LIST, (_compact.I32, [0] * count))]
+            expected = b"\x19" + header + bytes(count) + b"\0"
+            self.assertEqual(_compact.encode(fields, max_bytes=len(expected)), expected)
+            with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
+                _compact.encode(fields, max_bytes=len(expected) - 1)
+
+    def test_compact_binary_path_length_boundaries(self):
+        names = [b"", b"x" * 127, b"y" * 128]
+        fields = [(1, _compact.LIST, (_compact.BINARY, names))]
+        expected = b"\x19\x38\x00\x7f" + names[1] + b"\x80\x01" + names[2] + b"\0"
+        self.assertEqual(_compact.encode(fields, max_bytes=len(expected)), expected)
+        self.assertEqual(_compact.fields(io.BytesIO(expected)), {1: names})
+        with self.assertRaisesRegex(ValueError, "Oversized compact metadata bytes"):
+            _compact.encode(fields, max_bytes=len(expected) - 2)
+
     def test_compact_scalar_fields_match_zigzag_varints(self):
         for kind in (_compact.I16, _compact.I32, _compact.I64):
             for value in (-8193, -8192, -65, -64, 0, 63, 64, 8191, 8192):

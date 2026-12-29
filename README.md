@@ -961,6 +961,21 @@ Both versions produced identical file hashes. Higher rates are better.
 | 256 | 28.69 | 28.70 |
 | 1,024 | 38.27 | 38.06 |
 
+### Compact list and column path encoding
+
+The writer emits short list headers and binary column path entries directly.
+Rates below are medians of six warm-cache runs of eight alternating rounds
+on an Apple M5 Ultra with CPython 3.14. Process order reversed after
+three runs. Each save wrote 65,535 uncompressed int64 values in one column.
+Both versions produced identical file hashes. Higher rates are better.
+
+| Rows per group | 5eb612c (million values/s) | Updated (million values/s) |
+| ---: | ---: | ---: |
+| 16 | 5.45 | 5.58 |
+| 96 | 18.95 | 19.11 |
+| 256 | 28.22 | 28.54 |
+| 1,024 | 37.71 | 38.05 |
+
 ## Attributions and citations 📚
 
 DataShoal implements the Xet protocol for uploads to and downloads from the

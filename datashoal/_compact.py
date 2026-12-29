@@ -171,12 +171,25 @@ def _encode_value(kind, value, out, max_bytes):
             return
         item, values = value
         n = len(values)
-        out.append(min(n, 15) * 16 + item)
-        if n >= 15:
+        if n < 15:
+            out.append(n * 16 + item)
+        else:
+            out.append(0xF0 + item)
             _append_varint(out, n)
         if item == STRUCT:
             for entry in values:
                 _encode_fields(entry, out, max_bytes)
+        elif item == BINARY:
+            # A Parquet column path is a list of usually short names.
+            for entry in values:
+                length = len(entry)
+                if length < 128:
+                    out.append(length)
+                else:
+                    _append_varint(out, length)
+                if length > max_bytes - len(out):
+                    raise ValueError("Oversized compact metadata bytes")
+                out.extend(entry)
         else:
             for entry in values:
                 _encode_value(item, entry, out, max_bytes)
